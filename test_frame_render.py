@@ -222,7 +222,7 @@ def _why_skip() -> str | None:
     return why
 
 
-def sell_payload(symbol="DELL", strikes=range(82, 119)):
+def sell_payload(symbol="DELL", strikes=range(82, 119), last_only=False):
     """A whole /api/ticker payload whose sell plan is built by the REAL
     engine, not hand-written.
 
@@ -305,10 +305,13 @@ def sell_payload(symbol="DELL", strikes=range(82, 119)):
         return [quote(k, side) for k in strikes]
 
     calls, puts = leg("call"), leg("put")
+    if last_only:        # v5.51: a weekend feed with no quotes, as the loader sends it
+        for o in calls + puts:
+            o.update(bid=o["last"] * 0.97, ask=o["last"] * 1.03, quote_est=True)
 
     plan = weekly_sell.build_plan(
         spot=spot, bars=bars, calls=calls, puts=puts, expiration=expiry.isoformat(),
-        now=datetime.combine(last, datetime.min.time()) + timedelta(hours=13))
+        now=datetime.combine(last, datetime.min.time()) + timedelta(hours=8 if last_only else 13))
     # v5.37: When to sell, from the real decision on the same bars and chain
     # and Jerry's committed regime table (DELL is in it).
     import when_to_sell
@@ -3203,6 +3206,21 @@ class TheFrameStaysOnScreen(unittest.TestCase):
         self.assertIn("SELL ZONE", text.upper())
         self.assertIn("worth selling", text)
         self.assertEqual(geo["sell"]["clipped"], [])
+
+    def test_last_trades_are_never_shown_as_live_quotes(self):
+        # v5.51: outside the session a feed can carry no bids at all. The
+        # panel still answers, on last trades, and says what they are.
+        pay = sell_payload(last_only=True)
+        pick = pay["sellPlan"]["put"]["pick"]
+        self.assertTrue(pick["quote_est"])
+        for width, height in ((1900, 1200), (440, 956)):
+            geo, _ = self._sell_probe(width=width, height=height, payload=pay)
+            text = geo["sell"]["text"]
+            self.assertIn("Not live quotes", text)
+            self.assertIn("last trade, not a live quote", geo["sell"]["plain"])
+            self.assertIn("not live", text.lower())
+            self.assertNotIn("bid/mid", text.lower())
+            self.assertEqual([], geo["sell"]["clipped"])
 
     def test_a_payload_with_no_plan_still_draws_the_panel(self):
         # An old cached payload, or a symbol the engine cannot measure. The

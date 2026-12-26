@@ -63,6 +63,8 @@ from datetime import date, datetime, timedelta
 from statistics import NormalDist
 from typing import Any, Sequence
 
+import market_calendar
+
 SCHEMA = "weekly_sell/v1"
 
 # ── Knobs. Every one of these is a stated policy, not a magic constant. ────
@@ -151,6 +153,16 @@ def _is_trading_day(d: date) -> bool:
         return d not in capture_health.holidays(d.year)
     except Exception:
         return True
+
+
+def _now_et() -> datetime:
+    """The New York clock, naive (v5.51). The server runs on UTC, so a plain
+    datetime.now() was four or five hours ahead of the market."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+    except Exception:                    # no tz database on this machine
+        return datetime.now()
 
 
 def sessions_until(expiry: Any, today: Any) -> int | None:
@@ -277,17 +289,41 @@ def sigma_for_sessions(iv_annual: float | None, k: int) -> float | None:
 
 
 # ── step 4: score every strike the chain offers ───────────────────────────
-def _mid(o: dict) -> float | None:
+def _quote(o: dict) -> tuple[float, float, bool]:
+    """(bid, ask, est). `est` = there is no quote at all, only a last trade:
+    the chain loader marks those `quote_est`, because it fills bid and ask in
+    around the last price for the rest of the page."""
     bid, ask = _f(o.get("bid")) or 0.0, _f(o.get("ask")) or 0.0
-    if bid > 0 and ask > 0:
-        return (bid + ask) / 2.0
-    last = _f(o.get("last")) or 0.0
-    return (bid or ask or last) or None
+    if o.get("quote_est") or (bid <= 0 and ask <= 0):
+        return 0.0, 0.0, True
+    return bid, ask, False
+
+
+def _mid(o: dict) -> float | None:
+    """The middle of a real two-sided quote, or the last trade when there is
+    no quote at all. A strike with an ask and no bid has no price a seller can
+    get: its ask used to be read as the credit (v5.51)."""
+    bid, ask, est = _quote(o)
+    if est:
+        return _f(o.get("last")) or None
+    return (bid + ask) / 2.0 if 0 < bid <= ask else None
+
+
+def quote_fault(o: dict, allow_last: bool = False) -> str | None:
+    """Why this strike has no price to sell at, or None when it has one.
+    `allow_last` accepts a last trade in place of a quote: only for a closed
+    market, where the panel says so."""
+    bid, ask, est = _quote(o)
+    if est:
+        return None if allow_last and (_f(o.get("last")) or 0.0) > 0 else "no live quote right now"
+    if bid <= 0:
+        return "no bid, so nobody to sell it to"
+    return "a broken quote, with the ask under the bid" if ask < bid else None
 
 
 def liquidity(o: dict, mid: float | None) -> dict:
     """How fillable this strike is: the spread first, then the crowd."""
-    bid, ask = _f(o.get("bid")) or 0.0, _f(o.get("ask")) or 0.0
+    bid, ask, est = _quote(o)
     oi = int(_f(o.get("openInterest")) or 0)
     vol = int(_f(o.get("volume")) or 0)
     spread = (ask - bid) if (bid > 0 and ask > 0) else None
@@ -300,6 +336,8 @@ def liquidity(o: dict, mid: float | None) -> dict:
     vol_score = min(100.0, math.log10(vol + 1) / 2.7 * 100.0)    # 500 vol = full
     score = s_score * 0.60 + oi_score * 0.25 + vol_score * 0.15
     grade = "A" if score >= 80 else "B" if score >= 60 else "C" if score >= 40 else "D"
+    if est:                               # no quote, so no spread to grade
+        grade = "—"
     return {"spread_pct": None if spread_pct is None else spread_pct * 100.0,
             "spread": spread, "oi": oi, "volume": vol,
             "score": score, "grade": grade}
@@ -350,6 +388,7 @@ def evaluate_strike(o: dict, side: str, spot: float, windows: Sequence[dict],
                   if (ev_pct is not None and dte_cal and dte_cal > 0) else None)
 
     liq = liquidity(o, mid)
+    bid, ask, est = _quote(o)
     delta = _f(o.get("delta"))
     p_otm = None
     if delta is not None and abs(delta) <= 1:
@@ -370,14 +409,17 @@ def evaluate_strike(o: dict, side: str, spot: float, windows: Sequence[dict],
     # actually pays.
     income_score = 0.0 if ann_pct is None else max(0.0, min(100.0, ann_pct / INCOME_FULL_SCORE * 100.0))
     parts = [(0.35, ev_score), (0.15, income_score),
-             (0.25, safe_score), (0.15, liq["score"])]
+             (0.25, safe_score)]
+    if not est:                           # a last trade has no spread to score
+        parts.append((0.15, liq["score"]))
     if em_mult is not None:
         parts.append((0.10, em_score))
     wsum = sum(w for w, _ in parts)
     score = sum(w * v for w, v in parts) / wsum if wsum else 0.0
 
     return {
-        "strike": strike, "bid": _f(o.get("bid")), "ask": _f(o.get("ask")),
+        "strike": strike, "bid": None if est else bid, "ask": None if est else ask,
+        "quote_est": est,
         "mid": mid, "credit": credit, "breakeven": breakeven,
         "cushion_pct": cushion_pct, "collateral": collateral,
         "rbp_pct": rbp_pct, "ann_pct": ann_pct,
@@ -443,9 +485,12 @@ def _why(row: dict, side: str, band_source: str) -> list[str]:
                        f"{row['ev_ann_pct']:+.0f}% a year on that history")
     if row["em_mult"] is not None:
         out.append(f"breakeven sits {row['em_mult']:.1f}× the market's own expected move away")
-    out.append(f"fill quality {row['liq_grade']} "
-               f"({row['oi']:,} open interest"
-               + (f", {row['spread_pct']:.0f}% spread)" if row["spread_pct"] is not None else ")"))
+    if row.get("quote_est"):
+        out.append("priced at its last trade, not a live quote")
+    else:
+        out.append(f"fill quality {row['liq_grade']} "
+                   f"({row['oi']:,} open interest"
+                   + (f", {row['spread_pct']:.0f}% spread)" if row["spread_pct"] is not None else ")"))
     out.append("sell zone came from " + ("this stock's own history" if band_source == "history"
                                          else "the option market's implied move"))
     return out
@@ -469,7 +514,7 @@ def _trim(row: dict, gate: str | None) -> dict:
 
 def pick_side(chain: Sequence[dict], side: str, spot: float, windows: Sequence[dict],
               dte_cal: float, max_itm: float, em_dollars: float | None,
-              band_source: str, *, top_n: int = TOP_N) -> dict:
+              band_source: str, *, top_n: int = TOP_N, allow_last: bool = False) -> dict:
     """Score every strike on this side and return the winner plus alternates."""
     scored, rejected, every = [], {}, []
     for o in chain or []:
@@ -478,6 +523,14 @@ def pick_side(chain: Sequence[dict], side: str, spot: float, windows: Sequence[d
         # of the work for none of the answer.
         k = _f(o.get("strike"))
         if k is None or (spot and abs(k - spot) / spot > SCAN_RANGE):
+            continue
+        # No bid, no sale (v5.51). Kept in the list with its reason so the
+        # reader's own strike can still be looked up, without a credit.
+        fault = quote_fault(o, allow_last)
+        if fault:
+            rejected[fault] = rejected.get(fault, 0) + 1
+            if spot and abs(k - spot) / spot <= REPORT_RANGE:
+                every.append(_trim({"strike": k, "oi": int(_f(o.get("openInterest")) or 0)}, fault))
             continue
         row = evaluate_strike(o, side, spot, windows, dte_cal, em_dollars)
         if row is None:
@@ -542,7 +595,8 @@ def atm_iv(calls: Sequence[dict], puts: Sequence[dict], spot: float) -> float | 
     return sum(ivs) / len(ivs) if ivs else None
 
 
-def atm_straddle(calls: Sequence[dict], puts: Sequence[dict], spot: float) -> float | None:
+def atm_straddle(calls: Sequence[dict], puts: Sequence[dict], spot: float,
+                 allow_last: bool = False) -> float | None:
     """The at-the-money straddle mid — what the option market is charging
     for the move to this expiry, in dollars, quoted rather than modelled."""
     def nearest(rows):
@@ -556,7 +610,7 @@ def atm_straddle(calls: Sequence[dict], puts: Sequence[dict], spot: float) -> fl
                 best, bd = o, d
         return best
     c, p = nearest(calls), nearest(puts)
-    if not c or not p:
+    if not c or not p or quote_fault(c, allow_last) or quote_fault(p, allow_last):
         return None
     cm, pm = _mid(c), _mid(p)
     if not cm or not pm:
@@ -583,7 +637,7 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
                user_put: dict | None = None, user_call: dict | None = None,
                em_band: dict | None = None) -> dict:
     """The Weekly Option Selling Setup's whole answer for one expiry."""
-    now_dt = now if isinstance(now, datetime) else datetime.now()
+    now_dt = now if isinstance(now, datetime) else _now_et()
     today = now_dt.date()
     out: dict[str, Any] = {"schema": SCHEMA, "ok": False, "note": None,
                            "expiration": None, "target_itm_pct": max_itm * 100.0}
@@ -663,8 +717,18 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
         "touch_target_pct": target_touch * 100.0,
     }
 
+    # ── are these quotes? (v5.51) With the market shut a feed may carry no
+    # bids at all. Then the panel still answers, on last trades, and says so.
+    # During the session a strike without a live quote is refused.
+    quoted = any(not _quote(o)[2] for o in [*(calls or []), *(puts or [])])
+    allow_last = not quoted and not market_calendar.is_open(now_dt)
+    out["quotes"] = "live" if quoted else "last_trade" if allow_last else "none"
+    if allow_last and (calls or puts):
+        out["quote_note"] = ("Not live quotes. The market is closed and the feed shows no bids, so each "
+                             "credit is that strike's last trade. Check the live bid before you sell.")
+
     # ── the market's priced move, for the cushion term
-    straddle = atm_straddle(calls, puts, spot)
+    straddle = atm_straddle(calls, puts, spot, allow_last)
     em_dollars, em_src = None, None
     if em_band and _f(em_band.get("high")) and _f(em_band.get("low")):
         em_dollars = (abs(_f(em_band["high"]) - spot) + abs(spot - _f(em_band["low"]))) / 2.0
@@ -675,7 +739,7 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
         # panel in this app calls the expected move. Roughly 0.8 of a
         # standard deviation; the fallback below is scaled to match so the
         # two sources never mean different things.
-        em_dollars, em_src = straddle, "straddle"
+        em_dollars, em_src = straddle, "last trades" if allow_last else "straddle"
     elif sigma_k:
         em_dollars, em_src = spot * sigma_k * 0.8, "implied vol"
     out["em"] = {"dollars": em_dollars, "source": em_src,
@@ -683,12 +747,14 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
 
     # ── step 4: score the chain
     def side_plan(chain, side, src):
-        res = pick_side(chain, side, spot, windows, dte_cal, max_itm, em_dollars, src)
+        res = pick_side(chain, side, spot, windows, dte_cal, max_itm, em_dollars, src,
+                        allow_last=allow_last)
         if res["pick"] is not None:
             return res
         # Nothing cleared the 15% line. Rather than go blank, show the best
         # strike at the looser line and label it plainly as the compromise.
-        soft = pick_side(chain, side, spot, windows, dte_cal, RELAXED_ITM, em_dollars, src)
+        soft = pick_side(chain, side, spot, windows, dte_cal, RELAXED_ITM, em_dollars, src,
+                         allow_last=allow_last)
         if soft["pick"] is None:
             return res
         soft["pick"]["relaxed"] = True
@@ -702,7 +768,7 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
 
     # the user's own picked strikes, measured the same way for comparison
     for key, src, side in (("put", user_put, "put"), ("call", user_call, "call")):
-        if src and _f(src.get("strike")):
+        if src and _f(src.get("strike")) and not quote_fault(src, allow_last):
             row = evaluate_strike(src, side, spot, windows, dte_cal, em_dollars)
             if row:
                 row["gate"] = _gate(row, side, max_itm)

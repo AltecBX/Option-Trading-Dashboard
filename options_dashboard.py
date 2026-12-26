@@ -2451,10 +2451,14 @@ def load_option_chain(
                                 if vega is None:
                                     vega = _bs_vega(spot, strike, T, iv, r=_gr, q=_gq)
                                 mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
+                                # Built from the last trade only when there is no quote at all:
+                                # a zero bid under a live ask means nobody is buying (v5.51).
+                                quote_est = bid <= 0 and ask <= 0 and last > 0
                                 out.append({
                                     "strike": strike,
-                                    "bid": bid or mid * 0.97,
-                                    "ask": ask or mid * 1.03,
+                                    "bid": last * 0.97 if quote_est else bid,
+                                    "ask": last * 1.03 if quote_est else ask,
+                                    "quote_est": quote_est,
                                     "last": last or mid,
                                     "volume": int(r.get("volume") or 0),
                                     "openInterest": int(r.get("openInterest") or 0),
@@ -2524,10 +2528,12 @@ def load_option_chain(
             last = safe_float(getattr(r, "lastPrice", 0))
             iv = safe_float(getattr(r, "impliedVolatility", 0))
             mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
+            quote_est = bid <= 0 and ask <= 0 and last > 0      # same rule as Schwab's, above
             out.append({
                 "strike": strike,
-                "bid": bid or mid * 0.97,
-                "ask": ask or mid * 1.03,
+                "bid": last * 0.97 if quote_est else bid,
+                "ask": last * 1.03 if quote_est else ask,
+                "quote_est": quote_est,
                 "last": last or mid,
                 "volume": safe_int(getattr(r, "volume", 0)),
                 "openInterest": safe_int(getattr(r, "openInterest", 0)),

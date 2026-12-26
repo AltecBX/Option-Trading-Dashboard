@@ -5589,7 +5589,8 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
 
   const leg = React.useMemo(
     () => legs.find(l => l.strike === Number(strike)) || null, [legs, strike]);
-  const legMid = leg ? ((leg.bid > 0 && leg.ask > 0) ? (leg.bid + leg.ask) / 2 : (leg.last || 0)) : 0;
+  // No bid under a live ask is half the ask, never the last trade (v5.51).
+  const legMid = leg ? (leg.ask > 0 ? ((leg.bid || 0) + leg.ask) / 2 : (leg.last || 0)) : 0;
 
   // Days to exp derived from the SELECTED expiration, not a manual field.
   const selExpMeta = expList.find(e => e.date === selExp);
@@ -10269,7 +10270,8 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
       const map = p.type === "call" ? callMap : putMap;
       const row = map[skey(p.strike)];
       if (expMatches && row) {
-        const mid = row.bid > 0 ? (row.bid + row.ask) / 2 : (row.last || row.ask || 0);
+        // No bid under a live ask is half the ask, never the last trade (v5.51).
+        const mid = row.ask > 0 ? ((row.bid || 0) + row.ask) / 2 : (row.bid || row.last || 0);
         currentPremium = mid;
         status = "live";
       } else if (bsPrice && p.iv && dte > 0) {
@@ -16688,8 +16690,11 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
         {p.relaxed && (
           <div className="wos-relaxed" title={S.note || ""}>best available — see note</div>
         )}
-        <Row l="Credit · bid/mid" v={<span className="num">{p.bid != null ? fmt$(p.bid, 2) : "—"} / {fmt$(p.mid, 2)}</span>}
-             tip="Live chain bid and mid for this contract." />
+        {p.quote_est
+          ? <Row l="Last trade · not live" tone="bad" v={<span className="num">{fmt$(p.mid, 2)}</span>}
+                 tip="There is no bid or ask on this strike right now, so this is its last trade. It may be old. Check the live bid before you sell." />
+          : <Row l="Credit · bid/mid" v={<span className="num">{p.bid != null ? fmt$(p.bid, 2) : "—"} / {fmt$(p.mid, 2)}</span>}
+                 tip="Live chain bid and mid for this contract." />}
         <Row hot l="Breakeven" v={<span className="num">{fmt$(p.breakeven, 2)} · {fp(p.cushion_pct)}</span>}
              tip="Strike ∓ the credit, and how far price is from it. The real cushion." />
         <Row hot l="Assigned odds"
@@ -16842,7 +16847,7 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
           const mkt = p.p_otm == null ? null : 100 - p.p_otm;
           return (
             <div className="wos-plain" title="The same numbers as the column on the right, said once in plain words.">
-              Sell the <b>{fmt$(p.strike, p.strike >= 1000 ? 0 : 2)} {lead}</b> for about <b>{fmt$(p.mid, 2)}</b>.
+              Sell the <b>{fmt$(p.strike, p.strike >= 1000 ? 0 : 2)} {lead}</b> for about <b>{fmt$(p.mid, 2)}</b>{p.quote_est ? " (its last trade, not a live quote)" : ""}.
               {" "}Over <b>{p.sample}</b> matching {plan.sessions}-session stretches {ticker} closed {word} it{" "}
               <b>{pct0(p.itm_pct)}</b> of the time{mkt != null ? <React.Fragment>, and the option market puts it at <b>{pct0(mkt)}</b></React.Fragment> : null}.
               {p.ev_ann_pct != null && (
@@ -16855,6 +16860,9 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
             </div>
           );
         })()}
+        {plan && plan.quote_note && (
+          <div className="wos-plan-note" title="The option market is shut, so there is nothing live to price against.">{plan.quote_note}</div>
+        )}
         {plan && !plan.ok && plan.note && (
           <div className="wos-plan-note" title="The engine ran and found nothing it would sell. That is an answer.">{plan.note}</div>
         )}
@@ -16885,14 +16893,17 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
 function LegacySide({ label, c, side, currentPrice, baselinePrice, rows, weeks, dte,
                       emPct, emUp, emDn, emFromBand }) {
   const col = side === "put" ? "var(--up)" : "var(--down)";
-  const chainOK = o => o && o.strike != null && ((o.bid || 0) > 0 || (o.ask || 0) > 0);
-  const midOf = o => (o.bid > 0 && o.ask > 0) ? (o.bid + o.ask) / 2 : (o.bid || o.ask || null);
+  // No bid, no credit: the ask is not what a seller gets (v5.51).
+  const chainOK = o => o && o.strike != null && (o.bid || 0) > 0;
+  const midOf = o => o.ask > 0 ? (o.bid + o.ask) / 2 : o.bid;
   const NA = <span className="wos-na">Data unavailable</span>;
   if (!chainOK(c)) {
     return (
       <div className="wos-side">
         <div className="wos-side-h" style={{ color: col }}>{label}</div>
-        <div className="wos-na" style={{ padding: "8px 0" }}>Data unavailable</div>
+        <div className="wos-na" style={{ padding: "8px 0" }}>
+          {c && c.strike != null && c.ask > 0 ? `No bid on the ${fmt$(c.strike, 2)}, so nothing to sell it for` : "Data unavailable"}
+        </div>
       </div>
     );
   }

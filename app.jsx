@@ -9100,7 +9100,7 @@ function App() {
                           // is +1 for long, -1 for short.
                           const midOfCell = (q) => {
                             if (!q) return 0;
-                            if (q.bid > 0 && q.ask > 0) return (q.bid + q.ask) / 2;
+                            if (q.ask > 0) return ((q.bid || 0) + q.ask) / 2;   // no bid: half the ask (v5.51)
                             return q.last || q.bid || q.ask || 0;
                           };
                           const addLeg = (side, dir) => {
