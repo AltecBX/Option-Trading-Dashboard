@@ -262,15 +262,31 @@ def _streak_metrics(closes: list) -> dict:
     return out
 
 
-def _despike(closes: list) -> list:
+_BIG_MOVE = 0.35        # a one-day move past this is checked before it is believed
+
+
+def _volume_confirms(closes: list, vols: list, i: int) -> bool:
+    """Did bar i trade at least twice its usual SHARES and twice its usual
+    DOLLARS (20 bars before it)? A real 35% day always does. A stray 10x
+    print has the dollars but not the shares; a split the history has not
+    caught up with has the shares but not the dollars."""
+    past = [(c, v) for c, v in zip(closes[max(0, i - 20):i], vols[max(0, i - 20):i])
+            if c > 0 and v == v and v > 0]
+    if len(past) < 5 or not vols[i] == vols[i] or closes[i] <= 0:
+        return False
+    shares = sum(v for _c, v in past) / len(past)
+    dollars = sum(c * v for c, v in past) / len(past)
+    return vols[i] >= 2 * shares and vols[i] * closes[i] >= 2 * dollars
+
+
+def _despike(closes: list, vols: list | None = None) -> list:
     """Remove isolated bad prints from a daily close series. yfinance
     occasionally returns a single bar that is wildly off (a stray 10x print,
-    a 0, a duplicated row) which then poisons last / 52-week-high / % moves.
-    A point is replaced by the median of its neighbors only when it deviates
-    >35% from BOTH neighbors in the SAME direction (a spike that reverts) —
-    real earnings gaps don't revert the next day, so they're left intact.
-    The last bar has no right neighbor, so we compare it to the median of
-    the prior 5 bars and clamp only an implausible (>35%) lone move."""
+    a 0, a duplicated row) which then poisons 52-week-high / % moves.
+    A point is replaced by the average of its neighbors only when it deviates
+    >35% from BOTH neighbors in the SAME direction (a spike that reverts) and
+    its volume does not say it really traded there. The last bar has no right
+    neighbor to judge it by: that one is _settle_last_bar's (v5.51)."""
     if len(closes) < 5:
         return closes
     out = list(closes)
@@ -281,23 +297,69 @@ def _despike(closes: list) -> list:
         up = b / a - 1.0
         dn = b / c - 1.0
         # spike: jumps >35% vs prev AND falls back >35% vs next (same sign)
-        if abs(up) > 0.35 and abs(dn) > 0.35 and (up > 0) == (dn > 0):
+        if abs(up) > _BIG_MOVE and abs(dn) > _BIG_MOVE and (up > 0) == (dn > 0) \
+                and not (vols and _volume_confirms(closes, vols, i)):
             out[i] = (a + c) / 2.0
-    # Last-bar guard: a lone final print that is >35% off the recent median
-    # is almost always a bad/partial bar from the data feed.
-    tail = [x for x in out[-6:-1] if x > 0]
-    if tail and out[-1] > 0:
-        med = sorted(tail)[len(tail) // 2]
-        if med > 0 and abs(out[-1] / med - 1.0) > 0.35:
-            out[-1] = med
     return out
 
 
+def _yahoo_quote(sym: str) -> tuple | None:
+    """(price, previous close) from Yahoo's quote service, which is separate
+    from the daily bars the scan downloads."""
+    try:
+        info = yf.Ticker(sym).info or {}
+    except Exception:
+        return None
+    px = _num(info.get("regularMarketPrice") or info.get("currentPrice"))
+    pc = _num(info.get("regularMarketPreviousClose") or info.get("previousClose"))
+    return (px, pc) if px and pc and px > 0 and pc > 0 else None
+
+
+def _settle_last_bar(sym: str, sub) -> tuple:
+    """(the frame to read, is its last price known?) — v5.51.
+
+    A last close more than 35% from the one before is either the biggest day
+    this stock has had or a bad print, and the bar alone cannot say which. It
+    used to be overwritten with the old price, so a -45% earnings day read
+    as flat and the day after as "+83%".
+
+    Asked in order: Yahoo's quote (same price AND its own day move is that
+    big: real; a price near yesterday's: the bar was bad, use the quote),
+    then the bar's volume. If neither can vouch for it the bar is left out
+    and the row shows no price rather than a guess."""
+    vol = sub["Volume"] if "Volume" in sub else None
+    close = sub["Close"].dropna()
+    if len(close) < 5:
+        return sub, True
+    closes = [float(x) for x in close]
+    vols = [float(x) for x in vol.reindex(close.index)] if vol is not None else None
+    last, prev = closes[-1], _despike(closes, vols)[-2]
+    if prev <= 0 or abs(last / prev - 1.0) <= _BIG_MOVE:
+        return sub, True
+    quote = _yahoo_quote(sym)
+    if quote:
+        px, before = quote
+        if last > 0 and abs(px / last - 1.0) <= 0.10 and abs(px / before - 1.0) > 0.30 \
+                and (px > before) == (last > prev):
+            return sub, True
+        if abs(px / prev - 1.0) <= _BIG_MOVE:
+            sub = sub.copy()
+            cols = [c for c in ("Open", "High", "Low", "Close") if c in sub]
+            sub[cols] = sub[cols].astype(float)
+            sub.loc[close.index[-1], cols] = px
+            return sub, True
+    elif vols and _volume_confirms(closes, vols, len(closes) - 1):
+        return sub, True
+    return sub.loc[sub.index < close.index[-1]], False
+
+
 def _price_metrics(close: "pd.Series", vol: "pd.Series") -> dict | None:
-    closes = [float(x) for x in close.dropna().tolist()]
+    close = close.dropna()
+    closes = [float(x) for x in close.tolist()]
     if len(closes) < 20:
         return None
-    closes = _despike(closes)
+    closes = _despike(closes, [float(x) for x in vol.reindex(close.index)] if vol is not None else None)
+    close = pd.Series(closes, index=close.index)    # the week and month returns read the same bars
     last = closes[-1]
     sma = lambda n: float(np.mean(closes[-n:])) if len(closes) >= n else None
     ma20, ma50, ma200 = sma(20), sma(50), sma(200)
@@ -824,6 +886,7 @@ def _scan_one(sym: str, sub, flow_fn, do_flow: bool = True, prior_row: dict | No
     a fresh (rate-limited) UW call, carry its flow columns over from prior_row
     (its last scan) so the board stays populated and the scan stays fast."""
     try:
+        sub, known = _settle_last_bar(sym, sub)
         close = sub["Close"].dropna()
         vol = sub["Volume"] if "Volume" in sub else None
     except Exception:
@@ -831,6 +894,8 @@ def _scan_one(sym: str, sub, flow_fn, do_flow: bool = True, prior_row: dict | No
     pm = _price_metrics(close, vol)
     if not pm:
         return None
+    if not known:                    # the rest of the row is as of the session before
+        pm["last"] = pm["change"] = None
     row = {"symbol": sym}
     row.update(pm)
     # Today's open (last daily bar's open) for the "% From Open" column. During
@@ -839,7 +904,7 @@ def _scan_one(sym: str, sub, flow_fn, do_flow: bool = True, prior_row: dict | No
     # session's open until a during-/after-hours scan supersedes them.
     try:
         o = sub["Open"].dropna()
-        row["open"] = round(float(o.iloc[-1]), 4) if len(o) else None
+        row["open"] = round(float(o.iloc[-1]), 4) if known and len(o) else None
     except Exception:
         row["open"] = None
     row.update(_fundamentals(sym))
