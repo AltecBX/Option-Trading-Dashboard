@@ -40,6 +40,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import capture_health as health
+import forward_test as _fwd
 
 AUDIT_VERSION = "invest-audit-1.0.0"
 
@@ -392,11 +393,16 @@ def _audit_contract(symbol: str, day: str, row: dict) -> list:
     if not contract:
         return []
     out = []
-    preferred = row.get("preferred_structure")
+    # The stored contract is the RECOMMENDATION's (v5.51): with a put
+    # recommended and shares ranked first by the comparator, a right row was
+    # reported. The comparator's choice counts when no option was recommended.
+    asked = row.get("entry_verdict")
+    if not asked or not _fwd.contract_required_for(asked):
+        asked = row.get("preferred_structure")
     named = contract.get("structure")
-    if preferred and named and preferred != named:
+    if asked and named and not _fwd._structures_agree(asked, named):    # noqa: SLF001
         out.append(_finding(CONTRACT_MISMATCH, symbol, day,
-                            f"the row prefers {preferred} and the stored "
+                            f"the row recommends {asked} and the stored "
                             f"contract is a {named}"))
     bid, ask = contract.get("bid"), contract.get("ask")
     if (isinstance(bid, (int, float)) and isinstance(ask, (int, float))

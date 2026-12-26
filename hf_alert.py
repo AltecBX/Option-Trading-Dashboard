@@ -61,8 +61,13 @@ PRIORITY = {ACTIVIST: 1, CROWDING: 1, FILING: 0, REPORT: 0}
 
 # A SCHEDULE 13D means an activist has crossed 5% with intent, and it carries
 # a five-business-day filing clock. 13G is the passive cousin and is not an
-# event; the fund cards already refuse to treat it as activity.
+# event; the fund cards already refuse to treat it as activity. Forms are
+# compared through S.short_form: EDGAR writes "SCHEDULE 13D" since December
+# 2024, and looking for the old name alone meant this never fired (v5.51).
 ACTIVIST_FORMS = ("SC 13D", "SC 13D/A")
+# A 13D whose document could not be read yet has no company to name. It waits
+# this many days for one, then goes out saying so.
+UNREAD_WAIT_DAYS = 2
 
 DEFAULT_KINDS = (ACTIVIST, CROWDING, FILING, REPORT)
 CAP = 6                 # pushes per run, however much is waiting
@@ -96,7 +101,7 @@ def crowding_state(board: dict | None) -> dict:
     comparison that decides a crowding alert is against the state at the
     last alert, not against the previous week."""
     rows = ((board or {}).get("crowding") or {}).get("markets") or []
-    return {r.get("key"): r.get("state") for r in rows if r.get("key")}
+    return {r.get("key"): r.get("state") for r in rows if r.get("key") and r.get("state")}
 
 
 # ── the candidates ──────────────────────────────────────────────────────────
@@ -106,14 +111,20 @@ def activist_filings(funds: dict | None, today: date | None = None) -> list[dict
     the fund — it comes from a filing that fund signed."""
     out = []
     for row in (funds or {}).get("new_filings") or []:
-        form = str(row.get("form") or "").upper()
-        if not any(form.startswith(f) for f in ACTIVIST_FORMS):
+        if not S.short_form(row.get("form")).startswith(ACTIVIST_FORMS):
             continue
+        # `issuer` is the company, read from the filing. `company` in the
+        # index is the manager's own legal name.
+        issuer, ago = row.get("issuer"), _days_ago(row.get("filed"), today)
+        if not issuer and ago is not None and ago < UNREAD_WAIT_DAYS:
+            continue
+        ref = f"{row.get('accession') or ''}:{row.get('key') or ''}"
         out.append({
-            "kind": ACTIVIST, "key": f"13d:{row.get('accession') or ''}:{row.get('key') or ''}",
+            "kind": ACTIVIST, "key": f"13d:{ref}",
+            "seen_as": f"filing:{ref}",       # what this same filing was called before v5.51
             "fund": row.get("manager"), "form": row.get("form"),
-            "issuer": row.get("company"), "public_on": row.get("filed"),
-            "days_ago": _days_ago(row.get("filed"), today),
+            "issuer": issuer, "percent": row.get("percent"), "public_on": row.get("filed"),
+            "days_ago": ago,
             "class": S.VERIFIED, "sub": "FILING",
         })
     return out
@@ -138,6 +149,7 @@ def crowding_changes(board: dict | None, last: dict | None) -> list[dict]:
         m = rows.get(key) or {}
         out.append({
             "kind": CROWDING, "key": f"crowd:{key}:{was}>{state}:{m.get('as_of') or ''}",
+            "market_key": key,
             "market": m.get("market") or key, "state": state, "was": was,
             "side": m.get("side"), "as_of": m.get("as_of"),
             "entered": state == CROWDED,
@@ -151,8 +163,7 @@ def new_filings(funds: dict | None, today: date | None = None) -> list[dict]:
     own, louder kind — and never a 13G, which is a passive notice."""
     out = []
     for row in (funds or {}).get("new_filings") or []:
-        form = str(row.get("form") or "").upper()
-        if any(form.startswith(f) for f in ACTIVIST_FORMS) or form.startswith("SC 13G"):
+        if S.short_form(row.get("form")).startswith(ACTIVIST_FORMS + ("SC 13G",)):
             continue
         out.append({
             "kind": FILING, "key": f"filing:{row.get('accession') or ''}:{row.get('key') or ''}",
@@ -217,7 +228,7 @@ def select(rows, sent_keys=None, *, primed: bool = True, cap: int = CAP,
     for r in rows or []:
         if r["kind"] not in kinds:
             held.append({**r, "held": "this kind is switched off"})
-        elif r["key"] in sent_keys:
+        elif r["key"] in sent_keys or r.get("seen_as") in sent_keys:
             held.append({**r, "held": "already sent"})
         elif not primed:
             held.append({**r, "held": "the first run records what it finds and sends nothing"})
@@ -226,8 +237,8 @@ def select(rows, sent_keys=None, *, primed: bool = True, cap: int = CAP,
     over = send[cap:]
     send = send[:cap]
     for r in over:
-        held.append({**r, "held": f"more than {cap} at once — it will go out on the next run"})
-    return {"send": send, "held": held, "n_send": len(send), "n_held": len(held),
+        held.append({**r, "held": f"more than {cap} at once — not pushed, it is on the Hedge Funds tab"})
+    return {"send": send, "held": held, "n_send": len(send), "n_held": len(held), "n_over": len(over),
             "primed": primed, "cap": cap,
             # Everything seen is remembered whether or not it was sent. A
             # held alert must not arrive later as though it were new — the
@@ -252,11 +263,19 @@ def render(row: dict) -> dict:
                else f" — {ago} days ago" if isinstance(ago, int) and ago > 1
                else "")
         who = row.get("fund") or "A watched manager"
-        what = row.get("issuer") or "a company it has not named here"
+        what = row.get("issuer") or "a company this app could not read from the filing"
+        pct = row.get("percent")
+        stake = f" It reports {pct:g}% of the class." if isinstance(pct, (int, float)) else ""
+        # An amendment can report a stake sold down to nothing, so it does
+        # not get the sentence about a new one (v5.51).
+        means = ("This is an amendment: something in an earlier 13D changed, such as the size of "
+                 "the stake or the plan."
+                 if S.short_form(row.get("form")).endswith("/A") else
+                 "A 13D means a stake of more than 5% with intent, and it had to be filed within "
+                 "five business days.")
         return {"title": "Activist filing",
-                "message": (f"{who} filed a {row.get('form') or 'SCHEDULE 13D'} on {what}. "
-                            f"Filed {when}{age}. A 13D means a stake of more than 5% with "
-                            "intent, and it had to be filed within five business days."),
+                "message": (f"{who} filed a {row.get('form') or 'SCHEDULE 13D'} on {what}.{stake} "
+                            f"Filed {when}{age}. {means}"),
                 "priority": p}
     if kind == CROWDING:
         m = row.get("market") or "A market"
@@ -296,11 +315,17 @@ def build(board=None, funds=None, report=None, *, last_crowding=None, sent_keys=
     picked = select(rows, sent_keys, primed=primed, cap=cap, kinds=kinds)
     for r in picked["send"]:
         r["rendered"] = render(r)
+    if picked["n_over"] and picked["send"]:
+        n = picked["n_over"]
+        picked["send"][-1]["rendered"]["message"] += (
+            f" {n} more {'is' if n == 1 else 'are'} on the Hedge Funds tab.")
     return {
         "version": HF_ALERT_VERSION, "as_of": as_of,
         **picked,
         "n_candidates": len(rows),
-        "crowding_state": crowding_state(board),
+        # Laid over the last one (v5.51): a market this read had no data for
+        # keeps its last known state, so its next change is still a change.
+        "crowding_state": {**(last_crowding or {}), **crowding_state(board)},
         "attribution_ok": attribution_ok(rows),
         "note": ("Alerts fire on a CHANGE, never on a state — a market that is crowded every "
                  "week is not news on any of them. Nothing is ever sent twice, the first run "

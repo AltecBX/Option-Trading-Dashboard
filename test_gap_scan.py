@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import gap_engine as ge
@@ -111,6 +112,7 @@ def wire(tmp, sc, watchlist=None, catalyst=None, offerings=None, fda=None):
     gs._HYST.clear()
     gs._PREV_ROWS.clear()
     gs._DAILY_CACHE.clear()
+    gs._REFUSED.clear()
     gs.configure(
         schwab_getter=lambda: sc,
         watchlist_fn=lambda: {"starred": [], "all": watchlist or ["FAKE"]},
@@ -603,6 +605,96 @@ class TestRecordToday(unittest.TestCase):
             self.assertEqual(len(ev), 1)
             self.assertTrue(ev[0].get("pm", {}).get("checkpoints"))
             self.assertIn("minute", ev[0]["outcomes"])
+
+
+class TestTodayIsNotHistory(unittest.TestCase):
+    """v5.51: today's gap went into the store at the first look, minutes
+    after the open, and into the very base rate it was judged by. Its minute
+    path was filed as whole and never asked for again."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        gap_days, minute_days = fady_history()
+        past = daily_bars(gap_days)
+        self.pc = past[-1]["close"]
+        self.sc = FakeSchwab(gap_days, minute_days, {"FAKE": quote(self.pc * 1.06, self.pc)})
+        self.whole = minute_day(TODAY, self.pc, pm_peak_pct=7.0, open_gap_pct=6.0, fade_to_pct=3.5)
+        self.today = (1.06, 1.062, 1.059, 1.061)
+        wire(self.tmp.name, self.sc)
+        gs._DAILY_FN = lambda s, d: {"source": "schwab", "bars": past + [
+            {"date": TODAY.isoformat() + "T12:00:00-04:00", "volume": 5e6,
+             **{k: self.pc * x for k, x in zip(("open", "high", "low", "close"), self.today)}}]}
+
+    def at(self, h, m, day=TODAY):
+        gs._DAILY_CACHE.clear()
+        self.sc.minute_days[TODAY.isoformat()] = self.whole[:150 + max(0, (h - 9) * 60 + m - 30)] \
+            if day == TODAY else self.whole
+        return datetime.combine(day, dtime(h, m), tzinfo=ET)
+
+    def look(self, now):
+        with mock.patch.object(gs, "_now_et", lambda: now):
+            return gs.analyze_symbol("FAKE", self.sc.quotes["FAKE"], {}, backfill_budget=3)
+
+    def test_the_running_session_is_neither_history_nor_filed(self):
+        d = self.look(self.at(9, 36))
+        store = gs.load_store("FAKE")
+        self.assertEqual(12, d["row"]["n"])
+        self.assertNotIn(TODAY.isoformat(), [e["date"] for e in store["events"]])
+        self.assertNotIn(TODAY.isoformat(), store["minute_scanned"])
+        self.assertNotIn(TODAY.isoformat(), [c[1] for c in self.sc.minute_calls])
+
+    def test_the_whole_session_is_filed_the_next_morning(self):
+        self.look(self.at(9, 36))
+        self.today = (1.06, 1.065, .99, .995)
+        self.look(self.at(8, 0, TODAY + timedelta(days=3)))
+        ev = [e for e in gs.load_store("FAKE")["events"] if e["date"] == TODAY.isoformat()][0]
+        self.assertEqual(91, ev["outcomes"]["minute"]["n_bars"])
+        self.assertGreater(ev["outcomes"]["daily"]["fav_pct"], 6)
+
+    def test_after_the_close_today_is_filed_but_not_its_own_base_rate(self):
+        self.assertEqual(12, self.look(self.at(16, 30))["row"]["n"])
+        self.assertIn(TODAY.isoformat(), [e["date"] for e in gs.load_store("FAKE")["events"]])
+
+    def test_a_refused_minute_call_is_not_an_empty_day(self):
+        dates = [e["date"] for e in gs.refresh_daily_events("FAKE", gs.load_store("FAKE"), self.at(8, 0))["events"]]
+        kept = dict(self.sc.minute_days)
+        store = gs.refresh_daily_events("FAKE", gs.load_store("FAKE"), self.at(8, 0))
+        for d in dates:
+            del self.sc.minute_days[d]
+        gs.enrich_minutes("FAKE", store, budget=3, now=self.at(8, 0))
+        self.assertEqual({}, store["minute_scanned"])
+        self.sc.minute_days = {**kept, dates[-1]: []}                 # an answer: nothing traded
+        gs._REFUSED.clear()
+        gs.enrich_minutes("FAKE", store, budget=3, now=self.at(8, 0))
+        self.assertEqual({dates[-1]: "empty", dates[-2]: "ok", dates[-3]: "ok"}, store["minute_scanned"])
+
+    def test_one_refused_day_does_not_hold_up_the_others(self):
+        store = gs.refresh_daily_events("FAKE", gs.load_store("FAKE"), self.at(8, 0))
+        dates = [e["date"] for e in store["events"]]
+        del self.sc.minute_days[dates[-1]]
+        for _ in range(2):
+            gs.enrich_minutes("FAKE", store, budget=1, now=self.at(8, 0))
+        self.assertEqual({dates[-2]: "ok"}, store["minute_scanned"])
+
+    def test_what_was_filed_wrongly_before_is_asked_for_once_more(self):
+        store = gs.refresh_daily_events("FAKE", gs.load_store("FAKE"), self.at(8, 0))
+        gs.enrich_minutes("FAKE", store, budget=20, now=self.at(8, 0))
+        dates = [e["date"] for e in store["events"]]
+        for e in store["events"]:
+            e["outcomes"].setdefault("minute", {})["n_bars"] = 390
+        store["events"][-2]["outcomes"]["minute"]["n_bars"] = 6        # cut off at 9:36
+        store["minute_scanned"][dates[-3]] = "empty"
+        store.pop("rechecked")
+        gs._save_store("FAKE", store)
+        with mock.patch.object(gs, "_now_et", lambda: self.at(8, 0)):
+            old = gs.load_store("FAKE")
+            gs._save_store("FAKE", old)
+            again = gs.load_store("FAKE")
+        self.assertEqual({dates[-2], dates[-3]}, set(dates) - set(old["minute_scanned"]))
+        self.assertNotIn("minute", old["events"][-2]["outcomes"])
+        self.assertEqual(old["minute_scanned"], again["minute_scanned"])
+        self.assertTrue(again["rechecked"])
 
 
 class TestEventsPayload(unittest.TestCase):

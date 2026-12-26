@@ -16,6 +16,7 @@ Everything runs against a temporary data directory with injected providers;
 no network, no real filings.
 """
 
+import copy
 import json
 import os
 import shutil
@@ -23,11 +24,13 @@ import tempfile
 import time
 import unittest
 from datetime import date, datetime, timedelta
+from unittest import mock
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
 import fundamentals as F
 import invest_scan as S
+import share_history
 
 
 def iso(hours_ago=0.0):
@@ -110,6 +113,13 @@ class InvestBase(unittest.TestCase):
     SYM = "SMPL"
 
     def setUp(self):
+        # SMPL is a real ticker: with options_dashboard loaded by another
+        # suite, its splits would come from the network.
+        pin = mock.patch.object(share_history, "_SPLITS_FN", None)
+        pin.start()
+        self.addCleanup(pin.stop)
+        F._SPLITS_OK.clear()
+        F._TODAY_MEM.clear()
         self.dir = tempfile.mkdtemp(prefix="invest-test-")
         self.quote = {"price": 10.0, "source": "test quote", "as_of": iso()}
         self.estimates = None
@@ -149,6 +159,23 @@ class TestSnapshot(InvestBase):
         self.assertAlmostEqual(s["earnings_yield_pct"], 4.6)
         self.assertAlmostEqual(s["fcf_yield_pct"], 4.8)
         self.assertAlmostEqual(s["net_margin_pct"], 10.0)
+
+    def test_a_split_after_the_last_report(self):
+        # v5.51: filed on 2026-02-01, ten for one on 2026-03-02, today's price
+        # on the new shares. The app showed a P/E of 2.2 and a $100 company.
+        import share_history
+        saved = share_history._SPLITS_FN
+        share_history._SPLITS_FN = lambda s: [("2026-03-02", 10.0)]
+        self.quote["price"] = 1.0
+        try:
+            s = S.snapshot(self.SYM, force=True)
+            d = S.drivers(self.SYM)
+        finally:
+            share_history._SPLITS_FN = saved
+        self.assertAlmostEqual(s["trailing_pe"], 10.0 / 0.46)
+        self.assertAlmostEqual(s["market_cap"], 1000.0)
+        self.assertAlmostEqual(s["fcf_yield_pct"], 4.8)
+        self.assertAlmostEqual(d["inputs"]["reported_eps_current"], 0.046)
 
     def test_year_over_year_uses_the_prior_twelve_months(self):
         s = S.snapshot(self.SYM, force=True)
@@ -450,6 +477,12 @@ class ValuationBase(InvestBase):
             gaap[name]["units"][unit] = [
                 fact(r["start"], r["end"], val, filed=r["filed"])
                 for r in eps_history(28)]
+        # The same eight quarters of sales and profit, on the same recent
+        # dates: a filer whose sales stopped a year before its earnings has no
+        # current sales (v5.51), and this fixture is not about that one.
+        for name in ("Revenues", "NetIncomeLoss"):
+            for r, q in zip(gaap[name]["units"]["USD"], eps_history(28)[-8:]):
+                r.update(start=q["start"], end=q["end"], filed=q["filed"])
         F._MEM[self.SYM] = (time.time(), f)
         self.bars = daily_bars()
 
@@ -550,6 +583,23 @@ class TestQualityBlock(ValuationBase):
         self.assertEqual(len(q["components"]), len(S.engine.QUALITY_INPUTS))
         for c in q["components"]:
             self.assertTrue(c["score"] is not None or c["reason"])
+
+    def test_debt_that_cannot_be_told_is_not_zero_debt(self):
+        # Deere, Caterpillar, T-Mobile: long-term debt no longer tagged in
+        # the standard fields. Return on capital read it as no debt at all.
+        f = copy.deepcopy(self._facts())
+        gaap = f["facts"]["us-gaap"]
+        end = max(r["end"] for r in gaap["Revenues"]["units"]["USD"])
+        gaap["OperatingIncomeLoss"] = copy.deepcopy(gaap["Revenues"])
+        for tag, day, val in (("Assets", end, 9e9), ("StockholdersEquity", end, 2e9),
+                              ("CashAndCashEquivalentsAtCarryingValue", end, 1e9),
+                              ("LongTermDebtNoncurrent", "2022-05-01", 3e10)):
+            gaap[tag] = {"units": {"USD": [{"end": day, "val": val, "filed": day, "form": "10-Q"}]}}
+        by = {c["key"]: c for c in S.quality_block(
+            self.SYM, f, S.engine.business_type("3571"), None)["components"]}
+        for key in ("roic", "leverage"):
+            self.assertIsNone(by[key]["score"], key)
+            self.assertIn("not tagged", by[key]["reason"], key)
 
     def test_a_bank_is_refused_the_measures_that_do_not_describe_it(self):
         btype = S.engine.business_type("6021")
@@ -932,6 +982,37 @@ class TestPhase3Payload(Phase3Base):
         p = S.payload(self.SYM, force=True)
         if p["entry"]["verdict"] in ("WAIT", "AVOID", "TOSS UP"):
             self.assertTrue(p["entry"]["what_would_change"])
+
+
+class TestReportsMissingFromSecsData(Phase3Base):
+    """v5.51: Citigroup, December 2026. One missing report is a caution; two
+    is no answer."""
+
+    def missing(self, n):
+        saved = F.reports_missing
+        self.addCleanup(lambda: setattr(F, "reports_missing", saved))
+        days = ["2026-11-05", "2026-08-06"][-n:]
+        F.reports_missing = lambda s, f: [{"form": "10-Q", "date": d, "after": "2026-05-07"} for d in days]
+        S._MEM.clear()
+        return S.payload(self.SYM)
+
+    def test_one_missing_caps_the_valuation_and_says_so_first(self):
+        S._MEM.clear()
+        before = S.payload(self.SYM)["fair_value"]
+        p = self.missing(1)
+        self.assertTrue(p["ok"])
+        self.assertIn("10-Q filed 2026-08-06 is not in it", p["verdict"]["reasons"][0])
+        self.assertIn(p["fair_value"]["confidence_level"], ("LOW", "UNRELIABLE"))
+        self.assertLessEqual(p["fair_value"]["buy_zone"], before["buy_zone"])
+
+    def test_two_missing_is_not_rated(self):
+        p = self.missing(2)
+        self.assertFalse(p["ok"])
+        self.assertIn("Nothing is rated until SEC adds them", p["unavailable_reason"])
+        self.assertIsNone(p["eps_ttm"])
+        self.assertIsNone(p["market_cap"])
+        self.assertFalse(p["fair_value"]["available"])
+        self.assertEqual("INSUFFICIENT DATA", p["verdict"]["verdict"])
 
 
 class TestPhase3Snapshot(Phase3Base):

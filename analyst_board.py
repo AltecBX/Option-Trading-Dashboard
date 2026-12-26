@@ -55,6 +55,7 @@ except Exception:                       # pragma: no cover
     _sector_map = None
 
 import analyst_client
+import phone_push
 
 try:
     import schwab_client
@@ -208,7 +209,8 @@ _STATE: dict[str, Any] = {
     "fast_last_ts": 0.0,     # epoch of the last attempt, for the cadence gate
     "fast_added": 0,         # rows the last poll added
     "fast_error": None,
-    "pushed": [],            # "TICKER|firmkey|date" keys already sent, persisted
+    "pushed": [],            # "TICKER|firmkey|date|…" keys already sent, persisted
+    "push_failed": {},       # key -> epoch of its first refused delivery, persisted
 }
 
 # Fast lane cadence. Two days of tape so a note that printed after the
@@ -224,7 +226,12 @@ FAST_LANE_ENRICH_CAP = 6
 # Per-ticker history lookups per poll, for watchlist notes whose prior is
 # older than the tape (see refresh_fast_lane).
 FAST_LANE_PRIOR_LOOKUPS = 8
-_PUSHED_CAP = 600
+# How long a sent key is kept, and how long a refused push is tried again
+# (v5.51). The sender answers False both when the service refused and when
+# none is set up, so without the second limit, setting push up at 3 PM would
+# deliver the whole day's notes at once.
+PUSHED_KEEP_DAYS = 7
+PUSH_RETRY_SEC = 2 * 3600
 _THREAD: threading.Thread | None = None
 
 
@@ -580,7 +587,7 @@ def _scan_worker(symbols: list[str], recent_days: int) -> None:
             # row Yahoo has not caught up to yet, and this sweep reads Yahoo.
             kept = [a for a in _STATE["actions"]
                     if a.get("source") == analyst_client.UW_SOURCE]
-            merged = _merge_actions(actions, _recent_rows(kept, max(recent_days, FAST_LANE_DAYS)))
+            merged = _merge_actions(actions, _recent_rows(kept, max(recent_days, _lane_days())))
             merged.sort(key=lambda a: -(a.get("score") or 0))
             _STATE["actions"] = merged
             _STATE["last_scan"] = _now_iso()
@@ -635,6 +642,32 @@ def _push_key(a: dict) -> str:
     so the later note is pushed too."""
     nt = a.get("new_target")
     return "|".join(_action_key(a)) + f"|{a.get('action_class') or ''}|{nt if nt is not None else ''}"
+
+
+def _last_poll_end(now_et: datetime) -> datetime:
+    """When polling last stopped before today: 8 PM ET on the previous
+    weekday, less ten minutes for a note that reaches the feed late (v5.51).
+    A note newer than this has had no poll that could push it."""
+    d = now_et.date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return (datetime(d.year, d.month, d.day, tzinfo=now_et.tzinfo)
+            + timedelta(minutes=FAST_LANE_END_MIN - 10))
+
+
+def _lane_days() -> int:
+    """Two days of tape, and on a Monday back to Friday's last poll (v5.51)."""
+    now_et = datetime.now(analyst_client._et_zone())
+    return max(FAST_LANE_DAYS, (now_et.date() - _last_poll_end(now_et).date()).days)
+
+
+def _keep_recent_keys(keys, today_et: str) -> list[str]:
+    """Drop the keys of days long past (v5.51). The list used to be cut to
+    600 by the alphabet, so once it was full an AAPL note was forgotten the
+    moment it was sent, and went out again every two minutes all day."""
+    oldest = (datetime.strptime(today_et, "%Y-%m-%d").date()
+              - timedelta(days=PUSHED_KEEP_DAYS)).isoformat()
+    return [k for k in keys if (k.split("|") + ["", "", ""])[2] >= oldest]
 
 
 def _uw_history_for(ticker: str) -> list[dict]:
@@ -701,7 +734,9 @@ def fetch_uw_recent(days: int = FAST_LANE_DAYS, max_pages: int = 4) -> list[dict
     if client is None:
         return None
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    newer = cutoff.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    # On the hour (v5.51): to the second, every poll was a new address and so
+    # a new entry in the client's cache.
+    newer = cutoff.replace(minute=0, second=0, microsecond=0).isoformat().replace("+00:00", "Z")
     rows: list[dict] = []
     older: str | None = None
     for _ in range(max_pages):
@@ -721,7 +756,7 @@ def fetch_uw_recent(days: int = FAST_LANE_DAYS, max_pages: int = 4) -> list[dict
 
 
 def refresh_fast_lane(watchlist_syms: list[str] | None = None, notify_fn=None,
-                      days: int = FAST_LANE_DAYS, rows: list[dict] | None = None) -> dict:
+                      days: int | None = None, rows: list[dict] | None = None) -> dict:
     """Fold the latest Unusual Whales analyst tape into the board.
 
     New rows are scored like the sweep's. Watchlist names without a row on
@@ -731,6 +766,7 @@ def refresh_fast_lane(watchlist_syms: list[str] | None = None, notify_fn=None,
     key is persisted so a restart cannot send it again.
 
     `rows` lets a test hand the tape in; production fetches it."""
+    days = days or _lane_days()
     if rows is None:
         rows = fetch_uw_recent(days)
     with _LOCK:
@@ -745,7 +781,8 @@ def refresh_fast_lane(watchlist_syms: list[str] | None = None, notify_fn=None,
     wl = {str(s).upper() for s in (watchlist_syms or []) if s}
     with _LOCK:
         existing = list(_STATE["actions"])
-        pushed = set(_STATE["pushed"])
+        pushed = list(_STATE["pushed"])
+        failed = dict(_STATE["push_failed"])
     existing_by_key = {_action_key(a): i for i, a in enumerate(existing)}
     per_ticker: dict[str, int] = {}
     for r in norm:
@@ -827,9 +864,16 @@ def refresh_fast_lane(watchlist_syms: list[str] | None = None, notify_fn=None,
 
     merged = _merge_actions(existing, new_rows)
     merged.sort(key=lambda a: -(a.get("score") or 0))
-    today_et = datetime.now(analyst_client._et_zone()).date().isoformat()
+    now_et = datetime.now(analyst_client._et_zone())
+    today_et = now_et.date().isoformat()
+    unpolled_from = _last_poll_end(now_et)
+    pushed = _keep_recent_keys(pushed, today_et)
+    failed = {k: failed[k] for k in _keep_recent_keys(failed, today_et)}
+    failed_before = dict(failed)
 
-    # Push: watchlist names, real actions, today, once. Every fast-lane row
+    # Push: watchlist names, real actions, once, and only today's or those
+    # that printed after the last poll of the day before (v5.51: at 4 AM a
+    # note from 9:30 PM has yesterday's date). Every fast-lane row
     # on the board is a candidate, not only this poll's new ones, so a note
     # whose delivery failed last time is tried again; the pushed-key set is
     # what makes "once" true.
@@ -839,35 +883,42 @@ def refresh_fast_lane(watchlist_syms: list[str] | None = None, notify_fn=None,
             if a.get("source") != analyst_client.UW_SOURCE:
                 continue
             tk = str(a.get("ticker") or "").upper()
-            if tk not in wl or a.get("date") != today_et:
+            if tk not in wl:
                 continue
+            if a.get("date") != today_et:
+                ts = analyst_client._parse_uw_ts(a.get("ts"))
+                if ts is None or ts < unpolled_from:
+                    continue
             if a.get("action_class") not in ("upgrade", "downgrade", "initiate", "target_change"):
                 continue
             key = _push_key(a)
-            if key in pushed:
+            if key in pushed or now_et.timestamp() - failed.get(key, now_et.timestamp()) > PUSH_RETRY_SEC:
                 continue
             try:
                 title, body = compose_action_push(a)
-                delivered = notify_fn(title, body)
             except Exception as exc:  # noqa: BLE001
                 print(f"[analyst_board] fast-lane push failed: {exc}", file=sys.stderr)
                 continue
             # A sender that says False did not deliver (the production one
             # reports the provider's answer). Marking that as sent would
             # make one transient failure a permanent silence for the note;
-            # it is retried on the next poll instead.
-            if delivered is False:
+            # it is retried on the next polls instead.
+            did = phone_push.send(notify_fn, title, body)
+            if did == phone_push.FAILED:
+                failed.setdefault(key, now_et.timestamp())
                 continue
-            pushed.add(key)
-            sent += 1
+            failed.pop(key, None)
+            pushed.append(key)
+            sent += did == phone_push.SENT
 
     with _LOCK:
         _STATE["actions"] = merged
         _STATE["fast_last"] = _now_iso()
         _STATE["fast_added"] = len(new_rows)
         _STATE["fast_error"] = None
-        _STATE["pushed"] = sorted(pushed)[-_PUSHED_CAP:]
-    if new_rows or sent:
+        _STATE["pushed"] = pushed
+        _STATE["push_failed"] = failed
+    if new_rows or sent or failed != failed_before:
         _persist_board()
     return {"ok": True, "seen": len(norm), "added": len(new_rows), "pushed": sent}
 
@@ -1099,6 +1150,7 @@ def _persist_board() -> None:
             "universe_size": _STATE["universe_size"],
             "fast_last": _STATE["fast_last"],
             "pushed": _STATE["pushed"],
+            "push_failed": _STATE["push_failed"],
         }
     try:
         path = _persist_path()
@@ -1123,7 +1175,8 @@ def _restore_board() -> None:
             _STATE["recent_days"] = data.get("recent_days") or _STATE["recent_days"]
             _STATE["universe_size"] = data.get("universe_size") or 0
             _STATE["fast_last"] = data.get("fast_last")
-            _STATE["pushed"] = [k for k in (data.get("pushed") or []) if isinstance(k, str)][-_PUSHED_CAP:]
+            _STATE["pushed"] = [k for k in (data.get("pushed") or []) if isinstance(k, str)]
+            _STATE["push_failed"] = {str(k): float(t) for k, t in (data.get("push_failed") or {}).items()}
         print(f"[analyst_board] restored {len(_STATE['actions'])} cached actions "
               f"(last scan {_STATE['last_scan']})", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001

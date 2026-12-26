@@ -37,6 +37,14 @@ import urllib.request
 import webbrowser
 from datetime import date, datetime, timedelta, timezone
 
+if __name__ == "__main__" and hasattr(time, "tzset"):
+    # The app keeps the market's clock (v5.51). Hosting runs on UTC, where
+    # `date.today()` is tomorrow from 7 or 8 PM Eastern. Spelled as a rule
+    # rather than a name so it needs no time-zone files on the server; the
+    # tests import this module, and keep their own clock.
+    os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+    time.tzset()
+
 try:
     from zoneinfo import ZoneInfo
     _ET = ZoneInfo("America/New_York")
@@ -416,8 +424,17 @@ def _valuation_history(symbol: str) -> list:
     the income statement (diluted EPS, falling back to net income / diluted
     shares) and each fiscal year's average close. This is the honest way to
     get a '5-year average multiple' — no feed carries forward-P/E history.
-    Negative-EPS years are excluded (a P/E is meaningless there)."""
+    Negative-EPS years are excluded (a P/E is meaningless there).
+    No history either unless the earnings are known to be in the currency of
+    the price (v5.51): Taiwan Semiconductor's are in Taiwan dollars, and its
+    US price over them read as a P/E under 1."""
     tk = yf.Ticker(symbol)
+    try:
+        info = tk.info or {}
+    except Exception:
+        info = {}
+    if not info.get("financialCurrency") or info["financialCurrency"] != info.get("currency"):
+        return []
     try:
         inc = tk.income_stmt
     except Exception:
@@ -906,8 +923,8 @@ def load_weekly_data(symbol: str, num_weeks: int, friday_baseline: bool) -> pd.D
             return pd.DataFrame()
         df = df[["Open", "High", "Low", "Close"]].copy()
         df.index = pd.to_datetime(df.index).tz_localize(None)
-    df["day"] = df.index.dayofweek
-    df["week_start"] = df.index - pd.to_timedelta(df.index.dayofweek, unit="D")
+    df["day"] = df.index.day_of_week
+    df["week_start"] = df.index - pd.to_timedelta(df.index.day_of_week, unit="D")
     # Prior close for day-over-day excursion math. For each row this is the
     # close of the prior trading day. Monday's prior close is the previous
     # Friday's close, which crosses the weekend gap and that's intentional —
@@ -916,17 +933,15 @@ def load_weekly_data(symbol: str, num_weeks: int, friday_baseline: bool) -> pd.D
 
     workdays = df[(df["day"] >= 0) & (df["day"] <= 4)]
     rows = []
-    today_date = datetime.today().date()
+    import market_calendar as _mktcal
+    today_date = _et_today()
     names = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri"}
     for mon, grp in workdays.groupby("week_start"):
         if grp.empty:
             continue
-        # Skip in progress weeks. A week counts as complete only when its
-        # last traded day is strictly before today. This handles holiday
-        # shortened weeks (Good Friday, Thanksgiving Friday, etc.) too,
-        # since the gate only requires the most recent traded day to be
-        # in the past, not specifically Friday.
-        if grp.index[-1].date() >= today_date:
+        # Skip the week in progress: a week counts once its last session,
+        # Friday or the Thursday before a holiday Friday, is behind us (v5.51).
+        if not _mktcal.week_finished(grp.index[-1].date(), today_date):
             continue
         # Use the first and last available trading day of the week as the
         # weekly anchors. In a normal week these are Mon and Fri. On a
@@ -959,8 +974,8 @@ def load_weekly_data(symbol: str, num_weeks: int, friday_baseline: bool) -> pd.D
         # in friday_baseline mode, or the open itself in monday_open mode
         # which produces 0%). This is the gap that opens the week.
         open_ret = (week_open / baseline - 1) * 100
-        high_day = int(grp["High"].idxmax().dayofweek)
-        low_day = int(grp["Low"].idxmin().dayofweek)
+        high_day = int(grp["High"].idxmax().day_of_week)
+        low_day = int(grp["Low"].idxmin().day_of_week)
         # Per day high/low excursion vs the day's prior close. This captures
         # the typical day-over-day intraday move on each weekday — including
         # the weekend gap on Mondays. NOT vs the weekly baseline. Days with
@@ -1002,6 +1017,38 @@ def load_weekly_data(symbol: str, num_weeks: int, friday_baseline: bool) -> pd.D
     return out.head(num_weeks)
 
 
+def _week_from_bars(bars: list, friday_baseline: bool, price=None, day_open=None) -> dict | None:
+    """This week's open, the prior week's close and the price, from daily
+    bars. The week opens on its first bar: Tuesday after a Monday holiday
+    (v5.51: from Wednesday the page measured from that day's own open).
+    `price` and `day_open` are the live quote's; without a price the last
+    daily close stands in."""
+    today = _et_today()
+    monday = today - timedelta(days=today.weekday())
+    week_open = prior_close = last_close = None
+    for b in bars:
+        try:
+            bd = date.fromisoformat(str(b["date"])[:10])
+        except Exception:
+            continue
+        if bd < monday:
+            prior_close = b.get("close") or prior_close
+        elif week_open is None:
+            week_open = b.get("open")
+        last_close = b.get("close") or last_close
+    price = price or last_close
+    if price is None:
+        return None
+    week_open = week_open or day_open or price
+    baseline = prior_close if friday_baseline and prior_close is not None else week_open
+    return {
+        "monday_open": float(week_open),
+        "current_price": float(price),
+        "baseline_price": float(baseline),
+        "week_start": monday.strftime("%Y-%m-%d"),
+    }
+
+
 def load_current_week(symbol: str, friday_baseline: bool) -> dict | None:
     # Try Schwab first. We need monday_open, current_price, and prior
     # week's close; Schwab gives us live current price + history bars.
@@ -1011,34 +1058,9 @@ def load_current_week(symbol: str, friday_baseline: bool) -> dict | None:
             quote = sc.get_quote(symbol)
             bars = sc.get_price_history(symbol, days=30)
             if quote and bars and quote.get("last") is not None:
-                today = datetime.today().date()
-                monday = today - timedelta(days=today.weekday())
-                # Find Monday's open and prior week's last close in bars
-                monday_open = None
-                prior_close = None
-                for b in bars:
-                    try:
-                        bd = datetime.fromisoformat(b["date"]).date()
-                    except Exception:
-                        continue
-                    if bd == monday and monday_open is None:
-                        monday_open = b.get("open")
-                    elif bd < monday:
-                        prior_close = b.get("close")  # keeps last one before monday
-                # Fallbacks if bars don't cover this Monday yet
-                if monday_open is None:
-                    # Use today's open from the quote
-                    monday_open = quote.get("open") or quote.get("close_prev") or quote["last"]
-                current_price = float(quote["last"])
-                baseline = (prior_close if friday_baseline and prior_close is not None
-                            else monday_open)
                 _LAST_SOURCE["source"] = "schwab"
-                return {
-                    "monday_open": float(monday_open),
-                    "current_price": current_price,
-                    "baseline_price": float(baseline),
-                    "week_start": monday.strftime("%Y-%m-%d"),
-                }
+                return _week_from_bars(bars, friday_baseline, price=quote["last"],
+                                       day_open=quote.get("open") or quote.get("close_prev"))
         except Exception as exc:  # noqa: BLE001
             print(f"[schwab] load_current_week fallback: {exc}", file=sys.stderr)
     # Fallback: yfinance
@@ -1048,20 +1070,20 @@ def load_current_week(symbol: str, friday_baseline: bool) -> dict | None:
     if recent.empty:
         return None
     recent.index = pd.to_datetime(recent.index).tz_localize(None)
-    today = datetime.today().date()
+    today = _et_today()
     monday = today - timedelta(days=today.weekday())
     mon_open_series = recent[recent.index.date == monday]["Open"]
     if not mon_open_series.empty:
         monday_open = float(mon_open_series.iloc[0])
     else:
         # Monday fallback: find the first weekday >= this Monday's date.
-        wk = recent[(recent.index.date >= monday) & (recent.index.dayofweek < 5)]
+        wk = recent[(recent.index.date >= monday) & (recent.index.day_of_week < 5)]
         monday_open = float(wk["Open"].iloc[0]) if not wk.empty else float(recent["Open"].iloc[-1])
     current_price = float(recent["Close"].iloc[-1])
     # Prior week's last trading day close. In a normal week this is the
     # prior Friday, but on a Good Friday week the prior week's last day
     # is Thursday. Look for the last weekday strictly before this Monday.
-    prior_week = recent[(recent.index.date < monday) & (recent.index.dayofweek < 5)]
+    prior_week = recent[(recent.index.date < monday) & (recent.index.day_of_week < 5)]
     prev_fri_close = float(prior_week["Close"].iloc[-1]) if not prior_week.empty else None
     baseline = prev_fri_close if friday_baseline else monday_open
     if baseline is None:
@@ -1079,8 +1101,8 @@ def _append_today_bar(df, symbol: str):
     expose the prior session's close until well after the bell, so charts can
     sit a day behind even though the live quote is current. When today's bar
     is missing, synthesize it from the live Schwab quote (open/high/low +
-    current last as close) so indicators and the rendered candle include the
-    in-progress session. No-op on weekends/holidays, when today is already
+    the last regular-session trade as close) so indicators and the rendered
+    candle include the in-progress session. No-op on weekends/holidays, when today is already
     present, or when the quote didn't actually trade today."""
     if _ET is None or df is None or df.empty:
         return df
@@ -1113,6 +1135,15 @@ def _append_today_bar(df, symbol: str):
     except Exception:
         return df
     last = q.get("last")
+    if q.get("session") == "extended":
+        # After the bell the day closed at its last regular trade, not at the
+        # after-hours print (v5.51: an earnings-night drop was drawn as the
+        # day's low and close). Before the open the regular block is still
+        # yesterday's, and there is no bar to draw.
+        last = q.get("regular_last")
+        rt = q.get("regular_trade_ms")
+        if rt and datetime.fromtimestamp(rt / 1000, _ET).date() != today:
+            return df
     if last is None or float(last) <= 0:
         return df
     last = float(last)
@@ -1140,7 +1171,7 @@ def _append_today_bar(df, symbol: str):
         df.loc[pd.Timestamp(today), ["Open", "High", "Low", "Close", "Volume"]] = [
             op, hi, lo, last, float(vol) if vol is not None else 0.0,
         ]
-        df.sort_index(inplace=True)
+        df = df.sort_index()
     except Exception as exc:  # noqa: BLE001
         print(f"[schwab] _append_today_bar append failed: {exc}", file=sys.stderr)
     return df
@@ -1281,6 +1312,78 @@ def load_daily(symbol: str, days: int = 90) -> list[dict]:
     return rows[-days:] if len(rows) > days else rows
 
 
+_UW_DOWN = ("Unusual Whales did not answer, so today's options flow is unavailable. "
+            "That says nothing about how busy the tape is.")
+
+
+def _flow_session() -> date:
+    """The session "today's flow" means: today once the bell has rung, the
+    last one before that. Without a start UW sends seven days (v5.51)."""
+    import market_calendar as _mktcal
+    now = datetime.now(_ET)
+    if _mktcal.is_session(now.date()) and now.time() >= _mktcal.SESSION_OPEN:
+        return now.date()
+    return _mktcal.previous_session(now.date())
+
+
+def _uw_num(v) -> float | None:
+    """UW sends most amounts as strings."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _uw_side_shares(a: dict) -> tuple[float | None, float | None]:
+    """How much of a flow alert's premium printed at the ask and at the bid,
+    0-1 each; the rest printed in between. None when UW did not say: a
+    guessed 50% made every alert half bullish (v5.51)."""
+    prem = _uw_num(a.get("total_premium"))
+    if not prem or prem <= 0:
+        return None, None
+    ask, bid = (None if v is None else max(0.0, min(1.0, v / prem))
+                for v in (_uw_num(a.get("total_ask_side_prem")), _uw_num(a.get("total_bid_side_prem"))))
+    return ask, bid
+
+
+def _uw_options_day(raw) -> dict:
+    """The latest day of UW's options-volume rows, with the totals it leaves
+    to the reader. Every field is None when UW did not send it."""
+    rows = [r for r in (raw if isinstance(raw, list) else [raw]) if isinstance(r, dict)]
+    rec = max(rows, key=lambda r: str(r.get("date") or ""), default={})
+    n = {k: _uw_num(rec.get(k)) for k in ("call_volume", "put_volume", "call_premium", "put_premium",
+                                          "avg_30_day_call_volume", "avg_30_day_put_volume")}
+
+    def both(a, b):
+        return None if n[a] is None or n[b] is None else n[a] + n[b]
+
+    def whole(v):
+        return None if v is None else int(v)
+    return {
+        "call_volume": whole(n["call_volume"]), "put_volume": whole(n["put_volume"]),
+        "call_premium": n["call_premium"], "put_premium": n["put_premium"],
+        "total_volume": whole(both("call_volume", "put_volume")),
+        "total_premium": both("call_premium", "put_premium"),
+        "avg_volume": whole(both("avg_30_day_call_volume", "avg_30_day_put_volume")),
+        # Contracts, like the call and put volume shown beside it.
+        "put_call_ratio": (n["put_volume"] / n["call_volume"]
+                           if n["put_volume"] is not None and n["call_volume"] else None),
+    }
+
+
+def _uw_iv_rank(uw: Any, symbol: str) -> dict | None:
+    """Where implied volatility sits in its own past year, from UW's daily
+    volatility. Worked out here because UW's docs show its ready-made rank
+    both as 0.65 and as 10.76. None when there is too little history."""
+    rows = [r for r in (uw.iv_rank(symbol) or []) if isinstance(r, dict)]
+    rows.sort(key=lambda r: str(r.get("date") or ""))
+    vols = [_uw_num(r.get("volatility")) for r in rows]
+    if not vols or not vols[-1] or vols[-1] <= 0:
+        return None
+    return rank_and_percentile([v for v in vols if v and v > 0], vols[-1])
+
+
 def _normalize_flow_trade(a: dict) -> dict:
     """UW flow alert shapes vary across endpoints and over time. Coerce
     one alert to a stable dict the frontend can render without
@@ -1303,10 +1406,11 @@ def _normalize_flow_trade(a: dict) -> dict:
     is_sweep = bool(_f("has_sweep", "is_sweep", default=False) or
                     _f("trade_code", default="") == "SWEEP" or
                     "sweep" in str(_f("flags", default="") or "").lower())
-    ask_pct_raw = _f("ask_side_perc", "ask_perc", default=0.5, cast=float) or 0.5
-    ask_pct = max(0.0, min(1.0, float(ask_pct_raw)))
-    side_label = "ask" if ask_pct >= 0.6 else ("bid" if ask_pct <= 0.4 else "mid")
-    sentiment = "bullish" if (side == "call" and side_label == "ask") or (side == "put" and side_label == "bid") \
+    volume, oi = _f("volume", cast=int), _f("open_interest", cast=int)
+    ask_pct, bid_pct = _uw_side_shares(a)
+    side_label = ("ask" if (ask_pct or 0) >= 0.6 else "bid" if (bid_pct or 0) >= 0.6
+                  else "n/a" if ask_pct is None or bid_pct is None else "mid")
+    sentiment = "n/a" if side_label == "n/a" else "bullish" if (side == "call" and side_label == "ask") or (side == "put" and side_label == "bid") \
         else ("bearish" if (side == "put" and side_label == "ask") or (side == "call" and side_label == "bid") else "neutral")
     return {
         "ts": _f("executed_at", "trade_time", "created_at", default=None),
@@ -1314,145 +1418,87 @@ def _normalize_flow_trade(a: dict) -> dict:
         "strike": _f("strike", default=None, cast=float),
         "expiry": _f("expiry", "expiration", default=None),
         "price": _f("price", "trade_price", default=None, cast=float),
-        "size": _f("size", "volume", default=None, cast=int),
+        # total_size is this alert; volume is the contract's whole day.
+        "size": _f("total_size", default=None, cast=int),
         "premium": _f("total_premium", "premium", default=0.0, cast=float),
-        "open_interest": _f("open_interest", default=None, cast=int),
-        "volume": _f("volume", default=None, cast=int),
+        "open_interest": oi,
+        "volume": volume,
         "iv": _f("implied_volatility", "iv", default=None, cast=float),
         "delta": _f("delta", default=None, cast=float),
         "ask_side_pct": ask_pct,
         "side_label": side_label,
         "is_sweep": is_sweep,
         "sentiment": sentiment,
-        "vol_oi_ratio": (
-            (_f("volume", default=0, cast=int) or 0) / max(1, (_f("open_interest", default=1, cast=int) or 1))
-        ),
+        "vol_oi_ratio": (volume / oi if volume is not None and oi else None),
     }
 
 
 def _compute_premium_richness(uw: Any, symbol: str) -> dict:
-    """Identify whether options premium for `symbol` is unusually
-    attractive to a covered-call seller. Pulls ticker-level options
-    volume + state + IV references and produces a Premium Richness
-    Score 0-100 plus a short verdict.
+    """Whether options premium for `symbol` is attractive to someone who
+    sells it: a score 0-100 and a short verdict.
 
-    Inputs (best-effort across UW response variations):
-      - total_volume, total_premium today
-      - put_call_ratio
-      - iv_rank / iv_pct (when present)
-      - implied_movement (ATM straddle)
+    What makes premium rich is implied volatility against its own past year,
+    so without that there is no verdict. Options volume against its 30-day
+    average and a one-sided put/call ratio can lift the score, but cannot
+    call cheap options rich (v5.51: every name UW reads was missing here, so
+    the scanner never had a row).
     """
     out = {
         "symbol": symbol,
         "score": 0,
         "verdict": "Insufficient data",
         "verdict_class": "verdict-wait",
-        "reason": "",
+        "reason": "Unusual Whales sent no volatility history for this stock, so its "
+                  "premium cannot be called rich or thin.",
         "stats": {},
         "data_available": False,
     }
     try:
-        vol_data = uw.ticker_options_volume(symbol) or {}
-        state = uw.stock_state(symbol) or {}
-    except Exception:  # noqa: BLE001
+        rank = _uw_iv_rank(uw, symbol)
+        day = _uw_options_day(uw.ticker_options_volume(symbol)) if rank else None
+    except Exception as exc:  # noqa: BLE001
+        _log_warn(symbol, "uw.premium_richness", exc)
+        return out
+    if not rank:
         return out
 
-    def _f(d, *keys, default=None, cast=None):
-        if not isinstance(d, dict):
-            return default
-        for k in keys:
-            v = d.get(k)
-            if v is None:
-                continue
-            if cast is None:
-                return v
-            try:
-                return cast(v)
-            except (TypeError, ValueError):
-                continue
-        return default
+    iv_rank = rank["rank"]
+    parts = [iv_rank]
+    facts = [f"Implied volatility is at {iv_rank:.0f}% of its one-year range"]
+    # A day still trading is always below its average, so only a busy one counts.
+    rel_vol = day["total_volume"] / day["avg_volume"] if day["total_volume"] and day["avg_volume"] else None
+    if rel_vol is not None and rel_vol >= 1:
+        parts.append(min(100, 30 * math.log2(rel_vol) + 30))   # 1x = 30, 2x = 60, 4x = 90
+        facts.append(f"options volume is {rel_vol:.1f}x its 30-day average")
+    pcr = day["put_call_ratio"]
+    if pcr is not None and (pcr >= 1.5 or pcr <= 0.7):
+        parts.append(70 if pcr >= 2.0 or pcr <= 0.5 else 50)
+        facts.append(f"the put/call ratio is {pcr:.2f}")
+    # Neither may argue the volatility down, nor call the cheap half rich.
+    score = max(iv_rank, sum(parts) / len(parts))
+    score = int(round(score if iv_rank >= 50 else min(score, 59)))
 
-    total_volume = _f(vol_data, "total_volume", "volume", default=None, cast=int)
-    total_premium = _f(vol_data, "total_premium", "premium", default=None, cast=float)
-    avg_volume = _f(vol_data, "avg_volume", "avg_30d_volume", default=None, cast=float)
-    pcr = _f(vol_data, "put_call_ratio", "pc_ratio", default=None, cast=float)
-    iv_rank = _f(state, "iv_rank", default=None, cast=float)
-    iv_pct = _f(state, "iv_percentile", "iv_pct", default=None, cast=float)
-    implied_move = _f(state, "implied_move", "atm_iv", default=None, cast=float)
-    last_price = _f(state, "last", "price", "last_price", default=None, cast=float)
-
-    # Some data was returned. Build score from whatever signals we have.
-    available = any(v is not None for v in (total_volume, total_premium, iv_rank, iv_pct, pcr))
-    if not available:
-        return out
-
-    score = 0
-    weights_used = 0
-
-    # Volume vs avg — high relative volume = catalyst-driven flow.
-    if total_volume and avg_volume and avg_volume > 0:
-        rel_vol = total_volume / avg_volume
-        # 1.0x = 30, 2.0x = 60, 4.0x = 90.
-        import math
-        score += max(0, min(100, 30 * math.log2(max(rel_vol, 0.5)) + 30))
-        weights_used += 1
-
-    # IV rank — when high, premium is rich vs the stock's own history.
-    if iv_rank is not None:
-        score += max(0, min(100, iv_rank))
-        weights_used += 1
-    elif iv_pct is not None:
-        score += max(0, min(100, iv_pct))
-        weights_used += 1
-
-    # PCR signal — extreme reads (≤0.5 or ≥2.0) suggest one-sided positioning,
-    # which usually means one side of premium is very rich.
-    if pcr is not None:
-        if pcr >= 2.0 or pcr <= 0.5:
-            score += 70
-            weights_used += 1
-        elif pcr >= 1.5 or pcr <= 0.7:
-            score += 50
-            weights_used += 1
-
-    if weights_used == 0:
-        return out
-
-    final_score = int(round(score / weights_used))
-    final_score = max(0, min(100, final_score))
-
-    if final_score >= 75:
-        verdict = "Premium is rich"
-        verdict_class = "verdict-sell"
-        reason = "Implied vol is elevated and/or volume is well above average. Conditions favor selling premium."
-    elif final_score >= 60:
-        verdict = "Premium is moderately rich"
-        verdict_class = "verdict-partial"
-        reason = "Decent edge for sellers, but not a fat pitch. Flow context matters."
-    elif final_score >= 40:
-        verdict = "Premium is fair"
-        verdict_class = "verdict-wait"
-        reason = "Pricing reflects historical norms. No special edge to selling."
+    if score >= 75:
+        verdict, verdict_class = "Premium is rich", "verdict-sell"
+    elif score >= 60:
+        verdict, verdict_class = "Premium is moderately rich", "verdict-partial"
+    elif score >= 40:
+        verdict, verdict_class = "Premium is fair", "verdict-wait"
     else:
-        verdict = "Premium is thin"
-        verdict_class = "verdict-avoid"
-        reason = "IV and volume are subdued. Selling premium here gives up upside without much credit."
-
+        verdict, verdict_class = "Premium is thin", "verdict-avoid"
     return {
         "symbol": symbol,
-        "score": final_score,
+        "score": score,
         "verdict": verdict,
         "verdict_class": verdict_class,
-        "reason": reason,
+        "reason": "; ".join(facts) + ".",
         "stats": {
-            "total_volume": total_volume,
-            "avg_volume": avg_volume,
-            "total_premium": total_premium,
+            "total_volume": day["total_volume"],
+            "avg_volume": day["avg_volume"],
+            "total_premium": day["total_premium"],
             "put_call_ratio": pcr,
             "iv_rank": iv_rank,
-            "iv_percentile": iv_pct,
-            "implied_move": implied_move,
-            "last_price": last_price,
+            "iv_percentile": rank["percentile"],
         },
         "data_available": True,
     }
@@ -1598,6 +1644,7 @@ def _compute_momentum_score(uw: Any, symbol: str) -> dict:
         )
     )
 
+    unconfirmed = "Flow not yet confirming." if has_flow else "No flow read to confirm it."
     if score >= 70 and flow_aligned:
         verdict = "Flow-confirmed bullish breakout"
         verdict_class = "verdict-sell"
@@ -1605,7 +1652,7 @@ def _compute_momentum_score(uw: Any, symbol: str) -> dict:
     elif score >= 70:
         verdict = "Bullish momentum"
         verdict_class = "verdict-sell"
-        reason = f"Price action bullish (gap {gap_pct:+.2f}%, +{from_open_pct:.2f}% from open). Flow not yet confirming."
+        reason = f"Price action bullish (gap {gap_pct:+.2f}%, +{from_open_pct:.2f}% from open). {unconfirmed}"
     elif score <= 30 and flow_aligned:
         verdict = "Flow-confirmed bearish breakdown"
         verdict_class = "verdict-avoid"
@@ -1613,7 +1660,7 @@ def _compute_momentum_score(uw: Any, symbol: str) -> dict:
     elif score <= 30:
         verdict = "Bearish momentum"
         verdict_class = "verdict-avoid"
-        reason = f"Price action bearish ({from_open_pct:+.2f}% from open). Flow not yet confirming."
+        reason = f"Price action bearish ({from_open_pct:+.2f}% from open). {unconfirmed}"
     elif flow_diverges:
         verdict = "Flow divergence"
         verdict_class = "verdict-partial"
@@ -1712,9 +1759,23 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
         "data_available": False,
     }
 
-    alerts = uw.flow_alerts(symbol, limit=200, min_premium=0)
+    session = _flow_session().isoformat()
+    empty["session"] = session
+    if session != _et_today().isoformat():
+        empty["reason"] = (f"No unusual options flow in the last session ({session}). "
+                           "Standard covered-call decisioning applies.")
+    # A call that failed is not a quiet tape (v5.51).
+    unavailable = {**empty, "overall": None, "verdict": "Flow unavailable",
+                   "reason": _UW_DOWN, "unavailable": True}
+    alerts = uw.flow_alerts(symbol, limit=200, min_premium=0, newer_than=session)
+    if alerts is None:
+        return unavailable
     if not alerts:
         return empty
+    if not current_price or current_price <= 0:
+        # Covered-call risk needs a price; the newest alert carries one.
+        current_price = next((p for p in (_uw_num(a.get("underlying_price")) for a in alerts
+                                          if isinstance(a, dict)) if p), 0.0)
 
     # Aggregate — UW alert payloads vary; tolerate missing fields.
     total_call_prem = 0.0
@@ -1726,6 +1787,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
     call_above = 0.0
     put_below = 0.0
     n_alerts = 0
+    call_known = put_known = 0.0        # premium whose side UW gave
     for a in alerts:
         try:
             t = (a.get("type") or a.get("option_type") or "").lower()
@@ -1733,15 +1795,9 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
             if prem <= 0:
                 continue
             n_alerts += 1
-            # Ask-side share — UW flags this multiple ways; use whatever is present.
-            ask_pct = a.get("ask_side_perc")
-            if ask_pct is None:
-                ask_pct = a.get("ask_perc") or 0.5
-            try:
-                ask_pct = float(ask_pct)
-            except (TypeError, ValueError):
-                ask_pct = 0.5
-            ask_share = prem * max(0.0, min(1.0, ask_pct))
+            share, _ = _uw_side_shares(a)
+            ask_share = prem * (share or 0.0)
+            known = prem if share is not None else 0.0
             # Sweep flag — different keys observed across UW responses.
             is_sweep = bool(a.get("has_sweep") or a.get("is_sweep") or
                             (a.get("trade_code") == "SWEEP") or
@@ -1752,6 +1808,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
                 strike = 0.0
             if t.startswith("c"):
                 total_call_prem += prem
+                call_known += known
                 ask_call_prem += ask_share
                 if is_sweep:
                     call_sweeps += 1
@@ -1761,6 +1818,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
                     call_above += ask_share
             elif t.startswith("p"):
                 total_put_prem += prem
+                put_known += known
                 ask_put_prem += ask_share
                 if is_sweep:
                     put_sweeps += 1
@@ -1771,10 +1829,13 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
 
     if n_alerts == 0:
         return empty
+    if call_known + put_known <= 0:
+        return {**unavailable, "reason": "Unusual Whales did not say which side today's options traded "
+                                         "on, so the flow cannot be read as bullish or bearish."}
 
     # ── Bullish sub-score ──
     # Ask-side call concentration + sweep density + total premium magnitude.
-    call_ask_share = (ask_call_prem / total_call_prem) if total_call_prem > 0 else 0.0
+    call_ask_share = (ask_call_prem / call_known) if call_known > 0 else 0.0
     call_sweep_share = (call_sweeps / max(1, n_alerts))
     # Magnitude factor: log-scaled. $50K = 30, $500K = 60, $5M = 90.
     import math
@@ -1789,7 +1850,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
     bullish = max(0, min(100, bullish))
 
     # ── Bearish sub-score (mirror) ──
-    put_ask_share = (ask_put_prem / total_put_prem) if total_put_prem > 0 else 0.0
+    put_ask_share = (ask_put_prem / put_known) if put_known > 0 else 0.0
     put_sweep_share = (put_sweeps / max(1, n_alerts))
     put_mag = 0.0
     if ask_put_prem > 0:
@@ -1905,6 +1966,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
             "put_below_strike_premium": round(put_below, 2),
             "alert_count": n_alerts,
         },
+        "session": session,
         "data_available": True,
     }
 
@@ -2312,10 +2374,54 @@ def ema_pullback_setup_state(symbol: str, direction: str = "long",
     }
 
 
+def _et_today() -> date:
+    """Today in New York. The server's clock is UTC, a day ahead from 7 or
+    8 PM Eastern."""
+    return datetime.now(_ET).date() if _ET is not None else date.today()
+
+
+def _weekly_expiries(expirations, friday_from: date | None = None, day_from: date | None = None) -> list[date]:
+    """The weekly expiries among `expirations`, soonest first: Fridays, and
+    the Thursday of a week whose Friday is a holiday (v5.51: next week's
+    2026-12-31 was skipped for 2027-01-08). `friday_from` counts by the
+    Friday the week closes on, `day_from` by the expiry day itself."""
+    import market_calendar as _mktcal
+    out = set()
+    for e in expirations or []:
+        try:
+            d = pd.Timestamp(e).date()
+        except Exception:  # noqa: BLE001
+            continue
+        if not _mktcal.is_weekly_expiry(d):
+            continue
+        if friday_from is not None and _mktcal.expiry_friday(d) < friday_from:
+            continue
+        if day_from is not None and d < day_from:
+            continue
+        out.add(d)
+    return sorted(out)
+
+
+def _asked_expiry(target_exp, expirations) -> date | None:
+    """The expiry asked for by name, when it is listed at all (v5.51: a daily
+    or monthly one was silently swapped for the nearest Friday)."""
+    if not target_exp:
+        return None
+    try:
+        req = pd.Timestamp(target_exp).date()
+        return req if any(pd.Timestamp(e).date() == req for e in expirations or []) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def next_friday(from_: date | None = None) -> date:
-    d = from_ or date.today()
-    offset = (4 - d.weekday()) % 7 or 7
-    return d + timedelta(days=offset)
+    """The Friday closing the week to trade: this week's, or next week's from
+    expiry day on (Thursday when the Friday is a holiday). New York's day,
+    not the server's UTC one (v5.51)."""
+    import market_calendar as _mktcal
+    d = from_ or _et_today()
+    fri = _mktcal.expiry_friday(d)
+    return fri if d < _mktcal.weekly_expiry(fri) else fri + timedelta(days=7)
 
 
 def load_option_chain(
@@ -2329,26 +2435,11 @@ def load_option_chain(
         try:
             chain = sc.get_option_chain(symbol)
             if chain and chain.get("expirations"):
-                # Filter to weekly Fridays >= target_fri (same logic as yf path)
-                valid = []
-                for e in chain["expirations"]:
-                    try:
-                        ed = pd.Timestamp(e).date()
-                    except Exception:
-                        continue
-                    if ed.weekday() == 4 and ed >= target_fri:
-                        valid.append(ed)
-                valid.sort()
+                # Weekly expiries from target_fri's week on (same as the yf path)
+                valid = _weekly_expiries(chain["expirations"], friday_from=target_fri)
                 if valid:
                     expirations_str = [e.strftime("%Y-%m-%d") for e in valid[:13]]
-                    if target_exp:
-                        try:
-                            req = pd.Timestamp(target_exp).date()
-                            exp = req if req in valid else valid[0]
-                        except Exception:
-                            exp = valid[0]
-                    else:
-                        exp = valid[0]
+                    exp = _asked_expiry(target_exp, chain["expirations"]) or valid[0]
                     exp_str = exp.strftime("%Y-%m-%d")
                     legs = chain["chains"].get(exp_str)
                     if legs:
@@ -2392,19 +2483,16 @@ def load_option_chain(
                                 delta_est = delta is None
                                 theta_est = theta is None
                                 if delta is None:
-                                    delta = _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq)
+                                    delta = _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq)
                                 if theta is None:
                                     theta = _bs_theta(spot, strike, T, iv, side, r=_gr, q=_gq)
                                 if gamma is None:
                                     gamma = _bs_gamma(spot, strike, T, iv, r=_gr, q=_gq)
                                 if vega is None:
                                     vega = _bs_vega(spot, strike, T, iv, r=_gr, q=_gq)
-                                mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
                                 out.append({
                                     "strike": strike,
-                                    "bid": bid or mid * 0.97,
-                                    "ask": ask or mid * 1.03,
-                                    "last": last or mid,
+                                    **_leg_quote(bid, ask, last),
                                     "volume": int(r.get("volume") or 0),
                                     "openInterest": int(r.get("openInterest") or 0),
                                     "iv": iv,
@@ -2431,10 +2519,7 @@ def load_option_chain(
     except Exception as exc:
         _log_warn(symbol, "yf.options", exc)
         return [], [], None, []
-    valid = sorted([
-        pd.Timestamp(e).date() for e in exps
-        if pd.Timestamp(e).date().weekday() == 4 and pd.Timestamp(e).date() >= target_fri
-    ])
+    valid = _weekly_expiries(exps, friday_from=target_fri)
     if not valid:
         return [], [], None, []
 
@@ -2442,14 +2527,7 @@ def load_option_chain(
     # dropdown stays scannable. The full list of monthlies remains in yf.
     expirations_str = [e.strftime("%Y-%m-%d") for e in valid[:13]]
 
-    if target_exp:
-        try:
-            req = pd.Timestamp(target_exp).date()
-            exp = req if req in valid else valid[0]
-        except Exception:
-            exp = valid[0]
-    else:
-        exp = valid[0]
+    exp = _asked_expiry(target_exp, exps) or valid[0]
 
     try:
         opt = stock.option_chain(exp.strftime("%Y-%m-%d"))
@@ -2482,16 +2560,13 @@ def load_option_chain(
             ask = safe_float(getattr(r, "ask", 0))
             last = safe_float(getattr(r, "lastPrice", 0))
             iv = safe_float(getattr(r, "impliedVolatility", 0))
-            mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
             out.append({
                 "strike": strike,
-                "bid": bid or mid * 0.97,
-                "ask": ask or mid * 1.03,
-                "last": last or mid,
+                **_leg_quote(bid, ask, last),
                 "volume": safe_int(getattr(r, "volume", 0)),
                 "openInterest": safe_int(getattr(r, "openInterest", 0)),
                 "iv": iv,
-                "delta": _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq),
+                "delta": _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq),
                 "theta": _bs_theta(spot, strike, T, iv, side, r=_gr, q=_gq),
                 "gamma": _bs_gamma(spot, strike, T, iv, r=_gr, q=_gq),
                 "vega": _bs_vega(spot, strike, T, iv, r=_gr, q=_gq),
@@ -2560,9 +2635,9 @@ def _strike_for_delta(spot: float, target_delta: float, T: float, sigma: float,
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Earnings IV crush ladder (#3) — for the past N earnings dates, compute
-# implied move (synthetic ATM straddle as % of spot) vs realized move
-# (actual abs % move next day).
+# Earnings ladder (#3) — for the past N earnings dates, the move the report
+# made (close before it to close after it) against the stock's usual 5-day
+# move going in.
 # ─────────────────────────────────────────────────────────────────────────
 def _ttl_memoize(ttl_seconds: float):
     """In-memory TTL memoization for pure-ish per-symbol builders. Keys on the
@@ -2595,20 +2670,30 @@ def _ttl_memoize(ttl_seconds: float):
     return deco
 
 
+def _finished_closes(pairs) -> dict:
+    """{iso date: close} without today's while the market is trading: a close
+    so far is not a close."""
+    import market_calendar as _mktcal
+    now = datetime.now(_ET) if _ET is not None else datetime.now()
+    live = now.date().isoformat() if _mktcal.is_open(now) else None
+    return {d: float(c) for d, c in pairs if d != live}
+
+
 @_ttl_memoize(900)        # earnings dates don't change intraday
 def build_earnings_ladder(symbol: str, n_events: int = 8) -> dict:
     """For the past N earnings events on `symbol`, compute:
-        - implied_move_pct: synthetic ATM straddle / spot the day before
-        - realized_move_pct: abs % open-to-close move the day after
-        - winner: 'sellers' if implied > realized, 'buyers' otherwise
-    Returns {ticker, events: [...], summary: {sellers_pct, n}, source}.
-    Synthetic IV = HV20 (B1 approach). Confidence ~0.83 for ATM moves.
-    """
+        - realized_move_pct: abs % move, the close before the report to the
+          close after it (earnings_scan.earnings_reactions)
+        - usual_move_pct: a 5-day ATM straddle priced from the stock's own
+          20-day volatility going in, as % of spot
+        - inside_usual: the report moved it no more than that
+    Returns {ticker, events: [...], summary: {inside_usual, n, ...}, source}.
+    No past option price is in here, so nothing about who won (v5.51): the
+    20 quiet days before a report are not what its options cost."""
     import math
-    out = {"ticker": symbol, "events": [], "summary": {}, "source": "synthetic-hv20"}
+    out = {"ticker": symbol, "events": [], "summary": {}, "source": "hv20"}
     try:
         import yfinance as yf
-        import pandas as pd
     except Exception as exc:
         out["error"] = f"yfinance not available: {exc}"
         return out
@@ -2655,71 +2740,40 @@ def build_earnings_ladder(symbol: str, n_events: int = 8) -> dict:
         if hist is None or len(hist) == 0:
             out["error"] = "Price history empty"
             return out
-        hist_dates = [d.date() for d in hist.index]
-        closes = list(hist["Close"].astype(float))
-        opens = list(hist["Open"].astype(float))
-        # For each earnings event, compute implied move and realized move
-        sellers_won = 0
+        by_day = _finished_closes((str(d.date()), c) for d, c in hist["Close"].dropna().items())
+        hist_dates, closes = list(by_day), list(by_day.values())
+        import earnings_scan as _es
         events_out = []
-        for earn_dt in past:
-            earn_date = earn_dt.date()
-            # Find the trading day on or just before earnings — yfinance
-            # earnings dates are in ET so the relevant close depends on
-            # whether the report was BMO (before market open) or AMC
-            # (after market close). Without that detail, use the close
-            # immediately preceding earn_date as the pre-earnings spot.
-            pre_idx = None
-            for i in range(len(hist_dates) - 1, -1, -1):
-                if hist_dates[i] < earn_date:
-                    pre_idx = i
-                    break
-            # Post-earnings open is the next trading day's open after earnings
-            post_idx = None
-            for i in range(len(hist_dates)):
-                if hist_dates[i] > earn_date:
-                    post_idx = i
-                    break
-            if pre_idx is None or post_idx is None or pre_idx < 21:
+        for r in reversed(_es.earnings_reactions(ed.index, by_day)[-n_events:]):
+            pre_idx = hist_dates.index(r["before"])
+            if pre_idx < 21:
                 continue
             spot = closes[pre_idx]
-            # HV20 leading into earnings, used as IV proxy
+            # HV20 leading into earnings
             window_closes = closes[pre_idx - 21:pre_idx + 1]
-            iv_proxy = _hv_realized(window_closes, window=20)
-            if iv_proxy is None or iv_proxy <= 0 or spot <= 0:
+            hv20 = _hv_realized(window_closes, window=20)
+            if hv20 is None or hv20 <= 0 or spot <= 0:
                 continue
-            # Synthetic ATM straddle for ~next-Friday expiration (~3 DTE
-            # average for typical earnings overlay; use 5 calendar days)
             T = 5.0 / 365.0
-            call_px = _bs_price(spot, spot, T, iv_proxy, "call")
-            put_px = _bs_price(spot, spot, T, iv_proxy, "put")
-            implied_move_dollars = call_px + put_px
-            implied_move_pct = (implied_move_dollars / spot) * 100.0
-            # Realized: abs open-to-close % move on the post-earnings day
-            post_open = opens[post_idx]
-            post_close = closes[post_idx]
-            realized_move_pct = abs((post_close - post_open) / post_open) * 100.0
-            # Winner attribution
-            sellers = implied_move_pct > realized_move_pct
-            if sellers:
-                sellers_won += 1
+            usual = (_bs_price(spot, spot, T, hv20, "call")
+                     + _bs_price(spot, spot, T, hv20, "put")) / spot * 100.0
+            moved = abs(r["move_pct"])
             events_out.append({
-                "date": earn_date.isoformat(),
+                "date": r["date"],
                 "spot": round(spot, 2),
-                "iv_proxy_pct": round(iv_proxy * 100, 1),
-                "implied_move_pct": round(implied_move_pct, 2),
-                "realized_move_pct": round(realized_move_pct, 2),
-                "winner": "sellers" if sellers else "buyers",
-                "edge_pct": round(implied_move_pct - realized_move_pct, 2),
+                "hv20_pct": round(hv20 * 100, 1),
+                "usual_move_pct": round(usual, 2),
+                "realized_move_pct": round(moved, 2),
+                "inside_usual": moved <= usual,
             })
         out["events"] = events_out
         if events_out:
             n = len(events_out)
             out["summary"] = {
                 "n": n,
-                "sellers_pct": round(100.0 * sellers_won / n, 1),
-                "avg_implied": round(sum(e["implied_move_pct"] for e in events_out) / n, 2),
+                "inside_usual": sum(e["inside_usual"] for e in events_out),
+                "avg_usual": round(sum(e["usual_move_pct"] for e in events_out) / n, 2),
                 "avg_realized": round(sum(e["realized_move_pct"] for e in events_out) / n, 2),
-                "avg_edge": round(sum(e["edge_pct"] for e in events_out) / n, 2),
             }
     except Exception as exc:  # noqa: BLE001
         import traceback
@@ -2745,6 +2799,7 @@ def backtest_strategy(symbol: str, strategy: str, weeks: int = 52,
     # "0.20 delta" strike is the same strike the app would actually pick.
     _bt_r, _bt_q = _greek_inputs(symbol)
     import math
+    import market_calendar as _mktcal
     out = {
         "ticker": symbol,
         "strategy": strategy,
@@ -2780,11 +2835,13 @@ def backtest_strategy(symbol: str, strategy: str, weeks: int = 52,
             if d.weekday() != 0:  # Monday
                 i += 1
                 continue
-            # Friday = same week. Skip if we don't have ~4 trading days ahead
-            # in the dataset.
+            # The week's expiry: Friday, or Thursday when that Friday is a
+            # holiday (v5.51: those weeks were left out). Skip the week if
+            # its bar isn't in the dataset.
             friday_idx = None
+            expiry = _mktcal.weekly_expiry(_mktcal.expiry_friday(d))
             for j in range(i + 1, min(i + 8, len(dates_idx))):
-                if dates_idx[j].weekday() == 4:
+                if dates_idx[j] == expiry:
                     friday_idx = j
                     break
             if friday_idx is None:
@@ -3036,6 +3093,36 @@ def load_earnings_history(symbol: str, weeks: int) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════
 #  Build payload + bake HTML
 # ═══════════════════════════════════════════════════════════════════════════
+def _iv30_rank(symbol: str) -> dict:
+    """Where the stock's latest 30-day IV sits in its own year of them. The
+    pages that price one expiry ranked that expiry's IV against this 30-day
+    history (v5.51): a same-day option's 90% "ranked" 100 on any stock. A
+    reading more than five days old ranks nothing."""
+    hist = _iv_history_load(symbol)
+    last = hist[-1] if hist else {}
+    try:
+        fresh = (_et_today() - date.fromisoformat(str(last.get("date"))[:10])).days <= 5
+    except ValueError:
+        fresh = False
+    return _iv_history_compute_rank(hist, last["iv"] if fresh else None)
+
+
+def _chain_iv30(chain: dict | None) -> float | None:
+    """The 30-day IV of a whole chain, by the premium engine's own measure,
+    or None. An expiry standing alone counts only near 30 days: the front
+    week is another number (v5.51)."""
+    if _pedge is None or not chain:
+        return None
+    try:
+        got = _pedge.iv30(chain, _et_today(), _pedge.config()[0], market_open=_intraday.market_open())
+    except Exception as exc:  # noqa: BLE001
+        print(f"[scan] 30-day IV failed: {exc}", file=sys.stderr)
+        return None
+    if not got or (got["method"] == "nearest_expiry" and not 20 <= got["lower"]["dte"] <= 45):
+        return None
+    return got["iv30"]
+
+
 def build_scan_snapshot(symbol: str) -> dict:
     """Lightweight scan-mode snapshot for the watchlist scanner.
 
@@ -3045,7 +3132,8 @@ def build_scan_snapshot(symbol: str) -> dict:
     yfinance cache.
 
     Output schema:
-      symbol, price, change_pct, hv20 (annualized), iv30_avg, iv_rank,
+      symbol, price, change_pct, hv20 (annualized), iv30_avg, iv30_basis
+      ("30-day", or "nearest expiry" when there is no such reading), iv_rank,
       richness, expected_high, expected_low, dte_front,
       put_safe_pct, call_safe_pct, earnings_in_days, error?
     """
@@ -3079,7 +3167,7 @@ def build_scan_snapshot(symbol: str) -> dict:
         out["change_pct"] = round(((price - prev) / prev) * 100.0, 3) if prev else 0.0
 
         # Front expiration + ATM IV. Try Schwab chain first; fall back to yf.
-        iv30_avg = None
+        front_iv = iv30 = None
         front_exp = None
         atm_call_iv = atm_put_iv = None
         chain_handled = False
@@ -3087,6 +3175,7 @@ def build_scan_snapshot(symbol: str) -> dict:
             try:
                 full = sc.get_option_chain(symbol)
                 if full and full.get("expirations"):
+                    iv30 = _chain_iv30(full)
                     today = date.today()
                     valid = []
                     for e in full["expirations"]:
@@ -3136,11 +3225,11 @@ def build_scan_snapshot(symbol: str) -> dict:
                 except Exception:
                     pass
         if atm_call_iv and atm_put_iv:
-            iv30_avg = (atm_call_iv + atm_put_iv) / 2.0
+            front_iv = (atm_call_iv + atm_put_iv) / 2.0
         elif atm_call_iv:
-            iv30_avg = atm_call_iv
+            front_iv = atm_call_iv
         elif atm_put_iv:
-            iv30_avg = atm_put_iv
+            front_iv = atm_put_iv
 
         # DTE to front expiration
         if front_exp:
@@ -3152,7 +3241,9 @@ def build_scan_snapshot(symbol: str) -> dict:
         else:
             out["dte_front"] = 7
 
-        out["iv30_avg"] = round(iv30_avg, 4) if iv30_avg else None
+        shown_iv = iv30 or front_iv
+        out["iv30_avg"] = round(shown_iv, 4) if shown_iv else None
+        out["iv30_basis"] = ("30-day" if iv30 else "nearest expiry") if shown_iv else None
 
         # yfinance still needed for HV history + earnings dates regardless
         # of which source provided price/chain.
@@ -3175,26 +3266,30 @@ def build_scan_snapshot(symbol: str) -> dict:
             out["richness"] = None
 
         # ── IV rank / IV percentile (v1.14) ─────────────────────────
-        # Persist today's iv30_avg, then compute rank and percentile
+        # Persist today's 30-day IV, then compute rank and percentile
         # from the local history. Best-effort: any failure leaves
         # iv_rank/iv_pct null and the rest of the snapshot unaffected.
+        # Only a 30-day reading is ranked, and only one taken while the
+        # market trades is stored (v5.51): the front week's replaced the
+        # premium scan's reading of the day, 85% for 32% in an earnings week.
         out["iv_rank"] = None
         out["iv_pct"] = None
         out["iv_rank_days"] = 0
-        if out.get("iv30_avg"):
-            try:
-                _iv_history_append(symbol, out["iv30_avg"])
-                hist = _iv_history_load(symbol)
-                rank = _iv_history_compute_rank(hist, out["iv30_avg"])
+        try:
+            if iv30 and _intraday.market_open():
+                _iv_history_append(symbol, iv30)
+            hist = _iv_history_load(symbol)
+            out["iv_rank_days"] = len(hist)
+            if iv30:
+                rank = _iv_history_compute_rank(hist, iv30)
                 out["iv_rank"] = rank["iv_rank"]
                 out["iv_pct"] = rank["iv_pct"]
-                out["iv_rank_days"] = rank["iv_rank_days"]
-            except Exception as exc:  # noqa: BLE001
-                print(f"[scan] iv_rank failed for {symbol}: {exc}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] iv_rank failed for {symbol}: {exc}", file=sys.stderr)
 
         # Expected weekly range from front IV: spot * (1 ± IV * sqrt(dte/365))
-        if iv30_avg and out.get("dte_front"):
-            move = iv30_avg * ((out["dte_front"] / 365.0) ** 0.5)
+        if front_iv and out.get("dte_front"):
+            move = front_iv * ((out["dte_front"] / 365.0) ** 0.5)
             out["expected_high"] = round(price * (1 + move), 2)
             out["expected_low"] = round(price * (1 - move), 2)
         else:
@@ -3564,17 +3659,8 @@ def build_weekly_range(symbol: str) -> dict:
                     spot = float(q["last"])
                 full = sc.get_option_chain(symbol)
                 if full and full.get("expirations"):
-                    # Use closest weekly Friday >= today
-                    today = date.today()
-                    valid = []
-                    for e in full["expirations"]:
-                        try:
-                            ed = pd.Timestamp(e).date()
-                        except Exception:
-                            continue
-                        if ed.weekday() == 4 and ed >= today:
-                            valid.append(ed)
-                    valid.sort()
+                    # The closest weekly expiry from today on
+                    valid = _weekly_expiries(full["expirations"], day_from=_et_today())
                     if valid:
                         front_exp_str = valid[0].strftime("%Y-%m-%d")
                         chain = full["chains"].get(front_exp_str)
@@ -3593,16 +3679,7 @@ def build_weekly_range(symbol: str) -> dict:
                 exps = list(stock.options or [])
             except Exception:
                 return {"symbol": symbol, "error": "no chain"}
-            today = date.today()
-            valid = []
-            for e in exps:
-                try:
-                    ed = pd.Timestamp(e).date()
-                except Exception:
-                    continue
-                if ed.weekday() == 4 and ed >= today:
-                    valid.append(ed)
-            valid.sort()
+            valid = _weekly_expiries(exps, day_from=_et_today())
             if not valid:
                 return {"symbol": symbol, "spot": round(spot, 2), "error": "no weekly Friday"}
             front_exp_str = valid[0].strftime("%Y-%m-%d")
@@ -3721,7 +3798,7 @@ def build_weekly_range(symbol: str) -> dict:
                 if d is None or d != d:  # NaN check
                     iv = float(r.get("iv") or 0)
                     if iv <= 0: continue
-                    d = _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq)
+                    d = _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq)
                 out_rows.append((strike, abs(float(d)), r))
             return out_rows
 
@@ -3925,6 +4002,22 @@ def _dividend_yield_cached(symbol: str) -> float:
     return 0.0
 
 
+def _leg_quote(bid: float, ask: float, last: float) -> dict:
+    """The quote fields of one chain row. Built from the last trade only when
+    there is no quote at all, and marked: a zero bid under a live ask means
+    nobody is buying (v5.51)."""
+    est = bid <= 0 and ask <= 0 and last > 0
+    mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
+    return {"bid": last * 0.97 if est else bid, "ask": last * 1.03 if est else ask,
+            "quote_est": est, "last": last or mid}
+
+
+def _delta_from_iv(spot, strike, T, iv, side, r, q) -> float | None:
+    """The delta an IV gives, or None without one (v5.51): _bs_delta answers
+    0.50 then, and a strike far out of the money read as an even bet."""
+    return _bs_delta(spot, strike, T, iv, side, r=r, q=q) if iv and iv > 0 else None
+
+
 def _greek_inputs(symbol: str) -> tuple[float, float]:
     """(r, q) for the Black-Scholes greek fallbacks.
 
@@ -4017,6 +4110,10 @@ def build_payload(
         has_earnings, earnings_date = f_earn.result()
         earnings_history = f_earnhist.result()
         info = f_info.result()
+    if current is None:
+        # No live price: the last daily close (v5.51; it was the close of the
+        # OLDEST week shown).
+        current = _week_from_bars(daily, friday_baseline)
     name = info.get("shortName") or info.get("longName") or ticker
     sector = info.get("sector") or ""
     # Dividend yield (v1.33). Computed from the dollar dividend rate over
@@ -4058,7 +4155,7 @@ def build_payload(
 
     rows = weekly.to_dict("records")
 
-    cur_price = current["current_price"] if current else float(rows[-1]["friday_close"])
+    cur_price = current["current_price"] if current else float(rows[0]["friday_close"])
     atm = round_strike(cur_price)
 
     # Vol Rank — percentile rank of current realized vol within the past
@@ -4113,6 +4210,10 @@ def build_payload(
     # history and the live chain — not a fixed delta, and not the worst
     # thing the stock ever did. Never fatal: a failure here leaves the
     # panel on its own numbers rather than taking the whole payload down.
+    # No chain read: the week's expiry by the calendar, Thursday when that
+    # Friday is a holiday (v5.51).
+    import market_calendar as _mktcal
+    week_exp = _mktcal.weekly_expiry(_mktcal.expiry_friday(target_fri)).isoformat()
     sell_plan = None
     try:
         import weekly_sell
@@ -4121,7 +4222,7 @@ def build_payload(
             bars=daily,
             calls=calls,
             puts=puts,
-            expiration=exp or target_fri.strftime("%Y-%m-%d"),
+            expiration=exp or week_exp,
             earnings_date=earnings_date,
         )
     except Exception as exc:  # noqa: BLE001
@@ -4141,7 +4242,7 @@ def build_payload(
             calls=calls,
             puts=puts,
             earnings_dates=list((earnings_history or {}).get("past") or []) + [earnings_date],
-            today=(datetime.now(_ET).date() if _ET is not None else date.today()),
+            today=datetime.now(_ET),       # with the time: a premium, and a week, end at the bell (v5.51)
             data_dir=_STABLE_DIR,
             hv=hv_current,
             # The page's chain may be another week's (a later expiry picked,
@@ -4157,14 +4258,14 @@ def build_payload(
     return {
         "ticker": ticker.upper(),
         "fetchedAt": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "expiration": exp or target_fri.strftime("%Y-%m-%d"),
+        "expiration": exp or week_exp,
         "expirations": expirations,
         "baselineMode": "friday" if friday_baseline else "monday",
         "rows": rows,
         "daily": daily,
         "current": {
             "current": cur_price,
-            "baseline": current["baseline_price"] if current else float(rows[-1]["friday_close"]),
+            "baseline": current["baseline_price"] if current else float(rows[0]["friday_close"]),
             "monday_open": current["monday_open"] if current else cur_price,
             "name": name,
             "sector": sector,
@@ -4285,35 +4386,31 @@ def _credit_shares(symbol: str, bars: list, yahoo_shares):
 def _credit_debt(symbol: str, bars: list, short, long, total):
     """Each day's default point (v5.49): from the balance sheet the company
     filed with the SEC dated on or before that day, not the latest one held
-    for every day. When the SEC history is not current (a filer that stopped
-    tagging its borrowings in the standard fields: Plug Power, Ford) or
-    cannot be read, Yahoo's latest balance sheet stands for every day, and
+    for every day. When the borrowings on its latest one can't be told (a
+    filer that stopped tagging them in the standard fields: Ford, Deere) or
+    it cannot be read, Yahoo's latest balance sheet stands for every day, and
     the card says so.
     -> (point(day) or a number or None, inputs, note or None)"""
     import credit_risk as _cr
     import fundamentals as _fnd
-    names = ("short_term_debt", "long_term_debt")
     last_day = str(bars[-1]["date"])[:10] if bars else date.today().isoformat()
     try:
-        hist = _fnd.balance_history(_fnd.company_facts(symbol) or {}, names)
+        sheets = _fnd.balance_sheets(_fnd.company_facts(symbol))
     except Exception:  # noqa: BLE001
-        hist = {n: [] for n in names}
-    now = _fnd.balance_on(hist, last_day)
-    stale = _fnd.stale_metrics(hist, last_day)
-    if any(now.values()) and not stale:
+        sheets = []
+    now = _fnd.sheet_on(sheets, last_day)
+    if now and now["debt"] is not None:
         def point(day):
-            on = _fnd.balance_on(hist, day)
-            if not any(on.values()):
+            on = _fnd.sheet_on(sheets, day)
+            if not on or on["debt"] is None:
                 return None
-            return _cr.default_point(*(on[n]["val"] if on[n] else None for n in names), None)
-        sheet = max((r for r in now.values() if r), key=lambda r: r["end"])
+            return _cr.default_point(on["short"], on["long"], None)
         return point, {
             "default_point": point(last_day),
             "default_point_basis": "short + ½·long-term debt (KMV)",
             "default_point_source": "sec",
-            "default_point_as_of": sheet["end"], "default_point_form": sheet.get("form"),
-            "debt_short": now["short_term_debt"]["val"] if now["short_term_debt"] else None,
-            "debt_long": now["long_term_debt"]["val"] if now["long_term_debt"] else None,
+            "default_point_as_of": now["end"], "default_point_form": now["form"],
+            "debt_short": now["short"], "debt_long": now["long"],
         }, None
     dp = _cr.default_point(short, long, total)
     inputs = {"default_point": dp,
@@ -4323,8 +4420,8 @@ def _credit_debt(symbol: str, bars: list, short, long, total):
               "debt_short": short, "debt_long": long}
     if dp is None:
         return None, inputs, None
-    why = ("its SEC filings stopped tagging its borrowings in the standard fields"
-           if stale or any(hist.values()) else "its SEC balance sheets couldn't be read")
+    why = ("its latest SEC balance sheet doesn't tag all its borrowings in the standard fields"
+           if now else "its SEC balance sheets couldn't be read")
     return dp, inputs, (f"The default point uses Yahoo's latest balance sheet for every day: {why}, "
                         "so a past day is measured against today's debt.")
 
@@ -4432,8 +4529,9 @@ def build_credit_risk(symbol: str) -> dict:
                     vals = [(d, v * 100.0) for d, v in rows[-280:] if v is not None]
                     if vals:
                         cur = vals[-1][1]
-                        m_ago = next((v for d, v in reversed(vals)
-                                      if d <= vals[-1][0][:8] + "01"), None)
+                        # 30 days back, not the 1st of this month (v5.51).
+                        then = (date.fromisoformat(vals[-1][0][:10]) - timedelta(days=30)).isoformat()
+                        m_ago = next((v for d, v in reversed(vals) if d <= then), None)
                         market[key] = {"label": label, "series_id": sid,
                                        "bps": round(cur, 0),
                                        "spark": [round(v, 0) for _, v in vals[-120:]],
@@ -5106,6 +5204,8 @@ from storage import (  # noqa: F401
     _SERVER_LOG_LOCK,
     _SERVER_LOG_MAX,
     _request_log,
+    StoreError,
+    _file_lock,
     _IV_HISTORY_DIR,
     _IV_HISTORY_MAX,
     _iv_history_path,
@@ -5119,6 +5219,8 @@ from storage import (  # noqa: F401
     _TRADE_JOURNAL_PATH,
     _load_trade_journal,
     _save_trade_journal,
+    _same_closed_trade,
+    _PICK_JOURNAL_PATH,
     _load_pick_journal,
     _save_pick_journal,
     _FADE_STAGES_PATH,
@@ -5132,6 +5234,7 @@ from storage import (  # noqa: F401
     _save_watchlist,
     _validate_watchlist_payload,
     _watchlist_diag,
+    _PREFS_PATH,
     _load_prefs,
     _save_prefs,
     _validate_prefs_payload,
@@ -5221,7 +5324,7 @@ def _juice_pivots(symbol, spot):
 _juice.configure(
     schwab_getter=lambda: _schwab(),
     board_getter=lambda: ((_wltable.get_board() if (_WLTABLE_AVAILABLE and _wltable is not None) else {}) or {}),
-    iv_rank_fn=lambda sym, iv: _iv_history_compute_rank(_iv_history_load(sym), iv),
+    iv_rank_fn=lambda sym, _iv: _iv30_rank(sym),
     pivots_fn=_juice_pivots,
 )
 
@@ -5681,6 +5784,12 @@ except Exception as _exc:  # noqa: BLE001
     _whisper_sources = None  # type: ignore
 # ── Earnings Whispers weekly X calendar (v3.87) ────────────────────────────
 try:
+    import front_door as _front_door
+except Exception as _exc:  # noqa: BLE001
+    print(f"[front_door] unavailable: {_exc}", file=sys.stderr)
+    _front_door = None  # type: ignore
+
+try:
     import ewhispers as _ewhispers
     _ewhispers.configure(data_dir=_STABLE_DIR)
     _EWHISPERS_AVAILABLE = True
@@ -5816,37 +5925,29 @@ _EDGE_EARN_CACHE: dict = {}
 
 
 def _edge_earn_moves(symbol: str):
-    """Historical earnings-day reaction sizes (MEASURED close-to-close
-    across past earnings dates) for the edge engine's event-variance
-    adjustment. Cached 6h; None (never a guess) when history is thin."""
+    """Average earnings-day reaction over the last 8 reports (MEASURED close
+    to close, earnings_scan.earnings_reactions: the ladder's average) for
+    the edge engine's event-variance adjustment. Cached 6h; None (never a guess) when history is thin. A
+    lookup that failed is asked again after 5 minutes (v5.51)."""
     key = symbol.upper()
     hit = _EDGE_EARN_CACHE.get(key)
-    if hit and time.time() - hit[0] < 6 * 3600:
+    if hit and time.time() - hit[0] < hit[2]:
         return hit[1]
-    out = None
+    out, ttl = None, 300
     try:
-        eh = load_earnings_history(symbol, weeks=110) or {}
-        past = [str(d)[:10] for d in (eh.get("past") or [])]
-        bars = load_daily(symbol, 780) or []
-        closes = {(b.get("date") or "")[:10]: float(b.get("close") or 0)
-                  for b in bars if b.get("close")}
-        days = sorted(closes)
-        moves = []
-        for ed in past:
-            after = [d for d in days if d >= ed]
-            before = [d for d in days if d < ed]
-            if not after or not before:
-                continue
-            c1, c0 = closes[after[0]], closes[before[-1]]
-            if c0 > 0 and c1 > 0:
-                m = abs(c1 / c0 - 1.0) * 100.0
-                if m < 80:                      # drop split/data glitches
-                    moves.append(m)
-        if len(moves) >= 3:
-            out = {"avg_abs": round(sum(moves) / len(moves), 2), "n": len(moves)}
-    except Exception:
-        out = None
-    _EDGE_EARN_CACHE[key] = (time.time(), out)
+        import earnings_scan as _es
+        ed = _earnings_dates(symbol)
+        bars = load_daily(symbol, 780) if ed is not None and not ed.empty else None
+        if bars:
+            ttl = 6 * 3600
+            closes = _finished_closes((str(b.get("date"))[:10], b["close"]) for b in bars if b.get("close"))
+            stats = _es.hist_earnings_stats(
+                [r["move_pct"] for r in _es.earnings_reactions(ed.index, closes)[-8:]])
+            if stats:
+                out = {"avg_abs": stats["avg_abs"], "n": stats["n"]}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[edge] earnings moves {symbol}: {exc}", file=sys.stderr)
+    _EDGE_EARN_CACHE[key] = (time.time(), out, ttl)
     return out
 
 
@@ -5856,7 +5957,7 @@ def _edge_next_earnings(symbol: str) -> dict:
     try:
         if _WLTABLE_AVAILABLE and _wltable is not None:
             for r in ((_wltable.get_board() or {}).get("rows") or []):
-                if (r.get("ticker") or "").upper() == symbol.upper():
+                if (r.get("symbol") or "").upper() == symbol.upper():
                     if r.get("next_earnings"):
                         return {"next": r["next_earnings"]}
                     break
@@ -5871,7 +5972,7 @@ def _edge_next_earnings(symbol: str) -> dict:
 
 def _edge_macro_events() -> list:
     """Upcoming macro events: CPI + FOMC from treasury's hand-maintained
-    schedule, jobs report = first Friday of the month."""
+    schedule, jobs report from the BLS schedule (v5.51)."""
     from datetime import date as _d, timedelta as _td
     out = []
     try:
@@ -5881,15 +5982,11 @@ def _edge_macro_events() -> list:
             out.extend({"kind": "CPI", "date": dd} for dd in dates if dd >= today)
         out.extend({"kind": "FOMC", "date": dd}
                    for dd in (_tsy.MACRO_SCHEDULE.get("fomc") or []) if dd >= today)
-        t = _d.today()
-        for add in range(3):
-            y = t.year + (t.month - 1 + add) // 12
-            m = (t.month - 1 + add) % 12 + 1
-            dd = _d(y, m, 1)
-            while dd.weekday() != 4:
-                dd += _td(days=1)
-            if dd.isoformat() >= today:
-                out.append({"kind": "JOBS", "date": dd.isoformat()})
+        dd = _d.today()
+        for _ in range(3):
+            dd, _src = _tsy.next_jobs_report(dd)
+            out.append({"kind": "JOBS", "date": dd.isoformat()})
+            dd += _td(days=1)
     except Exception:
         pass
     out.sort(key=lambda e: e["date"])
@@ -5974,7 +6071,7 @@ except Exception as _exc:  # noqa: BLE001
 # ── Premarket Gap Fade & Rebound scanner wiring (GAP_SCANNER.md) ─────────────
 
 _GAP_ACT_CACHE: dict = {}      # symbol -> (ts, {"splits", "dividends"})
-_GAP_EARN_CACHE: dict = {}     # symbol -> (ts, set of past report dates)
+_GAP_EARN_CACHE: dict = {}     # symbol -> (good until, past report dates or None)
 
 
 def _gap_daily(symbol: str, days: int) -> dict:
@@ -6038,23 +6135,39 @@ def _gap_actions(symbol: str) -> dict:
     return out
 
 
-def _gap_earn_hist(symbol: str) -> set:
+def _gap_earn_hist(symbol: str) -> set | None:
     """Past earnings report dates (~3y), cached 12h. Powers the hard rule
-    that earnings gaps never contaminate non-earnings statistics."""
+    that earnings gaps never contaminate non-earnings statistics.
+
+    None when Yahoo did not answer and never has: not known, which is not
+    "never reported" (v5.51: one refusal was kept as that for 12 hours).
+    A refusal is asked again after 5 minutes, on the last good answer."""
     hit = _GAP_EARN_CACHE.get(symbol)
-    if hit and time.time() - hit[0] < 12 * 3600:
+    if hit and time.time() < hit[0]:
         return hit[1]
-    dates: set = set()
+    dates, ttl = (hit[1] if hit else None), 300
     try:
-        eh = load_earnings_history(symbol, weeks=160) or {}
-        dates = {str(d)[:10] for d in (eh.get("past") or [])}
-    except Exception:
-        dates = set()
-    _GAP_EARN_CACHE[symbol] = (time.time(), dates)
+        ed = _earnings_dates(symbol)
+        if ed is not None and not ed.empty:      # a throttle answers with an empty table
+            dates = {str(d)[:10] for d in load_earnings_history(symbol, weeks=160)["past"]}
+            ttl = 12 * 3600
+    except Exception:  # noqa: BLE001
+        pass
+    _GAP_EARN_CACHE[symbol] = (time.time() + ttl, dates)
     return dates
 
 
-_DEEP_EARN_CACHE: dict = {}    # symbol -> (ts, payload)
+def _gap_earn_tags(symbol: str) -> set:
+    """The report dates the gap store tags its events by. With none known,
+    the days it already has as EARNINGS: a refused call must not turn them
+    into ordinary gaps (v5.51)."""
+    dates = _gap_earn_hist(symbol)
+    if dates is None:
+        dates = {e["date"] for e in _gap.load_store(symbol)["events"] if e.get("catalyst_kind") == "EARNINGS"}
+    return dates
+
+
+_DEEP_EARN_CACHE: dict = {}    # symbol -> (good until, payload)
 
 
 def _sec_filing_dates(symbol: str) -> list:
@@ -6214,13 +6327,14 @@ def _deep_earn_hist(symbol: str) -> dict:
     silently teaches the zone that an earnings gap was ordinary.
     """
     hit = _DEEP_EARN_CACHE.get(symbol)
-    if hit and time.time() - hit[0] < 12 * 3600:
+    if hit and time.time() < hit[0]:
         return hit[1]
-    reported = sorted(_gap_earn_hist(symbol) or ())
+    known, filings = _gap_earn_hist(symbol), _sec_filing_dates(symbol)
+    reported = sorted(known or ())
     dates = set(reported)
     earliest_reported = reported[0] if reported else None
     proxy = 0
-    for f in _sec_filing_dates(symbol):
+    for f in filings:
         if earliest_reported and f >= earliest_reported:
             continue                      # the exact date is already known
         try:
@@ -6245,7 +6359,8 @@ def _deep_earn_hist(symbol: str) -> dict:
             "proxy_window_days": 7,
         },
     }
-    _DEEP_EARN_CACHE[symbol] = (time.time(), payload)
+    # Either source missing may be a refusal: asked again soon (v5.51).
+    _DEEP_EARN_CACHE[symbol] = (time.time() + (12 * 3600 if known and filings else 300), payload)
     return payload
 
 
@@ -6491,7 +6606,7 @@ def _gap_catalyst(symbol: str) -> dict:
     except Exception:
         pass
     try:
-        if _gap_earn_hist(symbol) & {today, yesterday}:
+        if (_gap_earn_hist(symbol) or set()) & {today, yesterday}:
             return {"kind": "EARNINGS", "label": "just reported"}
     except Exception:
         pass
@@ -6535,7 +6650,7 @@ def _gap_sector_etf(symbol: str) -> str | None:
     try:
         if _WLTABLE_AVAILABLE and _wltable is not None:
             for r in (_wltable.get_board() or {}).get("rows", []):
-                if (r.get("ticker") or "").upper() == symbol.upper():
+                if (r.get("symbol") or "").upper() == symbol.upper():
                     sec = r.get("sector")
                     if sec and _recovery is not None:
                         return _recovery._SECTOR_ETF.get(sec)
@@ -6558,7 +6673,7 @@ try:
                            if (_WLTABLE_AVAILABLE and _wltable is not None) else {}) or {}),
         daily_fn=_gap_daily,
         actions_fn=_gap_actions,
-        earn_hist_fn=_gap_earn_hist,
+        earn_hist_fn=_gap_earn_tags,
         catalyst_fn=_gap_catalyst,
         offering_fn=_gap_offering_dates,
         filing_event_fn=_gap_filing_event_dates,
@@ -6782,16 +6897,34 @@ def _invest_earnings(symbol: str) -> dict:
 
 
 def _invest_event(symbol: str) -> dict | None:
-    """The most recent structural filing — restatement, reverse split, late
-    filing. Reuses the Gap tab's filing tagger rather than reading EDGAR
-    again for the same documents."""
-    if not (_SEC_AVAILABLE and _sec_filings is not None):
-        return None
-    try:
-        return _sec_filings.latest_event_tag(symbol, days=(0, 365))
-    except Exception as exc:  # noqa: BLE001
-        _log_warn(symbol, "invest/event", exc)
-        return None
+    """The most consequential STRUCTURAL filing of the last year: a
+    restatement, reverse split, late filing and the like, by the Gap tab's
+    filing tagger. None says there is none; when SEC's list cannot be read
+    this raises, which the Investment tab takes as not known.
+
+    v5.51: `latest_event_tag` takes the days themselves, and was given the
+    pair (0, 365), so no filing was ever in it. It also returns one event of
+    any kind, and a buyout or a merger would stand in front of a restatement."""
+    rows = _sec_filings.filings(symbol) if (_SEC_AVAILABLE and _sec_filings is not None) else []
+    if not rows:
+        raise LookupError("SEC filing list unavailable")
+    since = (_et_today() - timedelta(days=365)).isoformat()
+    best, reads = None, 0
+    for row in rows:
+        if str(row.get("date") or "")[:10] < since or not _sec_filings._taggable(row):
+            continue
+        # The item codes are free. Opening a document is not, and its verdict
+        # is kept, so four new ones a pass, as the tagger itself does.
+        unread = (row.get("form") == "8-K"
+                  and (row.get("accession") or "") not in _sec_filings._fda_store(symbol))
+        said = [_sec_filings.tag_from_metadata(row),
+                _sec_filings.read_filing_event(symbol, row, allow_read=not unread or reads < 4)]
+        reads += unread
+        for hit in said:
+            if (hit and hit.get("kind") in _invest._STRUCTURAL_KINDS
+                    and _sec_filings._rank(hit["kind"]) > _sec_filings._rank(best and best["kind"])):
+                best = hit
+    return best
 
 
 def _invest_cc_chain(symbol: str, max_dte: int = 50,
@@ -7072,7 +7205,8 @@ def _live_contract_mid(symbol: str, strike: float, kind: str,
     of the app uses (load_option_chain → Schwab primary, yfinance
     fallback, extended hours honored). Returns dict with mid, bid, ask,
     last, iv, source, exp, or None when the contract is not found.
-    Mid is (bid+ask)/2 falling back to last, identical to the chain."""
+    Mid is (bid+ask)/2, half the ask when nobody bids; the chain already
+    fills both from the last trade when there is no quote at all."""
     try:
         tgt = pd.Timestamp(target_exp).date() if target_exp else None
     except Exception:
@@ -7092,7 +7226,7 @@ def _live_contract_mid(symbol: str, strike: float, kind: str,
     bid = float(best.get("bid") or 0)
     ask = float(best.get("ask") or 0)
     last = float(best.get("last") or 0)
-    mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
+    mid = (bid + ask) / 2 if ask > 0 else bid
     return {
         "mid": round(mid, 4) if mid else None,
         "bid": bid or None,
@@ -7151,13 +7285,10 @@ def _reprice_week_chains(symbol: str, max_days: int = 8):
                             iv = float(r.get("iv") or 0)
                             delta = r.get("delta")
                             if delta is None or delta != delta:
-                                delta = _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq)
-                            mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
+                                delta = _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq)
                             res.append({
                                 "strike": strike,
-                                "bid": bid or (mid * 0.97 if mid else 0),
-                                "ask": ask or (mid * 1.03 if mid else 0),
-                                "last": last or mid,
+                                **_leg_quote(bid, ask, last),
                                 "iv": iv,
                                 "delta": delta,
                             })
@@ -7204,14 +7335,11 @@ def _reprice_week_chains(symbol: str, max_days: int = 8):
                         continue
                     if strike != strike:
                         continue
-                    mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
                     res.append({
                         "strike": strike,
-                        "bid": bid or (mid * 0.97 if mid else 0),
-                        "ask": ask or (mid * 1.03 if mid else 0),
-                        "last": last or mid,
+                        **_leg_quote(bid, ask, last),
                         "iv": iv,
-                        "delta": _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq),
+                        "delta": _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq),
                     })
                 return sorted(res, key=lambda x: x["strike"])
             _add(e, _norm(opt.calls, "call"), _norm(opt.puts, "put"))
@@ -7356,7 +7484,13 @@ def _mc_float(x):
 def _earnings_detail(symbol: str, target_date: str | None = None) -> dict:
     """EPS & revenue estimates/actuals plus report-time (BMO/AMC) for the
     earnings event nearest `target_date` (ISO). yfinance-sourced, cached 6h.
-    Every field degrades to None when the data isn't published yet."""
+    Every field degrades to None when the data isn't published yet.
+
+    Every field is about that one report (v5.51). For days after it Yahoo's
+    newest income statement is still the quarter before, and its analyst
+    calendar is already the quarter after: each is used only when its own
+    date fits this report. A call that failed sets "error", which the cache
+    does not keep."""
     out = {
         "report_time": None, "eps_estimate": None, "eps_actual": None,
         "eps_surprise": None, "revenue_estimate": None, "revenue_actual": None,
@@ -7374,23 +7508,32 @@ def _earnings_detail(symbol: str, target_date: str | None = None) -> dict:
         except Exception:
             tgt = None
 
+    # Two reports of one company are two months apart or more, so within a
+    # month it is the same report, whatever day each source puts on it.
+    event = tgt
+    same_report = lambda d: event is not None and abs((d - event).days) <= 30
+
     # EPS estimate / actual / surprise + report time, from the tz-aware
     # earnings_dates table (index holds the ET datetime of the print).
     try:
         ed = tk.get_earnings_dates(limit=16)
     except Exception:
         ed = None
-    if ed is not None and not ed.empty:
+    if ed is None or ed.empty:
+        out["error"] = "earnings dates unavailable"      # a throttle answers empty
+    else:
         try:
             pairs = [(ts, ts.date()) for ts in ed.index]
             ev_ts = None
             if tgt is not None:
                 best = min(pairs, key=lambda p: abs((p[1] - tgt).days))
-                if abs((best[1] - tgt).days) <= 4:
-                    ev_ts = best[0]
-            if ev_ts is None:
+                if not same_report(best[1]):
+                    raise LookupError("this report is not in the table")
+                ev_ts = best[0]
+            else:
                 fut = sorted([p for p in pairs if p[1] >= date.today()], key=lambda p: p[1])
                 ev_ts = fut[0][0] if fut else pairs[0][0]
+            event = ev_ts.date()
             erow = ed.loc[ev_ts]
             out["eps_estimate"] = _mc_float(erow.get("EPS Estimate"))
             out["eps_actual"] = _mc_float(erow.get("Reported EPS"))
@@ -7411,20 +7554,26 @@ def _earnings_detail(symbol: str, target_date: str | None = None) -> dict:
     # Revenue estimate (and EPS estimate fallback) from the analyst calendar.
     try:
         cal = tk.calendar or {}
-        out["revenue_estimate"] = out["revenue_estimate"] or _mc_float(cal.get("Revenue Average"))
-        if out["eps_estimate"] is None:
-            out["eps_estimate"] = _mc_float(cal.get("Earnings Average"))
+        if any(same_report(d) for d in (cal.get("Earnings Date") or [])):
+            out["revenue_estimate"] = _mc_float(cal.get("Revenue Average"))
+            if out["eps_estimate"] is None:
+                out["eps_estimate"] = _mc_float(cal.get("Earnings Average"))
     except Exception:
-        pass
+        out["error"] = "analyst calendar unavailable"
 
     # Actual revenue — only meaningful once the quarter has been reported.
     if out["eps_actual"] is not None:
         try:
             qis = tk.quarterly_income_stmt
             if qis is not None and not qis.empty and "Total Revenue" in qis.index:
-                out["revenue_actual"] = _mc_float(qis.loc["Total Revenue"].iloc[0])
+                # Its quarter ended up to 75 days before the report; the
+                # quarter before that one ended 100 or more.
+                for col in qis.columns:
+                    if 0 < (event - pd.Timestamp(col).date()).days <= 75:
+                        out["revenue_actual"] = _mc_float(qis.loc["Total Revenue", col])
+                        break
         except Exception:
-            pass
+            out["error"] = "income statement unavailable"
 
     # Fill in surprises we can compute ourselves.
     if out["eps_surprise"] is None and out["eps_actual"] is not None and out["eps_estimate"]:
@@ -7456,6 +7605,8 @@ def _symbol_profile(symbol: str) -> dict:
         out["market_cap"] = _mc_float(info.get("marketCap"))
     except Exception:
         pass
+    if not out["company"]:
+        out["error"] = "no answer"         # not kept for 12 hours (v5.51)
     return out
 
 
@@ -7517,14 +7668,21 @@ def _symbol_listing(symbol: str) -> dict:
             out["industry"] = out["industry"] or info.get("industry")
         except Exception:
             pass
+    if not out["company"]:
+        out["error"] = "no answer"         # not kept for 12 hours (v5.51)
     return out
 
 
-@_ttl_memoize(15 * 60)
-@_ttl_memoize(30 * 60)
+@_ttl_memoize(5 * 60)      # a refused or partial answer lasts this long (v5.51)
 def _bulk_earnings_map(days: int) -> dict:
-    """symbol -> {date, timing(BMO/AMC), eps_estimate, eps_actual,
-    eps_surprise, company, market_cap} for every company reporting in the
+    """_bulk_earnings_pages' map. A refusal gives what came before it, or {}."""
+    return _bulk_earnings_pages(days)["map"]
+
+
+@_ttl_memoize(30 * 60)     # a whole one lasts this long; one with "error" is not kept
+def _bulk_earnings_pages(days: int) -> dict:
+    """{"map": symbol -> {date, timing(BMO/AMC), eps_estimate, eps_actual,
+    eps_surprise, company, market_cap}} for every company reporting in the
     next `days`, from yfinance's bulk (Reuters-sourced) earnings calendar.
     This is the AUTHORITATIVE earnings-date source — independent of the
     watchlist board scan, whose per-symbol earnings field can come back
@@ -7537,7 +7695,7 @@ def _bulk_earnings_map(days: int) -> dict:
     the whole feed. Scheduled earnings dates barely move intraday, so the
     expensive bulk fetch is now cached 30 min while the calling builder
     keeps its own 10-minute cache for the fresher enrichment layer."""
-    out = {}
+    out, err = {}, None
     try:
         cals = yf.Calendars()
         today = date.today()
@@ -7548,6 +7706,7 @@ def _bulk_earnings_map(days: int) -> dict:
                 start=str(today), end=str(end), limit=100, offset=off,
                 filter_most_active=False)
             if df is None or df.empty:
+                err = "an empty page"      # after a full one, or first: a throttle
                 break
             for sym, row in df.iterrows():
                 s = str(sym).upper().strip()
@@ -7575,8 +7734,9 @@ def _bulk_earnings_map(days: int) -> dict:
                 break
             off += 100
     except Exception as exc:  # noqa: BLE001
+        err = str(exc) or type(exc).__name__
         print(f"[earnings] bulk calendar failed: {exc}", file=sys.stderr)
-    return out
+    return {"map": out, "error": err} if err else {"map": out}
 
 
 @_ttl_memoize(10 * 60)
@@ -7614,7 +7774,7 @@ def build_watchlist_earnings(days: int = 14) -> dict:
         except Exception:
             pass
 
-    bulk = _bulk_earnings_map(days)
+    bulk = dict(_bulk_earnings_map(days) or {})      # added to below; the cached one is shared (v5.51)
     # ALWAYS merge the board's per-symbol next_earnings dates for watchlist
     # names the bulk feed missed. The bulk Calendars() feed can come back
     # empty OR non-empty-but-with-zero-watchlist-overlap (it's a global list),
@@ -7754,24 +7914,7 @@ def build_earnings_extra(symbol: str) -> dict:
         if _UW_AVAILABLE and _uw_client is not None:
             uw = _uw_client.get_client()
             if uw is not None:
-                raw = uw.ticker_options_volume(symbol)
-                rec = None
-                if isinstance(raw, list) and raw:
-                    s = [x for x in raw if isinstance(x, dict)]
-                    s.sort(key=lambda x: x.get("date") or "", reverse=True)
-                    rec = s[0] if s else None
-                elif isinstance(raw, dict):
-                    rec = raw
-                if isinstance(rec, dict):
-                    for k in ("total_volume", "volume", "options_volume",
-                              "total_options_volume"):
-                        v = rec.get(k)
-                        if v is not None:
-                            try:
-                                out["options_volume"] = int(float(v))
-                                break
-                            except (TypeError, ValueError):
-                                continue
+                out["options_volume"] = _uw_options_day(uw.ticker_options_volume(symbol))["total_volume"]
     except Exception:
         pass
     return out
@@ -7840,6 +7983,42 @@ def _classify_econ(name: str):
     return "low", ""
 
 
+def _us_economic_events(start: date, end: date):
+    """Every U.S. event from `start` to `end`, a page of 100 at a time.
+    Yahoo returns the LATEST events first, all countries together, and caps a
+    page at 100: asked for three weeks it answered with the last day of them,
+    China's CPI included (v5.51). The country filter is a field of the same
+    query; if yfinance changes under it, whole days are paged instead and
+    the other countries dropped here."""
+    cals = yf.Calendars()
+    pages = []
+    try:
+        from yfinance.calendars import CalendarQuery
+        q = cals._get_startdatetime_operators(str(start), str(end))   # noqa: SLF001
+        q = CalendarQuery("and", list(q.operands) + [CalendarQuery("eq", ["country_code", "US"])])
+        for i in range(6):
+            page = cals._get_data("economic_event", q, limit=100, offset=100 * i, force=True)   # noqa: SLF001
+            pages.append(page)
+            if page is None or len(page) < 100:
+                break
+    except Exception as exc:  # noqa: BLE001
+        print(f"[econ] filtered query failed, paging by day: {exc}", file=sys.stderr)
+        pages = []
+        for d in range((end - start).days + 1):
+            day = str(start + timedelta(days=d))
+            for i in range(3):
+                page = cals.get_economic_events_calendar(start=day, end=day + " 23:59", limit=100,
+                                                         offset=100 * i, force=True)
+                pages.append(page)
+                if page is None or len(page) < 100:
+                    break
+    pages = [p for p in pages if p is not None and not p.empty]
+    if not pages:
+        return None
+    df = pd.concat(pages)
+    return df[df["Region"] == "US"]
+
+
 @_ttl_memoize(20 * 60)
 def build_economic_calendar(days: int = 21) -> dict:
     """Upcoming U.S. economic events from yfinance (Reuters-sourced),
@@ -7847,10 +8026,8 @@ def build_economic_calendar(days: int = 21) -> dict:
     Cached 20 min."""
     days = max(1, min(45, days))
     try:
-        cals = yf.Calendars()
-        today = date.today()
-        end = today + timedelta(days=days)
-        df = cals.get_economic_events_calendar(start=str(today), end=str(end), limit=100)
+        today = _et_today()
+        df = _us_economic_events(today, today + timedelta(days=days))
     except Exception as exc:  # noqa: BLE001
         return {"events": [], "days": days, "error": str(exc)}
     if df is None or df.empty:
@@ -7887,6 +8064,7 @@ def build_economic_calendar(days: int = 21) -> dict:
         "days": days,
         "count": len(events),
         "events": events,
+        "us_only": True,
     }
 
 
@@ -8026,6 +8204,8 @@ def _mc_load_disk() -> None:
             with _MC_LOCK:
                 for kind in ("earnings", "economic"):
                     s = saved.get(kind)
+                    if kind == "economic" and not ((s or {}).get("payload") or {}).get("us_only"):
+                        continue               # saved before v5.51: other countries' events
                     if s and s.get("payload"):
                         _MC_STATE[kind].update(
                             {"ts": s.get("ts") or 0.0, "days": s.get("days"),
@@ -8111,6 +8291,111 @@ def _mc_snapshot(kind: str, days: int) -> dict:
 
 
 _mc_load_disk()
+
+# ── Earnings vol crush (v5.51) ──────────────────────────────────────────────
+# What option prices say volatility falls to once the report is out. The old
+# card worked through the whole watchlist inside one request, and compared
+# price swings before a report with swings after it, the earnings jump
+# included: Delta "crushed" -121%. The board knows who reports when, so the
+# soonest _CRUSH_MAX reporters are read, one chain each, on a background
+# thread, and the answer is kept.
+
+_CRUSH_MAX = 30
+_CRUSH_TTL = 2 * 3600.0
+_CRUSH_LOCK = threading.Lock()
+_CRUSH: dict = {"key": None, "ts": 0.0, "rows": [], "running": False}
+
+
+def _crush_from_chain(chain: dict, earn: date, today: date) -> dict | None:
+    """The volatility left after the report, from two expiries that both span
+    it. Each one's total variance is the everyday variance for its days plus
+    the same earnings jump, so the difference between them is everyday
+    variance alone. None when the quotes can't answer."""
+    import premium_edge as _pe
+    cfg = _pe.config()[0]
+    und = (chain or {}).get("underlying") or {}
+    spot = und.get("last") or und.get("bid")
+    if not spot:
+        return None
+    marks = []
+    for exp, sides in sorted((chain.get("chains") or {}).items()):
+        d = date.fromisoformat(exp[:10])
+        # On the report's own day an expiry may be over before the news.
+        if d <= earn or (d - earn).days > 75:
+            continue
+        got = _pe.atm_iv_for_expiry(sides.get("calls"), sides.get("puts"), float(spot), cfg, market_open=False)
+        if got:
+            marks.append((d, (d - today).days / 365.0, got["iv"]))
+    later = [m for m in marks if (m[0] - marks[0][0]).days >= 14] if marks else []
+    if not later:
+        return None
+    (d1, t1, iv1), (_d2, t2, iv2) = marks[0], min(later, key=lambda m: abs((m[0] - marks[0][0]).days - 28))
+    base_var = (t2 * iv2 ** 2 - t1 * iv1 ** 2) / (t2 - t1)
+    if base_var <= 0:
+        return None
+    after = min(math.sqrt(base_var), iv1)          # no jump priced: nothing to crush
+    jump = math.sqrt(max(0.0, t1 * (iv1 ** 2 - after ** 2)))
+    return {"expiry": d1.isoformat(), "iv_now_pct": round(iv1 * 100, 1), "iv_after_pct": round(after * 100, 1),
+            "crush_pct": round((1 - after / iv1) * 100, 1),
+            "priced_move_pct": round(jump * math.sqrt(2 / math.pi) * 100, 1)}
+
+
+def _earnings_crush_rows(horizon_days: int) -> list[dict]:
+    today, sc = _et_today(), _schwab()
+    if sc is None or not _WLTABLE_AVAILABLE:
+        return []
+    near = []
+    for r in (_wltable.get_board() or {}).get("rows") or []:
+        try:
+            earn = date.fromisoformat(str(r.get("next_earnings"))[:10])
+        except ValueError:
+            continue
+        if r.get("symbol") and 0 <= (earn - today).days <= horizon_days:
+            near.append((earn, r["symbol"]))
+    rows = []
+    for earn, sym in sorted(near)[:_CRUSH_MAX]:
+        try:
+            chain = sc.get_option_chain(sym, earn.isoformat(), 10, (earn + timedelta(days=75)).isoformat())
+            got = _crush_from_chain(chain, earn, today) if chain else None
+            if got:
+                rows.append({"symbol": sym, "next_earnings": earn.isoformat(),
+                             "days_to_earnings": (earn - today).days, **got})
+        except Exception as exc:  # noqa: BLE001
+            _log_warn(sym, "earnings_iv_crush.symbol", exc)
+    return rows
+
+
+def _earnings_crush(horizon_days: int) -> dict:
+    """The kept answer at once; a stale or missing one is rebuilt behind it."""
+    key = horizon_days
+    with _CRUSH_LOCK:
+        same = _CRUSH["key"] == key
+        due = not same or time.time() - _CRUSH["ts"] > _CRUSH_TTL
+        start = due and not _CRUSH["running"] and not os.environ.get("JERRY_NO_NET")
+        if start:
+            _CRUSH["running"] = True
+        out = {"rows": _CRUSH["rows"] if same else [], "horizon_days": horizon_days,
+               "as_of": _CRUSH["ts"] if same else None, "building": _CRUSH["running"]}
+
+    def work():
+        try:
+            rows = _earnings_crush_rows(horizon_days)
+            with _CRUSH_LOCK:
+                # Nothing at all is asked again in half an hour, and until
+                # then the last good rows stand, less the reports now past.
+                kept = [r for r in _CRUSH["rows"] if _CRUSH["key"] == key
+                        and r["next_earnings"] >= _et_today().isoformat()]
+                _CRUSH.update(key=key, rows=rows or kept,
+                              ts=time.time() if rows else time.time() - _CRUSH_TTL + 1800)
+        except Exception as exc:  # noqa: BLE001
+            _log_warn("*", "earnings_iv_crush", exc)
+        finally:
+            with _CRUSH_LOCK:
+                _CRUSH["running"] = False
+    if start:
+        threading.Thread(target=work, daemon=True, name="earnings-crush").start()
+    return out
+
 
 # ── "Scan all" orchestrator (v3.98) ─────────────────────────────────────────
 # One button instead of five: runs the board scanners SEQUENTIALLY (one
@@ -8324,7 +8609,10 @@ def _em_pivot_levels(bars: list, spot: float) -> dict:
 
 
 def _third_friday(d: date) -> bool:
-    return d.weekday() == 4 and 15 <= d.day <= 21
+    """Is `d` a monthly expiry: the third Friday, or the Thursday before a
+    holiday one (2027-06-17)?"""
+    import market_calendar as _mktcal
+    return _mktcal.is_weekly_expiry(d) and 15 <= _mktcal.expiry_friday(d).day <= 21
 
 
 # Last GOOD payload per (symbol, expiry-param). Overnight and during upstream
@@ -8542,11 +8830,9 @@ def build_expected_move(symbol: str, expiry: str = "") -> dict:
     iv_rank = iv_pct = None
     iv_rank_days = 0
     try:
-        if atm_iv:
-            hist = _iv_history_load(symbol)
-            rank = _iv_history_compute_rank(hist, atm_iv)
-            iv_rank, iv_pct = rank.get("iv_rank"), rank.get("iv_pct")
-            iv_rank_days = rank.get("iv_rank_days") or 0
+        rank = _iv30_rank(symbol)
+        iv_rank, iv_pct = rank.get("iv_rank"), rank.get("iv_pct")
+        iv_rank_days = rank.get("iv_rank_days") or 0
     except Exception:
         pass
 
@@ -8816,6 +9102,22 @@ def build_watchlist_analyst() -> dict:
 _JSON_BODY_CACHE: dict = {}
 
 
+class _CountingReader:
+    """The connection's reader, counting what a request's body gave up."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.count = 0
+
+    def read(self, *args):
+        data = self._raw.read(*args)
+        self.count += len(data)
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class DashboardHandler(SimpleHTTPRequestHandler):
     # HTTP/1.1 → connection keep-alive. Every JSON path sets Content-Length
     # (verified across all 28 raw writers), so persistent connections are safe.
@@ -8852,8 +9154,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         """Wrap every request with wall clock timing (v1.39). The log
         line lands in server.log via _request_log for /api paths only,
         so static asset noise stays out."""
-        self._t0 = time.time()
         self._last_status = None
+        self._body_len = 0
         super().handle_one_request()
         try:
             path = getattr(self, "path", "") or ""
@@ -8862,6 +9164,24 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                              self._last_status, (time.time() - self._t0) * 1000.0)
         except Exception:
             pass
+        # A reply can go out before the body was read (wrong key, no such
+        # route). Read past it, or the next request on this connection starts
+        # in the middle of it (v5.51).
+        left = self._body_left()
+        while left > 0 and not self.close_connection:
+            if not self.rfile.read(min(left, 65536)):
+                self.close_connection = True
+            left = self._body_left()
+
+    # Nothing the app accepts is longer; past this the connection is closed.
+    _BODY_SKIP_MAX = 2_000_000
+
+    def setup(self):
+        super().setup()
+        self.rfile = _CountingReader(self.rfile)
+
+    def _body_left(self) -> int:
+        return getattr(self, "_body_len", 0) - self.rfile.count
 
     def send_response(self, code, message=None):  # noqa: N802
         self._last_status = code
@@ -8959,8 +9279,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         return ok
 
     def parse_request(self):  # noqa: D401
+        self._t0 = time.time()            # the request is here; idle time is not its own
         if not super().parse_request():
             return False
+        self.rfile.count = 0
+        try:
+            self._body_len = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            self._body_len = self._BODY_SKIP_MAX + 1
+        if self.headers.get("Transfer-Encoding"):
+            self._body_len = self._BODY_SKIP_MAX + 1      # length unknown
         if self._origin_ok():
             return True
         body = b"forbidden: origin check failed\n"
@@ -8989,6 +9317,20 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return True
         provided = self.headers.get("X-API-Key", "").strip()
         return hmac.compare_digest(provided.encode("utf-8", "replace"), expected.encode("utf-8", "replace"))
+
+    def _send_broker_down(self, what: str):
+        """Schwab was asked and gave nothing back: an error, never an empty
+        account (v5.51)."""
+        self._send_json({"configured": True,
+                         "error": f"Schwab did not answer when asked for {what}. "
+                                  "Try again in a minute; if it goes on, sign in "
+                                  "again under Manage."}, status=502)
+
+    def _send_store_error(self, exc):
+        # v5.51: a save that failed is the server's fault (500), a bad request
+        # the caller's (400). Neither may read as saved.
+        self._send_json({"ok": False, "error": str(exc)},
+                        status=500 if isinstance(exc, StoreError) else 400)
 
     def _send_unauthorized(self):
         self._send_json({"error": "unauthorized"}, status=401)
@@ -9077,16 +9419,17 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     raise ValueError("invalid content length")
                 raw = self.rfile.read(length)
                 payload = json.loads(raw.decode("utf-8"))
-                clean = _validate_prefs_payload(payload)
-                if clean is None:
-                    raise ValueError("malformed prefs payload")
-                if not _save_prefs(clean):
-                    raise RuntimeError("save failed")
+                with _file_lock(_PREFS_PATH):
+                    clean = _validate_prefs_payload(payload)
+                    if clean is None:
+                        raise ValueError("malformed prefs payload")
+                    if not _save_prefs(clean):
+                        raise StoreError("settings not saved: the file could not be written")
                 self._send_json({"ok": True})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
-        self.send_response(404); self.end_headers()
+        self._send_json({"error": "not found"}, status=404)
 
     def do_POST(self):  # noqa: N802
         parsed = urlparse(self.path)
@@ -9333,12 +9676,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 alert_id = (payload.get("id") or "").strip()
                 if not alert_id:
                     raise ValueError("id required")
-                d = _load_dismissed_alerts()
-                d[alert_id] = datetime.now().date().strftime("%Y-%m-%d")
-                _save_dismissed_alerts(d)
+                with _file_lock(_DISMISSED_ALERTS_PATH):
+                    d = _load_dismissed_alerts(for_update=True)
+                    d[alert_id] = datetime.now().date().strftime("%Y-%m-%d")
+                    if not _save_dismissed_alerts(d):
+                        raise StoreError("dismissal not saved: the file could not be written")
                 self._send_json({"ok": True, "id": alert_id})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         # ── Append to trade journal (v1.15) ────────────────────────
         if parsed.path == "/api/trade_journal":
@@ -9356,31 +9701,24 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 for k in req:
                     if k not in payload:
                         raise ValueError(f"missing field: {k}")
-                journal = _load_trade_journal()
-                # Idempotency: composite key on ticker, type, strike,
-                # expiration, opened_at, closed_at. If the same trade
-                # gets posted twice (double-click on close), update
-                # the existing entry instead of duplicating.
-                composite = (
-                    payload.get("ticker", ""), payload.get("type", ""),
-                    payload.get("strike"), payload.get("expiration"),
-                    payload.get("opened_at"), payload.get("closed_at"),
-                )
-                replaced = False
-                for i, entry in enumerate(journal):
-                    if (entry.get("ticker"), entry.get("type"), entry.get("strike"),
-                        entry.get("expiration"), entry.get("opened_at"),
-                        entry.get("closed_at")) == composite:
-                        journal[i] = payload
-                        replaced = True
-                        break
-                if not replaced:
-                    journal.append(payload)
-                _save_trade_journal(journal)
+                # Idempotency: the same trade posted twice (double-click on
+                # close) updates the existing entry instead of duplicating.
+                with _file_lock(_TRADE_JOURNAL_PATH):
+                    journal = _load_trade_journal(for_update=True)
+                    replaced = False
+                    for i, entry in enumerate(journal):
+                        if _same_closed_trade(entry, payload):
+                            journal[i] = payload
+                            replaced = True
+                            break
+                    if not replaced:
+                        journal.append(payload)
+                    if not _save_trade_journal(journal):
+                        raise StoreError("trade not saved: the journal file could not be written")
                 self._send_json({"ok": True, "count": len(journal),
                                    "replaced": replaced})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         # ── Whisper: user-supplied source-attributed entry (v3.68) ──
         if parsed.path == "/api/whisper/manual":
@@ -9443,25 +9781,29 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 now = datetime.now(_ET) if _ET else datetime.utcnow()
                 payload["saved_at"] = now.isoformat()
                 payload["id"] = f"{payload['symbol']}-{int(now.timestamp())}"
-                journal = _load_pick_journal()
-                journal.append(payload)
-                journal = journal[-1000:]           # cap
-                _save_pick_journal(journal)
+                with _file_lock(_PICK_JOURNAL_PATH):
+                    journal = _load_pick_journal(for_update=True)
+                    journal.append(payload)
+                    journal = journal[-1000:]           # cap
+                    if not _save_pick_journal(journal):
+                        raise StoreError("pick not saved: the file could not be written")
                 self._send_json({"ok": True, "count": len(journal), "id": payload["id"]})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         if parsed.path == "/api/pick_journal/delete":
             try:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 payload = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
                 jid = payload.get("id")
-                journal = _load_pick_journal()
-                journal = [e for e in journal if e.get("id") != jid] if jid else []
-                _save_pick_journal(journal)
+                with _file_lock(_PICK_JOURNAL_PATH):
+                    journal = _load_pick_journal(for_update=True)
+                    journal = [e for e in journal if e.get("id") != jid] if jid else []
+                    if not _save_pick_journal(journal):
+                        raise StoreError("change not saved: the file could not be written")
                 self._send_json({"ok": True, "count": len(journal)})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         # ── Level Reprice: project premium at target spots (v1.28) ──
         if parsed.path == "/api/reprice":
@@ -9597,12 +9939,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise ValueError("expected object")
                 payload["saved_at"] = datetime.now().isoformat(timespec="seconds")
-                stages = _load_fade_stages()
-                stages.append(payload)
-                _save_fade_stages(stages)
+                with _file_lock(_FADE_STAGES_PATH):
+                    stages = _load_fade_stages(for_update=True)
+                    stages.append(payload)
+                    if not _save_fade_stages(stages):
+                        raise StoreError("fade not saved: the file could not be written")
                 self._send_json({"ok": True, "count": len(stages)})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         # ── Push notifications: test + roll-flag (v1.16) ──────────
         if parsed.path == "/api/push/test":
@@ -9645,39 +9989,46 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if not ticker:
                     raise ValueError("ticker required")
                 key = f"roll_flag|{ticker}|{position_id}|{expiration}|{strike}"
-                sent = _load_sent_alerts()
-                last = sent.get(key)
-                if last:
-                    try:
-                        last_dt = datetime.fromisoformat(last)
-                        age_hours = (datetime.now() - last_dt).total_seconds() / 3600.0
-                        if age_hours < _PUSH_RESEND_HOURS:
-                            self._send_json({"ok": True, "skip": True,
-                                               "reason": f"sent {age_hours:.1f}h ago, resend in {_PUSH_RESEND_HOURS - age_hours:.1f}h"})
-                            return
-                    except Exception:
-                        pass
-                # Compose the message.
-                title = f"Roll alert · {ticker}"
-                lines = [
-                    f"{ticker} short {opt_type or 'option'} ${strike} exp {expiration}.",
-                    f"DTE {dte}d, |delta| {delta}.",
-                    "Roll, close, or accept assignment.",
-                ]
-                message = "\n".join(lines)
-                result = _push_notify(
-                    title=title,
-                    message=message,
-                    priority=1,  # high — bypasses quiet hours
-                    url="https://dashboard.jerrytrade.com/",
-                    url_title="Open dashboard",
-                )
-                if result.get("ok"):
-                    sent[key] = datetime.now().isoformat()
-                    _save_sent_alerts(sent)
-                self._send_json({"ok": result.get("ok"), "skip": False,
-                                   "configured": result.get("configured", False),
-                                   "error": result.get("error")}, status=200 if result.get("ok") else 500)
+                # One request at a time from the check to the record (v5.51):
+                # two open pages both found "not sent yet" and both pushed.
+                with _file_lock(_SENT_ALERTS_PATH):
+                    sent = _load_sent_alerts()
+                    last = sent.get(key)
+                    if last:
+                        try:
+                            last_dt = datetime.fromisoformat(last)
+                            age_hours = (datetime.now() - last_dt).total_seconds() / 3600.0
+                            if age_hours < _PUSH_RESEND_HOURS:
+                                self._send_json({"ok": True, "skip": True,
+                                                   "reason": f"sent {age_hours:.1f}h ago, resend in {_PUSH_RESEND_HOURS - age_hours:.1f}h"})
+                                return
+                        except Exception:
+                            pass
+                    # Compose the message.
+                    title = f"Roll alert · {ticker}"
+                    lines = [
+                        f"{ticker} short {opt_type or 'option'} ${strike} exp {expiration}.",
+                        f"DTE {dte}d, |delta| {delta}.",
+                        "Roll, close, or accept assignment.",
+                    ]
+                    message = "\n".join(lines)
+                    result = _push_notify(
+                        title=title,
+                        message=message,
+                        priority=1,  # high — bypasses quiet hours
+                        url="https://dashboard.jerrytrade.com/",
+                        url_title="Open dashboard",
+                    )
+                    if result.get("ok"):
+                        try:
+                            sent = _load_sent_alerts(for_update=True)
+                            sent[key] = datetime.now().isoformat()
+                            _save_sent_alerts(sent)
+                        except StoreError:
+                            pass  # logged; the alert did go out, and may repeat
+                    self._send_json({"ok": result.get("ok"), "skip": False,
+                                       "configured": result.get("configured", False),
+                                       "error": result.get("error")}, status=200 if result.get("ok") else 500)
             except Exception as exc:  # noqa: BLE001
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
             return
@@ -9764,7 +10115,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 _log_warn(None, "api/edge", exc)
                 self._send_json({"error": str(exc)}, status=500)
             return
-        self.send_response(404); self.end_headers()
+        self._send_json({"error": "not found"}, status=404)
 
     def do_GET(self):  # noqa: N802
         parsed = urlparse(self.path)
@@ -10566,8 +10917,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if uw is None:
                     _uw_send({"data": []})
                     return
-                data = uw.flow_alerts(symbol, limit=limit, min_premium=min_premium)
-                _uw_send({"symbol": symbol, "data": data or []})
+                data = uw.flow_alerts(symbol, limit=limit, min_premium=min_premium,
+                                      newer_than=_flow_session().isoformat())
+                if data is None:
+                    _uw_send({"symbol": symbol, "error": _UW_DOWN}, status=502)
+                    return
+                _uw_send({"symbol": symbol, "data": data})
                 return
 
             if parsed.path == "/api/uw/option_chains":
@@ -10758,7 +11113,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if uw is None:
                     _uw_send({"data": []})
                     return
-                alerts = uw.flow_alerts(symbol, limit=limit, min_premium=0) or []
+                alerts = uw.flow_alerts(symbol, limit=limit, min_premium=0,
+                                        newer_than=_flow_session().isoformat())
+                if alerts is None:
+                    _uw_send({"symbol": symbol, "error": _UW_DOWN}, status=502)
+                    return
                 normalized = []
                 for a in alerts:
                     try:
@@ -10787,7 +11146,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 # but is heavier; flow_alerts already covers what we
                 # need for the strike card's "today's volume + ask
                 # share" overlay and reuses the cache.
-                alerts = uw.flow_alerts(symbol, limit=200, min_premium=0) or []
+                alerts = uw.flow_alerts(symbol, limit=200, min_premium=0,
+                                        newer_than=_flow_session().isoformat())
+                if alerts is None:
+                    _uw_send({"symbol": symbol, "error": _UW_DOWN}, status=502)
+                    return
                 buckets = {}  # (side, strike, expiry) -> aggregates
                 for a in alerts:
                     if not isinstance(a, dict):
@@ -10813,7 +11176,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         b["volume"] += int(n["size"] or 0)
                     prem = float(n.get("premium") or 0)
                     b["premium"] += prem
-                    b["ask_premium"] += prem * float(n.get("ask_side_pct") or 0.5)
+                    b["ask_premium"] += prem * (n.get("ask_side_pct") or 0.0)
                     if n.get("is_sweep"):
                         b["sweep_count"] += 1
                     if n.get("vol_oi_ratio") and n["vol_oi_ratio"] > b["vol_oi_max"]:
@@ -10829,7 +11192,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/uw/premium_richness":
                 # Single-ticker premium richness — used by the
                 # watchlist Premium Richness scanner. Lightweight:
-                # one ticker_options_volume call plus one stock_state.
+                # one ticker_options_volume call plus one iv_rank.
                 qs = parse_qs(parsed.query)
                 symbol = (qs.get("symbol", [""])[0] or "").upper().strip()
                 if not symbol:
@@ -10902,7 +11265,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     _uw_send({"candidates": []})
                     return
                 try:
-                    alerts = uw.market_flow_alerts(limit=300, min_premium=50000) or []
+                    alerts = uw.market_flow_alerts(limit=300, min_premium=50000,
+                                                   newer_than=_flow_session().isoformat())
+                    if alerts is None:
+                        _uw_send({"error": _UW_DOWN}, status=502)
+                        return
                     # Aggregate per-symbol: total premium, ask-side share, alert count.
                     by_sym: dict[str, dict] = {}
                     for a in alerts:
@@ -10920,13 +11287,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                             prem = 0.0
                         if prem <= 0:
                             continue
-                        ap = a.get("ask_side_perc")
-                        if ap is None:
-                            ap = a.get("ask_perc") or 0.5
-                        try:
-                            ap = max(0.0, min(1.0, float(ap)))
-                        except (TypeError, ValueError):
-                            ap = 0.5
+                        ap = _uw_side_shares(a)[0] or 0.0
                         side = (a.get("type") or a.get("option_type") or "").lower()
                         is_call = side.startswith("c")
                         is_put = side.startswith("p")
@@ -10997,103 +11358,28 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     flow_score = _compute_flow_score(uw, symbol, float(last_price or 0))
                 except Exception:
                     flow_score = None
-                # IV rank from stock_state (lightweight).
                 iv_rank = None
                 try:
-                    state = uw.stock_state(symbol) or {}
-                    if isinstance(state, dict):
-                        iv_rank_raw = state.get("iv_rank") or state.get("iv_percentile")
-                        if iv_rank_raw is not None:
-                            iv_rank = float(iv_rank_raw)
-                except Exception:
-                    pass
+                    iv_rank = (_uw_iv_rank(uw, symbol) or {}).get("rank")
+                except Exception as exc:  # noqa: BLE001
+                    _log_warn(symbol, "scanner.iv_rank", exc)
                 # Total options premium today across ALL trades (not just
                 # unusual). UW's flow_alerts only captures unusual flow,
                 # which can be a small slice of the day's total — e.g.
                 # AKAM might have $10M+ total premium with only $112K
                 # flagged as unusual. ticker_options_volume covers the
                 # full-day picture and is what the UW website chart shows.
-                #
-                # The response shape on basic plan can be:
-                #   - dict (flat single-day):   {"total_premium": ..., ...}
-                #   - dict-with-data:           {"data": {...}}  (already unwrapped by client)
-                #   - list of daily dicts:      [{"date": "2026-05-01", ...}, ...]
-                # We tolerate all three — pick today's row from a list, else
-                # use the dict directly.
-                total_premium_today = None
-                total_volume_today = None
-                call_premium_today = None
-                put_premium_today = None
-                call_volume_today = None
-                put_volume_today = None
-                pcr_today = None
-                avg_volume_30d = None
                 try:
-                    raw = uw.ticker_options_volume(symbol)
-                    # Normalize to a single record dict for today.
-                    rec = None
-                    if isinstance(raw, list) and raw:
-                        # Pick the most recent entry (sort by date desc).
-                        try:
-                            sortable = [r for r in raw if isinstance(r, dict)]
-                            sortable.sort(key=lambda r: r.get("date") or "", reverse=True)
-                            rec = sortable[0] if sortable else None
-                        except Exception:
-                            rec = raw[-1] if isinstance(raw[-1], dict) else None
-                    elif isinstance(raw, dict):
-                        rec = raw
-
-                    def _f(d, *keys):
-                        if not isinstance(d, dict):
-                            return None
-                        for k in keys:
-                            v = d.get(k)
-                            if v is not None:
-                                try:
-                                    return float(v)
-                                except (TypeError, ValueError):
-                                    continue
-                        return None
-
-                    if isinstance(rec, dict):
-                        total_premium_today = _f(rec, "total_premium", "premium",
-                                                 "options_premium", "total_options_premium")
-                        call_premium_today = _f(rec, "call_premium", "calls_premium",
-                                                "total_call_premium", "bullish_premium")
-                        put_premium_today = _f(rec, "put_premium", "puts_premium",
-                                               "total_put_premium", "bearish_premium")
-                        tv_raw = _f(rec, "total_volume", "volume", "options_volume", "total_options_volume")
-                        total_volume_today = int(tv_raw) if tv_raw is not None else None
-                        cv_raw = _f(rec, "call_volume", "calls_volume", "total_call_volume")
-                        call_volume_today = int(cv_raw) if cv_raw is not None else None
-                        pv_raw = _f(rec, "put_volume", "puts_volume", "total_put_volume")
-                        put_volume_today = int(pv_raw) if pv_raw is not None else None
-                        pcr_today = _f(rec, "put_call_ratio", "pc_ratio", "p_c_ratio")
-                        avg_raw = _f(rec, "avg_30_day_volume", "avg_volume", "average_volume")
-                        avg_volume_30d = int(avg_raw) if avg_raw is not None else None
-
-                    # If we got call+put premium but not total, derive it.
-                    if total_premium_today is None and (call_premium_today is not None or put_premium_today is not None):
-                        total_premium_today = (call_premium_today or 0) + (put_premium_today or 0)
-                    # Same fallback for volume — UW returns call_volume + put_volume
-                    # separately on most tickers, no flat total_volume field.
-                    if total_volume_today is None and (call_volume_today is not None or put_volume_today is not None):
-                        total_volume_today = (call_volume_today or 0) + (put_volume_today or 0)
-                    # If we got total but not call/put, leave the split as None.
-                    # If we got call+put but not P/C ratio, derive it.
-                    if pcr_today is None and call_premium_today and call_premium_today > 0 and put_premium_today is not None:
-                        try:
-                            pcr_today = put_premium_today / call_premium_today
-                        except (TypeError, ZeroDivisionError):
-                            pass
-                except Exception:
-                    pass
+                    day = _uw_options_day(uw.ticker_options_volume(symbol))
+                except Exception as exc:  # noqa: BLE001
+                    _log_warn(symbol, "scanner.options_volume", exc)
+                    day = _uw_options_day(None)
                 # Net premium = call premium - put premium. The UW chart in
                 # screenshot shows this as "Net Prem". When call_premium and
                 # put_premium are available, compute it; otherwise leave None.
                 net_premium_today = None
-                if call_premium_today is not None and put_premium_today is not None:
-                    net_premium_today = call_premium_today - put_premium_today
+                if day["call_premium"] is not None and day["put_premium"] is not None:
+                    net_premium_today = day["call_premium"] - day["put_premium"]
 
                 # Analyst catalyst signals — lightweight subset of the full
                 # analyst card. Only the fields the scanner ranks on:
@@ -11132,15 +11418,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     "earnings_class": earnings_class,
                     "iv_rank": iv_rank,
                     "flow_score": flow_score,
-                    "total_premium_today": total_premium_today,
-                    "total_volume_today": total_volume_today,
-                    "call_premium_today": call_premium_today,
-                    "put_premium_today": put_premium_today,
-                    "call_volume_today": call_volume_today,
-                    "put_volume_today": put_volume_today,
+                    "total_premium_today": day["total_premium"],
+                    "total_volume_today": day["total_volume"],
+                    "call_premium_today": day["call_premium"],
+                    "put_premium_today": day["put_premium"],
+                    "call_volume_today": day["call_volume"],
+                    "put_volume_today": day["put_volume"],
                     "net_premium_today": net_premium_today,
-                    "put_call_ratio": pcr_today,
-                    "avg_volume_30d": avg_volume_30d,
+                    "put_call_ratio": day["put_call_ratio"],
+                    "avg_volume_30d": day["avg_volume"],
                     "analyst": analyst_signal,
                 })
                 return
@@ -11153,7 +11439,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 method = (qs.get("method", [""])[0] or "").strip()
                 symbol = (qs.get("symbol", [""])[0] or "").upper().strip()
                 allowed = {
-                    "ticker_options_volume", "stock_state", "flow_alerts",
+                    "ticker_options_volume", "stock_state", "flow_alerts", "iv_rank",
                     "option_chains", "greek_exposure", "net_premium",
                     "market_tide", "sector_flow", "spike",
                 }
@@ -11633,7 +11919,6 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         pass
                 if spot is None:
                     try:
-                        import yfinance as yf
                         spot = float(yf.Ticker(symbol).fast_info.last_price)
                     except Exception:
                         spot = None
@@ -12591,7 +12876,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         # Signed toward the trade thesis: long → up is good, short → down is good.
                         raw = (now_px / p0 - 1.0) * 100.0
                         row["pct_since"] = round(raw, 2)
-                        row["pct_toward"] = round(raw if e.get("dir") != "short" else -raw, 2)
+                        # Radar picks saved before v5.51 say the way in `side` only.
+                        way = e.get("dir") or e.get("side")
+                        row["pct_toward"] = round(raw if way != "short" else -raw, 2)
                     else:
                         row["pct_since"] = None
                         row["pct_toward"] = None
@@ -12603,146 +12890,13 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": str(exc), "picks": []}, status=500)
             return
         if parsed.path == "/api/earnings_iv_crush":
-            # Estimates typical post-earnings IV crush for symbols with
-            # earnings inside the next N days. Methodology: pull past
-            # 4 to 8 earnings events. For each event, compare implied
-            # 30-day move just before earnings (approximated from the
-            # open-to-close gap on earnings day plus the one-week
-            # realized vol around it) with the next-day actual move.
-            # This is HEURISTIC, not a real IV time-series since
-            # historical IV is not free. Documented as such in the UI.
-            qs = parse_qs(parsed.query)
+            # How far option prices say volatility falls after the report, for
+            # watchlist names reporting inside the next N days (v5.51).
             try:
-                lookback_events = int(qs.get("events", ["6"])[0])
+                horizon = max(1, min(45, int(parse_qs(parsed.query).get("horizon", ["14"])[0])))
             except (TypeError, ValueError):
-                lookback_events = 6
-            lookback_events = max(2, min(12, lookback_events))
-            try:
-                horizon_days = int(qs.get("horizon", ["14"])[0])
-            except (TypeError, ValueError):
-                horizon_days = 14
-            horizon_days = max(1, min(45, horizon_days))
-            try:
-                wl = _load_watchlist()
-                symbols = []
-                if isinstance(wl, dict):
-                    raw_syms = wl.get("symbols") or wl.get("tickers") or []
-                    if isinstance(raw_syms, list):
-                        for s in raw_syms:
-                            if isinstance(s, dict):
-                                sym = (s.get("symbol") or s.get("ticker") or "").upper().strip()
-                            else:
-                                sym = str(s).upper().strip()
-                            if sym and sym not in symbols:
-                                symbols.append(sym)
-                rows = []
-                today = date.today()
-                for sym in symbols:
-                    try:
-                        stock = yf.Ticker(sym)
-                        ed = None
-                        try:
-                            ed = stock.earnings_dates
-                        except Exception:
-                            ed = None
-                        if ed is None or ed.empty:
-                            continue
-                        future_dates = sorted([d.date() for d in ed.index if d.date() >= today])
-                        if not future_dates:
-                            continue
-                        next_earn = future_dates[0]
-                        days_to = (next_earn - today).days
-                        if days_to > horizon_days:
-                            continue
-                        # Past events. yfinance index is descending.
-                        past_dates = sorted([d.date() for d in ed.index if d.date() < today], reverse=True)[:lookback_events]
-                        if len(past_dates) < 2:
-                            continue
-                        # Pull daily history from earliest past event minus
-                        # a week, through today.
-                        start = (min(past_dates) - timedelta(days=10)).strftime("%Y-%m-%d")
-                        try:
-                            hist = stock.history(start=start, auto_adjust=False)
-                        except Exception:
-                            continue
-                        if hist is None or hist.empty:
-                            continue
-                        crush_samples = []
-                        for ev in past_dates:
-                            # Find the bar on or just after the earnings date.
-                            after = [d for d in hist.index if d.date() >= ev]
-                            before = [d for d in hist.index if d.date() < ev]
-                            if not after or not before:
-                                continue
-                            ev_bar = hist.loc[after[0]]
-                            day_before = hist.loc[before[-1]]
-                            # Pre-earnings 5-day realized vol (annualized) as a
-                            # rough proxy for the implied 30-day vol the market
-                            # was pricing in just before the print.
-                            window = [d for d in before[-5:]]
-                            if len(window) < 3:
-                                continue
-                            closes = hist.loc[window]["Close"].values
-                            rets = []
-                            for i in range(1, len(closes)):
-                                if closes[i - 1] > 0:
-                                    rets.append((closes[i] / closes[i - 1]) - 1.0)
-                            if len(rets) < 2:
-                                continue
-                            import statistics
-                            stdev = statistics.pstdev(rets)
-                            pre_iv_proxy = stdev * (252.0 ** 0.5)
-                            # Post-earnings 5-day realized vol.
-                            after_window = after[:5]
-                            if len(after_window) < 3:
-                                continue
-                            closes_a = hist.loc[after_window]["Close"].values
-                            rets_a = []
-                            for i in range(1, len(closes_a)):
-                                if closes_a[i - 1] > 0:
-                                    rets_a.append((closes_a[i] / closes_a[i - 1]) - 1.0)
-                            if len(rets_a) < 2:
-                                continue
-                            stdev_a = statistics.pstdev(rets_a)
-                            post_iv_proxy = stdev_a * (252.0 ** 0.5)
-                            if pre_iv_proxy <= 0:
-                                continue
-                            # Crush = drop from pre to post, as a percent of pre.
-                            crush_pct = (1.0 - (post_iv_proxy / pre_iv_proxy)) * 100.0
-                            crush_samples.append(round(crush_pct, 1))
-                        if not crush_samples:
-                            continue
-                        # Median is robust to one-off outliers.
-                        sorted_c = sorted(crush_samples)
-                        median_crush = sorted_c[len(sorted_c) // 2]
-                        avg_crush = round(sum(crush_samples) / len(crush_samples), 1)
-                        rows.append({
-                            "symbol": sym,
-                            "next_earnings": next_earn.strftime("%Y-%m-%d"),
-                            "days_to_earnings": days_to,
-                            "median_crush_pct": median_crush,
-                            "avg_crush_pct": avg_crush,
-                            "samples": crush_samples,
-                            "sample_count": len(crush_samples),
-                        })
-                    except Exception as exc:  # noqa: BLE001
-                        _log_warn(sym, "earnings_iv_crush.symbol", exc)
-                rows.sort(key=lambda r: r["days_to_earnings"])
-                body = _dumps({
-                    "rows": rows,
-                    "horizon_days": horizon_days,
-                    "lookback_events": lookback_events,
-                }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self._cors_headers()
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except Exception as exc:  # noqa: BLE001
-                _log_warn("*", "api/earnings_iv_crush", exc)
-                self._send_json({"error": str(exc), "rows": []}, status=500)
+                horizon = 14
+            self._send_json(_earnings_crush(horizon))
             return
         if parsed.path == "/api/push/status":
             # Lightweight status check so the frontend can show a
@@ -12754,6 +12908,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 "pushover_configured": _pushover_configured(),
                 "user_key_set": bool(os.environ.get("PUSHOVER_USER_KEY")),
                 "app_token_set": bool(os.environ.get("PUSHOVER_APP_TOKEN")),
+                # v5.51: is anything watching whether the site can be reached?
+                "site_alarm": _front_door.status(_push_configured()) if _front_door else None,
             })
             return
         if parsed.path == "/api/broker/accounts":
@@ -12767,7 +12923,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "reason": "Schwab not configured. Run 'jerry auth' to authenticate.",
                     })
                     return
-                accounts = sc.get_account_numbers() or []
+                accounts = sc.get_account_numbers()
+                if accounts is None:
+                    self._send_broker_down("your account list")
+                    return
                 # Strip raw account numbers from the response. We only
                 # send the hashValue and a masked last-4 derived from
                 # the account number for display.
@@ -12816,8 +12975,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     return
                 payload = sc.get_account_positions(account_hash)
                 if payload is None:
-                    self._send_json({"configured": True, "positions": [],
-                                       "error": "could not fetch account positions"})
+                    self._send_broker_down("this account's positions")
                     return
                 from schwab_client import SchwabClient
                 positions = SchwabClient.normalize_positions(payload)
@@ -12859,12 +13017,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     return
                 from schwab_client import SchwabClient
                 owned = set()
-                for a in (sc.get_account_numbers() or []):
-                    h = a.get("hashValue")
-                    if not h:
-                        continue
-                    payload = sc.get_account_positions(h)
-                    for pos in SchwabClient.normalize_positions(payload or {}):
+                accounts = sc.get_account_numbers()
+                payloads = [sc.get_account_positions(a["hashValue"])
+                            for a in (accounts or []) if a.get("hashValue")]
+                # Half an answer is not the list of what is owned (v5.51).
+                if accounts is None or None in payloads:
+                    self._send_broker_down("what you own")
+                    return
+                for payload in payloads:
+                    for pos in SchwabClient.normalize_positions(payload):
                         t = (pos.get("ticker") or "").upper().strip()
                         if t:
                             owned.add(t)
@@ -13214,7 +13375,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 with _VAL_LOCK:
                     if len(_VAL_CACHE) > 300:
                         _VAL_CACHE.pop(next(iter(_VAL_CACHE)))
-                    _VAL_CACHE[symbol] = (now, payload)
+                    # No history is often a read that failed: asked again in ten
+                    # minutes, not in six hours (v5.51).
+                    _VAL_CACHE[symbol] = (now if years else now - 6 * 3600 + 600, payload)
                 self._send_json(payload)
             except Exception as exc:  # noqa: BLE001
                 _log_warn("*", "api/valuation", exc)
@@ -13424,9 +13587,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 # Today / next-day high-impact macro events.
                 macro = []
                 try:
-                    today_iso = date.today().isoformat()
-                    tom_iso = (date.today() + timedelta(days=1)).isoformat()
-                    for e in (build_economic_calendar(3).get("events") or []):
+                    today_iso = _et_today().isoformat()
+                    tom_iso = (_et_today() + timedelta(days=1)).isoformat()
+                    cal = build_economic_calendar(3)
+                    if cal.get("error"):
+                        raise RuntimeError(cal["error"])
+                    for e in cal.get("events") or []:
                         if str(e.get("importance")).lower() != "high":
                             continue
                         if e.get("date") not in (today_iso, tom_iso):
@@ -13434,8 +13600,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         macro.append({"event": e.get("event"), "date": e.get("date"),
                                       "time": e.get("time"), "today": e.get("date") == today_iso})
                     macro = macro[:4]
-                except Exception:
-                    macro = []
+                except Exception as exc:  # noqa: BLE001
+                    _log_warn("*", "market_context macro", exc)
+                    macro = None              # not read, which is not "none today" (v5.51)
                 # Watchlist names reporting earnings within 7 days (from the board).
                 earnings = []
                 if _WLTABLE_AVAILABLE:
@@ -14232,7 +14399,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                                     "delta": row.get("delta"),
                                     "theta": row.get("theta"),
                                     "iv": row.get("iv"),
-                                    "open_interest": row.get("open_interest"),
+                                    "open_interest": row.get("openInterest"),
                                     "volume": row.get("volume"),
                                 }
             try:
@@ -14644,6 +14811,8 @@ whole screen and send it back.</p>
         if not getattr(self, "_cc_sent", False):
             self.send_header("Cache-Control", "no-store")
         self._cc_sent = False
+        if self._body_left() > self._BODY_SKIP_MAX and not self.close_connection:
+            self.send_header("Connection", "close")
         super().end_headers()
 
     def log_message(self, format, *args):  # noqa: A002
@@ -14704,18 +14873,10 @@ def serve(host: str, port: int, weeks: int, friday_baseline: bool) -> None:
                     return []
 
             def _morning_push(title, message):
-                # No-op unless a push provider is configured (free ntfy via
-                # NTFY_TOPIC, or Pushover). Returns whether a provider
-                # accepted it: the fast lane marks a note as sent only on
-                # True, so a failed delivery is retried on the next poll
-                # rather than silenced for good.
-                if not _push_configured():
-                    return False
-                try:
-                    return bool((_push_notify(title, message, priority=0) or {}).get("ok"))
-                except Exception as e:  # noqa: BLE001
-                    print(f"[analyst_board] push failed: {e}", file=sys.stderr)
-                    return False
+                # What the provider answered, read by phone_push: None with
+                # no provider set up (nothing queues), a refusal is tried
+                # again on the next poll (v5.51).
+                return _push_notify(title, message, priority=0) if _push_configured() else None
 
             _analyst_board.start_scheduler(
                 get_watchlist_fn=_wl_syms, notify_fn=_morning_push,
@@ -14777,6 +14938,13 @@ def serve(host: str, port: int, weeks: int, friday_baseline: bool) -> None:
     # Friday 0DTE timing engine: tape collector (the asset — a missed
     # Friday of tape can never be recovered) + headless candidate
     # evaluation/alerts + a boot clock-drift measurement (Step 0.5).
+    if _front_door is not None:
+        try:
+            # v5.51: the app asks for its own public address every ten
+            # minutes and pushes when the road to it is broken (Error 526).
+            _front_door.start(lambda t, m: bool((_push_notify(t, m, priority=1) or {}).get("ok")))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[front_door] start failed: {exc}", file=sys.stderr)
     if _TIMING_AVAILABLE:
         try:
             _otape.start_scheduler()
@@ -14824,6 +14992,13 @@ def serve(host: str, port: int, weeks: int, friday_baseline: bool) -> None:
             _strend.start_scheduler()
         except Exception as exc:  # noqa: BLE001
             print(f"[short_trend] scheduler start failed: {exc}", file=sys.stderr)
+    if _HF_AVAILABLE and _hfscan is not None:
+        try:
+            # v5.51: looks for fund filings and crowding changes every half
+            # hour in the day, so their alerts come with the tab closed
+            _hfscan.start_scheduler()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hf_scan] scheduler start failed: {exc}", file=sys.stderr)
     if _SELL_AVAILABLE:
         try:
             # grades every recorded Best Sales recommendation after its expiry
@@ -14831,6 +15006,13 @@ def serve(host: str, port: int, weeks: int, friday_baseline: bool) -> None:
             _spfwd.start_scheduler()
         except Exception as exc:  # noqa: BLE001
             print(f"[sell_scan] forward-test scheduler start failed: {exc}", file=sys.stderr)
+    if not os.environ.get("JERRY_NO_NET"):
+        try:
+            # v5.51: pushes for the watched patterns; they used to start only
+            # when somebody opened the Patterns tab after a deploy
+            _patterns.ensure_pinger()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[patterns] watch pusher start failed: {exc}", file=sys.stderr)
     if _INVEST_AVAILABLE:
         try:
             _invest.start_scheduler(

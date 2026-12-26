@@ -235,8 +235,11 @@ def on_chain(sym: str, chain: dict, bars: list, context: dict) -> dict | None:
     tab = evidence_table(sym, bars, cfg)
     state = ev.current_state(bars)
     ctx = _context_for(sym, chain, bars, context)
+    clock = _now()
     cands = E.build_candidates(sym, chain, bars, now, cfg, evidence_table=tab,
-                               state=state["states"][-1])
+                               state=state["states"][-1],
+                               # how much of today is left, when `now` is today
+                               clock=clock if clock.date() == now else None)
     per_mode = {}
     for mode in MODES_ALL:
         event_mode = mode == "event"
@@ -469,6 +472,7 @@ def _row(c: dict) -> dict:
     """The table row: every decision-relevant field, flat."""
     pb = c.get("probability") or {}
     q = c["quote"] if c["legs"] < 4 else c["quote"]["put"]
+    lq = ((c.get("gates") or {}).get("liquidity") or {}).get("details") or q      # a condor's worse side
     prov = ((c.get("gates") or {}).get("data") or {}).get("provenance") or {}
     ev_ = (c.get("gates") or {}).get("events", {}).get("details") or {}
     return {
@@ -483,8 +487,8 @@ def _row(c: dict) -> dict:
         "dist_pct": c.get("dist_pct"), "expected_moves_out": c.get("expected_moves_out"),
         "k_sigma": c.get("k_sigma"), "delta": c.get("delta"),
         "credit": c.get("credit"), "net_credit": c.get("net_credit"), "credit_basis": c.get("credit_basis"),
-        "bid": q.get("bid"), "ask": q.get("ask"), "spread_pct": q.get("spread_pct"),
-        "oi": q.get("oi"), "volume": q.get("volume"),
+        "bid": q.get("bid"), "ask": q.get("ask"), "spread_pct": lq.get("spread_pct"),
+        "oi": lq.get("oi"), "volume": lq.get("volume"),
         "p0_model": pb.get("p0_model"), "p0_conservative": pb.get("p0_conservative"),
         "p0_measured": pb.get("p0_measured"), "p0_grade": pb.get("grade"),
         "p_touch": pb.get("p_touch"), "p_touch_measured": pb.get("p_touch_measured"),
@@ -552,6 +556,23 @@ def prediction_key(c: dict, mode: str) -> str:
     return f"{E.contract_id(c)}|{mode}"
 
 
+def _read_rows(p: Path) -> list[dict]:
+    """The rows of one day's file; a line cut short by a crash is skipped."""
+    out = []
+    try:
+        lines = p.read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
 def _record_predictions(top: list[dict], mode: str, cfg_hash: str) -> int:
     """Append today's shown recommendations to the forward-test store, once
     each per day. Everything sp_forward needs to grade it later is on the
@@ -562,7 +583,10 @@ def _record_predictions(top: list[dict], mode: str, cfg_hash: str) -> int:
     if p is None:
         return 0
     with _LOCK:
-        seen = _STATE["recorded"].setdefault(day, set())
+        if day not in _STATE["recorded"]:
+            # First use since a restart: today's file is the memory (v5.51).
+            _STATE["recorded"][day] = {r.get("key") for r in _read_rows(p)}
+        seen = _STATE["recorded"][day]
         if len(_STATE["recorded"]) > 3:
             for k in sorted(_STATE["recorded"])[:-3]:
                 _STATE["recorded"].pop(k, None)
@@ -617,10 +641,12 @@ def _record_predictions(top: list[dict], mode: str, cfg_hash: str) -> int:
 
 
 def predictions(days: int = 120) -> list[dict]:
-    """Every recorded recommendation in the last `days`, oldest first."""
+    """Every recorded recommendation in the last `days`, oldest first. One
+    row per trade per day: files from before v5.51 hold a copy for every
+    restart of the server."""
     if _DATA_DIR is None:
         return []
-    out = []
+    out, had = [], set()
     d0 = _today() - timedelta(days=int(days))
     folder = _DATA_DIR / "sell" / "predictions"
     if not folder.exists():
@@ -631,12 +657,11 @@ def predictions(days: int = 120) -> list[dict]:
                 continue
         except Exception:  # noqa: BLE001
             continue
-        try:
-            for line in p.read_text().splitlines():
-                if line.strip():
-                    out.append(json.loads(line))
-        except Exception:  # noqa: BLE001
-            continue
+        for r in _read_rows(p):
+            k = (r.get("day"), r.get("key"))
+            if k not in had:
+                had.add(k)
+                out.append(r)
     return out
 
 

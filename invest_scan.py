@@ -988,6 +988,7 @@ def _assemble(sym: str, fund: dict, prov: dict) -> dict:
         "entity_name": fund.get("entity_name") or "",
         "cik": fund.get("cik"),
         "unavailable_reason": "" if fund.get("ok") else (fund.get("reason") or ""),
+        "reports_note": fund.get("reports_note") or "",
 
         "price": price,
         "shares_outstanding": shares_out,
@@ -1050,7 +1051,7 @@ def drivers(symbol: str) -> dict:
     if _fund is None:
         return {"available": False, "reason": "The fundamentals reader is "
                                               "not available."}
-    facts = _fund.company_facts(symbol)
+    facts = _fund.facts_today(symbol)
     elig = _fund.eligibility(facts)
     if not elig["ok"]:
         return {"available": False, "reason": elig["reason"]}
@@ -1135,7 +1136,7 @@ def history(symbol: str, years: int = 3) -> dict:
 
     eps_pts = []
     if _fund is not None:
-        facts = _fund.company_facts(sym)
+        facts = _fund.facts_today(sym)
         if facts and _fund.eligibility(facts)["ok"]:
             for row in _fund.ttm_series(facts, "eps"):
                 when = row.get("first_filed") or row.get("period_end")
@@ -1289,7 +1290,7 @@ def valuation_history(symbol: str, years: int = 5, raw: bool = False,
     if _fund is None:
         out["reason"] = "The fundamentals reader is not available."
         return out
-    facts = _fund.company_facts(sym)
+    facts = _fund.facts_today(sym)
     elig = _fund.eligibility(facts)
     if not elig["ok"]:
         out["reason"] = elig["reason"]
@@ -1473,10 +1474,12 @@ def quality_block(symbol: str, facts: dict, btype: dict,
     # 1. Return on invested capital
     comps.append(engine.quality_component(
         "roic",
+        # Borrowings nobody can put a number on are not zero (v5.51).
+        None if nd.get("debt_unknown") else
         engine.roic(op.get("value"), tax_rate, equity.get("value"),
                     nd.get("value")),
         peer_vals("roic_pct"),
-        reason=(op.get("reason") or equity.get("reason")
+        reason=(op.get("reason") or equity.get("reason") or nd.get("reason")
                 or "Operating profit and shareholders' equity are both needed."),
         allowed=engine.allows(btype, "roic")))
 
@@ -2483,7 +2486,7 @@ def _peer_shares(row: dict, facts: dict):
         return got
     if _fund is None or not facts:
         return None
-    return (_fund.shares_outstanding(facts) or {}).get("value")
+    return (_fund.shares_outstanding(facts, row.get("symbol")) or {}).get("value")
 
 
 def _bank_peer_inputs(symbol: str, peer_payload: dict, cfg: dict) -> dict:
@@ -2498,7 +2501,7 @@ def _bank_peer_inputs(symbol: str, peer_payload: dict, cfg: dict) -> dict:
         sym = r.get("symbol")
         if not sym or sym == symbol:
             continue
-        facts = _fund.company_facts(sym) if _fund is not None else None
+        facts = _fund.facts_today(sym) if _fund is not None else None
         if not facts:
             continue
         m = _bank.metrics(_fund, facts, price=r.get("price"),
@@ -2523,7 +2526,7 @@ def _reit_peer_inputs(symbol: str, peer_payload: dict, property_type,
         sym = r.get("symbol")
         if not sym or sym == symbol:
             continue
-        facts = _fund.company_facts(sym) if _fund is not None else None
+        facts = _fund.facts_today(sym) if _fund is not None else None
         if not facts:
             continue
         prof = _fund.business_description(sym) or {}
@@ -2557,7 +2560,7 @@ def _insurance_peer_inputs(symbol: str, peer_payload: dict, subtype,
         sym = r.get("symbol")
         if not sym or sym == symbol:
             continue
-        facts = _fund.company_facts(sym) if _fund is not None else None
+        facts = _fund.facts_today(sym) if _fund is not None else None
         if not facts:
             continue
         prof = _fund.business_description(sym) or {}
@@ -2592,7 +2595,7 @@ def _broker_peer_inputs(symbol: str, peer_payload: dict, subtype,
         sym = r.get("symbol")
         if not sym or sym == symbol:
             continue
-        facts = _fund.company_facts(sym) if _fund is not None else None
+        facts = _fund.facts_today(sym) if _fund is not None else None
         if not facts:
             continue
         prof = _fund.business_description(sym) or {}
@@ -2942,7 +2945,7 @@ def payload(symbol: str, force: bool = False, years: int = 3) -> dict:
                        "reason": "No position is recommended."}
         return out
 
-    facts = _fund.company_facts(sym)
+    facts = _fund.facts_today(sym)
     out["drivers"] = drivers(sym)
     out["profile"] = _fund.business_description(sym)
 
@@ -3083,11 +3086,13 @@ def payload(symbol: str, force: bool = False, years: int = 3) -> dict:
                 f"one it publishes in its own filing tables by {worst:,.0f}%. "
                 f"Until that is explained the valuation built on the rebuilt "
                 f"figure is not treated as reliable.")
-        out["fair_value"] = fv.cap_confidence(out["fair_value"], "LOW", note) \
-            if hasattr(fv, "cap_confidence") else {
-                **out["fair_value"],
-                "confidence": {**(out["fair_value"].get("confidence") or {}),
-                               "level": "LOW", "reason": note}}
+        out["fair_value"] = fv.cap_fair_value(out["fair_value"], "LOW", note, cfg)
+    # One report SEC's data does not have yet (v5.51): said first, and the
+    # valuation built on the older one is not trusted beyond LOW.
+    if out.get("reports_note"):
+        out["verdict"] = {**out["verdict"], "reasons":
+                          [out["reports_note"]] + list(out["verdict"].get("reasons") or [])}
+        out["fair_value"] = fv.cap_fair_value(out["fair_value"], "LOW", out["reports_note"], cfg)
     out["expected_return"] = expected_return_block(out, vhist, facts,
                                                    peer_payload, cfg, probs,
                                                    reit=out.get("reit"))
@@ -3609,7 +3614,7 @@ def covered_call(symbol: str, years: int = 3, policies=None) -> dict:
             divs = (_ACTIONS_FN(sym) or {}).get("dividends") or {}
         except Exception:                             # noqa: BLE001
             divs = {}
-    facts = _fund.company_facts(sym) if _fund is not None else None
+    facts = _fund.facts_today(sym) if _fund is not None else None
     dps = (_dividends(facts) or {}).get("value") if facts else None
     rate = _rate(1.0)
 

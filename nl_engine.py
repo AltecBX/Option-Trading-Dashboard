@@ -37,6 +37,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import backtest as _bt
+import phone_push
 
 # ── module wiring (options_dashboard.configure fills these) ─────────────────
 _data_dir: Path | None = None
@@ -123,6 +124,23 @@ _EXIT_FIELDS: dict[str, dict] = {
     "same_day_close":    {},
     "hold_to_expiry":    {},
 }
+# Other ways a model writes a choice (v5.51). It is one of these or it is
+# "unsupported". A word that was not in the list used to become the first
+# choice, so ">" turned into "<=" and the rule meant its opposite.
+_CHOICE_WORDS: dict[str, dict[str, str]] = {
+    "op": {**dict.fromkeys((">", "=>", "≥", "gt", "gte", "ge", "above", "over", "more than",
+                            "greater than", "higher than", "at least"), ">="),
+           **dict.fromkeys(("<", "=<", "≤", "lt", "lte", "le", "below", "under", "less than",
+                            "lower than", "at most"), "<=")},
+    "direction": {**dict.fromkeys(("above", "bullish", "golden"), "up"),
+                  **dict.fromkeys(("below", "bearish", "death"), "down")},
+    "regime": {**dict.fromkeys(("up", "bull", "bullish"), "uptrend"),
+               **dict.fromkeys(("down", "bear", "bearish"), "downtrend"),
+               **dict.fromkeys(("choppy", "sideways"), "chop")},
+}
+# Sizes, not directions: "-8" for an 8% stop means 8.
+_SIZE_FIELDS = {("drawdown_from_high", "pct"), ("profit_pct", "value"),
+                ("stop_pct", "value"), ("trailing_stop_pct", "value")}
 _STRUCTURES = ("short_put", "covered_call", "short_strangle", "iron_condor",
                "iron_fly", "put_credit_spread", "call_credit_spread", "wheel")
 _INTENTS = ("scan", "backtest", "alert", "chart", "help")
@@ -191,6 +209,9 @@ RULES OBJECT (all keys optional except entry for scans):
 
 ENTRY CONDITION TYPES (use ONLY these; never invent types or fields):
 {conds}
+In every condition "op" is "<=" or ">=" and nothing else; "direction" is "up"
+or "down"; "regime" is "uptrend", "downtrend" or "chop". "pct", stops and
+targets are sizes, always positive.
 
 EXIT TYPES: {exits} — each takes "value" where a number is meaningful.
 
@@ -387,7 +408,27 @@ def _num(v, lo, hi, as_int=False):
     return int(round(x)) if as_int else x
 
 
-def _clean_cond(c: dict, unsupported: list) -> dict | None:
+def _choice(field: str, v, allowed: tuple) -> str | None:
+    word = str(v if v is not None else "").strip().lower()
+    return word if word in allowed else _CHOICE_WORDS.get(field, {}).get(word)
+
+
+def _ranged(t: str, field: str, v, rng: tuple, warnings: list, as_int=False):
+    """The number, inside what can be tested. One that had to be changed is
+    said out loud (v5.51): the trader asked for something else."""
+    if (t, field) in _SIZE_FIELDS:
+        try:
+            v = abs(float(v))
+        except (TypeError, ValueError):
+            pass
+    n = _num(v, rng[0], rng[1], as_int=as_int)
+    if n is not None and not rng[0] <= float(v) <= rng[1]:
+        warnings.append(f"{t.replace('_', ' ')}: {float(v):g} is outside what can be tested "
+                        f"({rng[0]:g} to {rng[1]:g}), so {n:g} is used.")
+    return n
+
+
+def _clean_cond(c: dict, unsupported: list, warnings: list) -> dict | None:
     t = c.get("type")
     spec = _COND_FIELDS.get(t)
     if spec is None:
@@ -398,10 +439,15 @@ def _clean_cond(c: dict, unsupported: list) -> dict | None:
     for field, rng in spec.items():
         v = c.get(field, _COND_DEFAULTS.get(t, {}).get(field))
         if isinstance(rng, tuple) and rng and isinstance(rng[0], str):
-            out[field] = v if v in rng else rng[0]
+            out[field] = _choice(field, v, rng)
+            if out[field] is None:
+                unsupported.append({"text": json.dumps({k: x for k, x in c.items() if k != "label"})[:120],
+                                    "reason": f"'{field}' must be {' or '.join(rng)}, and it said "
+                                              + (f"'{v}'" if v not in (None, "") else "nothing")})
+                return None
         elif isinstance(rng, tuple):
             as_int = field in ("days", "lookback", "period", "fast", "slow", "n")
-            n = _num(v, rng[0], rng[1], as_int=as_int)
+            n = _ranged(t, field, v, rng, warnings, as_int=as_int)
             if n is None:
                 dflt = _COND_DEFAULTS.get(t, {}).get(field)
                 if dflt is None:
@@ -418,7 +464,7 @@ def _clean_cond(c: dict, unsupported: list) -> dict | None:
     return out
 
 
-def _clean_exit(x: dict, unsupported: list) -> dict | None:
+def _clean_exit(x: dict, unsupported: list, warnings: list) -> dict | None:
     t = x.get("type")
     spec = _EXIT_FIELDS.get(t)
     if spec is None:
@@ -427,8 +473,7 @@ def _clean_exit(x: dict, unsupported: list) -> dict | None:
         return None
     out = {"type": t}
     for field, rng in spec.items():
-        n = _num(x.get(field), rng[0], rng[1],
-                 as_int=(t == "time_days"))
+        n = _ranged(t, field, x.get(field), rng, warnings, as_int=(t == "time_days"))
         if n is None:
             unsupported.append({"text": json.dumps(x)[:120],
                                 "reason": f"'{t}' needs a numeric '{field}'"})
@@ -561,12 +606,12 @@ def _validate_ai(out: dict, tags: dict[str, list]) -> dict:
         rules["universe"] = {"source": "symbols", "symbols": symbols}
     for c in (r_in.get("entry") or [])[:12]:
         if isinstance(c, dict):
-            cc = _clean_cond(c, unsupported)
+            cc = _clean_cond(c, unsupported, warnings)
             if cc and cc not in rules["entry"]:
                 rules["entry"].append(cc)
     for x in (r_in.get("exit") or [])[:6]:
         if isinstance(x, dict):
-            xx = _clean_exit(x, unsupported)
+            xx = _clean_exit(x, unsupported, warnings)
             if xx and xx not in rules["exit"]:
                 rules["exit"].append(xx)
     s_in = r_in.get("sizing") if isinstance(r_in.get("sizing"), dict) else {}
@@ -730,6 +775,9 @@ _CACHE_MAX = 300
 _RL_LOCK = threading.Lock()
 _RL_STAMPS: list[float] = []
 _RL_PER_MIN = 8
+# Part of the cache key: raise it when the validator changes, so an answer
+# read by the old rules is not served again (v5.51: ">" had become "<=").
+_RULES_VERSION = 2
 
 
 def _cache_path() -> Path | None:
@@ -811,7 +859,7 @@ def translate(text: str, base_rules: dict | None = None) -> dict:
         return out
 
     key = hashlib.sha256(json.dumps(
-        [text.lower(), base_rules or {}, sorted(tags)],
+        [_RULES_VERSION, text.lower(), base_rules or {}, sorted(tags)],
         sort_keys=True).encode()).hexdigest()[:32]
     hit = _cache_load().get(key)
     if hit and isinstance(hit.get("result"), dict):
@@ -1260,6 +1308,22 @@ def _strategy_record_run(sid: str, result: dict) -> None:
 
 # ── alerts: diff new matches, push once, dedupe per symbol ──────────────────
 
+def _alert_message(matches: list[dict], fresh: list[str]) -> str:
+    """The first six new matches with their readings, the rest by name, and a
+    count of any there was no room for (v5.51: after six they were dropped
+    without a word)."""
+    rows = [m for m in matches if m["symbol"] in fresh]
+    lines = []
+    for m in rows[:6]:
+        vals = ", ".join(f"{c['label']} {c.get('value') or '✓'}" for c in m["checks"] if c["ok"])
+        lines.append(f"{m['symbol']} ${m['price']:g} ({vals})"[:120])
+    rest = [m["symbol"] for m in rows[6:]]
+    if rest:
+        more = f" and {len(rest) - 30} more" if len(rest) > 30 else ""
+        lines.append("Also: " + ", ".join(rest[:30]) + more)
+    return "\n".join(lines) or ", ".join(fresh)
+
+
 def check_alerts(force: bool = False, bars_cache: dict | None = None) -> dict:
     """Run every alert-enabled strategy; push NEW matches. One shared bars
     cache across strategies so N alerts on the same universe fetch once."""
@@ -1272,7 +1336,7 @@ def check_alerts(force: bool = False, bars_cache: dict | None = None) -> dict:
         return {"checked": 0, "pushed": 0}
     cache = bars_cache if bars_cache is not None else {}
     now = datetime.now()
-    checked = pushed = 0
+    checked = pushed = failed = 0
     for it in enabled:
         rules = it.get("rules") or {}
         if not rules.get("entry"):
@@ -1297,21 +1361,18 @@ def check_alerts(force: bool = False, bars_cache: dict | None = None) -> dict:
                 except ValueError:
                     pass
             fresh.append(sym)
-        if fresh and _push_fn:
-            detail = []
-            for m in result["matches"]:
-                if m["symbol"] in fresh[:6]:
-                    vals = ", ".join(f"{c['label']} {c.get('value') or '✓'}"
-                                     for c in m["checks"] if c["ok"])
-                    detail.append(f"{m['symbol']} ${m['price']:g} ({vals})"[:120])
-            try:
-                _push_fn(f"Scanner match: {it['name'][:40]}",
-                         "\n".join(detail) or ", ".join(fresh))
-                pushed += len(fresh)
-                for sym in fresh:
-                    last_pushed[sym] = now.isoformat(timespec="seconds")
-            except Exception:
-                pass
+        did = phone_push.OFF
+        if fresh:
+            did = phone_push.send(_push_fn, f"Scanner match: {it['name'][:40]}",
+                                  _alert_message(result["matches"], fresh))
+        if did == phone_push.SENT:
+            pushed += len(fresh)
+            for sym in fresh:
+                last_pushed[sym] = now.isoformat(timespec="seconds")
+        elif did == phone_push.FAILED:
+            # Refused, not delivered (v5.51): still new on the next pass.
+            failed += 1
+            matched = [s for s in matched if s not in fresh]
         al.update({"last_checked": now.isoformat(timespec="seconds"),
                    "last_matches": matched[:200], "last_pushed": last_pushed})
         _strategy_record_run(it["id"], result)
@@ -1322,12 +1383,13 @@ def check_alerts(force: bool = False, bars_cache: dict | None = None) -> dict:
                     jt["alert"] = al
                     _strat_save(d2)
                     break
-    return {"checked": checked, "pushed": pushed}
+    return {"checked": checked, "pushed": pushed, "failed": failed}
 
 
 # ── daily scheduler: one alert pass after the close, only when needed ───────
 
-_SCHED_STATE = {"last_run_date": None, "running": False}
+_SCHED_STATE = {"last_run_date": None, "running": False, "tries": 0}
+_ALERT_TRIES = 3      # passes a day while the push service refuses (v5.51)
 
 
 def start_scheduler() -> None:
@@ -1350,8 +1412,10 @@ def start_scheduler() -> None:
                     continue
                 _SCHED_STATE["running"] = True
                 try:
-                    check_alerts()
-                    _SCHED_STATE["last_run_date"] = today
+                    _SCHED_STATE["tries"] += 1
+                    res = check_alerts()
+                    if not res.get("failed") or _SCHED_STATE["tries"] >= _ALERT_TRIES:
+                        _SCHED_STATE.update(last_run_date=today, tries=0)
                 finally:
                     _SCHED_STATE["running"] = False
             except Exception:

@@ -12,8 +12,11 @@ The guards here are the ones that keep a fast board honest:
   * the worker does not run when the market is shut or nobody is looking.
 """
 import math
+import os
+import time
 import unittest
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import spike_scan as sk
 import spike_evidence as sev
@@ -501,6 +504,36 @@ class Board(unittest.TestCase):
             sk._STATE["profile_day"] = None
         self.assertIsNone(sk.session_profile())
         self.assertIn("MODELED", sk.snapshot()["session_profile"])
+
+
+class TheProfileReadsTheExchangeClock(unittest.TestCase):
+    """v5.51. The minute bars were placed by the server's own clock, which is
+    UTC: only the first ninety minutes of each session counted, filed under
+    the afternoon, so at 2 PM the card believed the whole day was ahead."""
+
+    def setUp(self):
+        self.tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+    def tearDown(self):
+        os.environ.pop("TZ", None) if self.tz is None else os.environ.__setitem__("TZ", self.tz)
+        time.tzset()
+        with sk._LOCK:
+            sk._STATE["profile"] = sk._STATE["profile_day"] = None
+
+    def test_an_even_day_is_half_spent_at_lunch(self):
+        et = ZoneInfo("America/New_York")
+
+        def minute_day(_sym, iso):
+            t0 = datetime.fromisoformat(iso).replace(hour=9, minute=30, tzinfo=et).timestamp()
+            return [{"ts": (t0 + 60 * i) * 1000, "close": 100.0 + (i % 2) * 0.1} for i in range(390)]
+        for day in (date(2026, 12, 21), date(2026, 8, 14)):          # winter and summer time
+            sk.configure(minute_day_fn=minute_day,
+                         now_fn=lambda: datetime(day.year, day.month, day.day, 14, 0, tzinfo=et))
+            prof = dict((round(f, 3), v) for f, v in sk.session_profile(refresh=True))
+            self.assertAlmostEqual(0.5, prof[0.5], 2, day)
+            self.assertAlmostEqual(0.25, (prof[round(19 / 26, 3)] + prof[round(20 / 26, 3)]) / 2, 2, day)
 
 
 class TheCalendar(unittest.TestCase):

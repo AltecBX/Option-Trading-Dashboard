@@ -192,13 +192,16 @@ def warm_index(budget: int = 40) -> dict:
     """
     idx = _load_index()
     now = time.time()
+    # No code is either a fund, which has none, or a read that failed: asked
+    # again tomorrow, not in ninety days (v5.51).
     todo = [s for s in universe()
-            if s not in idx or now - float(idx[s].get("ts") or 0) > _INDEX_TTL]
+            if s not in idx or now - float(idx[s].get("ts") or 0)
+            > (_INDEX_TTL if idx[s].get("sic") else 86400)]
     done = 0
     for sym in todo[: max(0, int(budget))]:
         code = sic_light(sym)
         with _LOCK:
-            idx[sym] = {"sic": code, "ts": now}
+            idx[sym] = {"sic": code or (idx.get(sym) or {}).get("sic"), "ts": now}
         done += 1
     if done:
         with _LOCK:
@@ -300,13 +303,15 @@ def member_metrics(symbol: str) -> dict | None:
     if _fund is None:
         return None
     sym = (symbol or "").upper().strip()
-    facts = _fund.company_facts(sym)
+    facts = _fund.facts_today(sym)
     if not facts or not _fund.eligibility(facts)["ok"]:
         return None
+    if len(_fund.reports_missing(sym, facts)) > 1:
+        return None          # half a year behind its own filings (v5.51): no yardstick
     rev = _fund.metric(facts, "revenue")
     eps = _fund.metric(facts, "eps")
     ni = _fund.metric(facts, "net_income")
-    shares = _fund.shares_outstanding(facts)
+    shares = _fund.shares_outstanding(facts, sym)
     if eps.get("value") is None or shares.get("value") is None:
         return None
     price = None
@@ -337,10 +342,11 @@ def member_metrics(symbol: str) -> dict | None:
     da = _fund.metric(facts, "depreciation_amortization")
     equity = _fund.instant(facts, "equity")
     nd = _fund.net_debt(facts)
-    roic_pct = engine.roic(op.get("value"),
-                           engine.effective_tax_rate(tax.get("value"),
-                                                     pretax.get("value")),
-                           equity.get("value"), nd.get("value"))
+    roic_pct = (None if nd.get("debt_unknown") else
+                engine.roic(op.get("value"),
+                            engine.effective_tax_rate(tax.get("value"),
+                                                      pretax.get("value")),
+                            equity.get("value"), nd.get("value")))
     fcf_conversion_pct = (fcf / ni["value"] * 100.0
                           if fcf is not None and ni.get("value")
                           and ni["value"] > 0 else None)

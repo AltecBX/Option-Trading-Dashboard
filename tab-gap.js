@@ -2066,6 +2066,7 @@ function KoreaLead({
     apiFetch: apiFetch,
     symbol: symbol
   }), open && /*#__PURE__*/React.createElement(KlResearch, {
+    key: symbol,
     apiFetch: apiFetch,
     symbol: symbol,
     window: win

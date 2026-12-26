@@ -50,6 +50,7 @@ import time
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 
+import market_calendar as _mktcal
 import strat_states as ST
 
 MARKET_STATE_VERSION = "market-state-1.0.0"
@@ -140,8 +141,8 @@ def group_by_sector(rows) -> dict:
 
 PRE_OPEN = dtime(4, 0)
 REG_OPEN = dtime(9, 30)
-REG_CLOSE = dtime(16, 0)
 POST_CLOSE = dtime(20, 0)
+POST_CLOSE_HALF = dtime(17, 0)     # after hours on a day the bell rings at 1 PM
 
 PHASE_LABEL = {
     "pre": "Pre-market", "open": "Market open", "post": "After hours",
@@ -164,6 +165,10 @@ def market_status(now: datetime | None = None) -> dict:
     today = n.date()
     trading = is_trading_day(today)
     t = n.time()
+    # v5.51: 1:00 PM on a half day, not 4:00 PM every day
+    bell = _mktcal.close_time(today)
+    rings = f"{bell.hour % 12}:{bell.minute:02d} PM"
+    post_close = POST_CLOSE_HALF if _mktcal.is_early_close(today) else POST_CLOSE
     if not trading:
         phase = "closed"
         reason = f"The US equity market is closed — {why_not_trading(today) or 'not a trading day'}."
@@ -173,17 +178,18 @@ def market_status(now: datetime | None = None) -> dict:
     elif t < REG_OPEN:
         phase = "pre"
         reason = "Pre-market. The regular session opens at 9:30 AM Eastern."
-    elif t < REG_CLOSE:
+    elif t < bell:
         phase = "open"
-        reason = "Regular session, 9:30 AM to 4:00 PM Eastern."
-    elif t < POST_CLOSE:
+        reason = f"Regular session, 9:30 AM to {rings} Eastern."
+    elif t < post_close:
         phase = "post"
-        reason = "After hours. The regular session closed at 4:00 PM Eastern."
+        reason = f"After hours. The regular session closed at {rings} Eastern."
     else:
         phase = "closed"
-        reason = "After the extended session, which ends at 8:00 PM Eastern."
+        reason = f"After the extended session, which ends at {post_close.hour % 12}:00 PM Eastern."
     live_ok = trading and phase in ("open", "post")
-    sess = today if live_ok else _prev_trading_day(today)
+    # today from the opening bell to midnight (v5.51: it stopped at 8 PM)
+    sess = today if trading and t >= REG_OPEN else _prev_trading_day(today)
     return {
         "phase": phase, "label": PHASE_LABEL[phase], "reason": reason,
         "is_open": phase == "open",

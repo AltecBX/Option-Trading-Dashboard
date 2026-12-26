@@ -699,7 +699,7 @@ function HfNewFilings({
     "data-label": "Manager"
   }, r.manager), /*#__PURE__*/React.createElement("td", {
     "data-label": "Form"
-  }, r.form), /*#__PURE__*/React.createElement("td", {
+  }, r.form, r.issuer ? ` on ${r.issuer}` : ""), /*#__PURE__*/React.createElement("td", {
     "data-label": "Filed as"
   }, r.company)))))) : /*#__PURE__*/React.createElement("p", {
     className: "hf-muted"
@@ -2404,7 +2404,7 @@ function ReportPanel({
     className: "hf-notes"
   }, [].concat(d.new_filings.events, d.new_filings.amendments, d.new_filings.notices).map((r, i) => /*#__PURE__*/React.createElement("li", {
     key: i
-  }, /*#__PURE__*/React.createElement("b", null, r.form), " \u2014 ", r.manager || r.company, " ", /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("b", null, r.form), " \u2014 ", r.manager || r.company, r.issuer ? ` on ${r.issuer}` : "", " ", /*#__PURE__*/React.createElement("span", {
     className: "hf-muted"
   }, "\xB7 filed ", hfDate(r.filed))))) : /*#__PURE__*/React.createElement("p", {
     className: "hf-muted"

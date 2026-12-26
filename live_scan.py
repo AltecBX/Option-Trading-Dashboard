@@ -65,6 +65,7 @@ PRE_START = dtime(4, 0)
 POST_END = dtime(20, 0)
 TICKS_KEEP = 90            # 45 minutes of 30-second ticks: the breakout reads 5 + 30
 ALERTS_KEEP_DAYS = 30      # graded alert history used for track records
+AT_THE_OPEN_MIN = 5        # a first look this soon after the bell saw the open
 MAX_ALERTS_DAY = 5000      # a runaway setup cannot fill the disk
 PUSH_PER_HOUR = 12         # the phone is not a firehose
 PUSH_RETRY_S = 600         # a push the provider failed to send is tried again for ten minutes ...
@@ -248,6 +249,8 @@ DEFAULT_SETUPS = [
     ("shorted_debt_new_low", "Shorted high-debt stock at a new low", {},
      {"min_price": 0, "min_avg_volume": 0, "min_market_cap": 0}, 0, True),
 ]
+# The setups that watch the last year's range (v5.51: see sweep).
+YEAR_RANGE = ("high_52w", "low_52w", "shorted_debt_new_low")
 # The triggers a setups.json written before a release already knew. A
 # trigger added later is offered once to a saved list (see _load_setups);
 # after that, deleting it from the list sticks.
@@ -633,6 +636,16 @@ def _premarket_print(q: dict, now: datetime) -> tuple:
     # a missing one raises mid-sweep (Codex, #418).
     _t, price, vol = max(cands, key=lambda c: c[0])
     return price, vol
+
+
+def _opened(q: dict, now: datetime) -> bool:
+    """Has the stock traded in this session yet? Until its first print the
+    quote's price, open, high, low and volume are the last session's
+    (v5.51). A source without print times is taken at its word."""
+    t = _num(q.get("regular_trade_ms"))
+    if t is None:
+        return True
+    return t >= (now - timedelta(minutes=minutes_since_open(now))).timestamp() * 1000.0
 
 
 def _picture(sym: str, q: dict, row: dict, st: dict, now: datetime) -> dict:
@@ -1226,24 +1239,40 @@ def sweep(now: datetime | None = None) -> dict:
                 st["ticks"].clear()
                 st["pic"] = None
                 st["phase"] = ph
-            if ph == "open":
+            trading = ph == "open" and _opened(q, now)
+            if trading:
                 price, vol = _num(q.get("regular_last")) or _num(q.get("last")), _num(q.get("volume"))
+            elif ph == "open":
+                price = vol = None
             else:
                 price, vol = _premarket_print(q, now)
             if price:
                 st["ticks"].append((now_ts, price, vol))
             prev_pic = st["pic"]
             pic = _picture(sym, q, by_sym.get(sym, {}), st, now)
-            if ph == "pre":
-                # Before the bell the regular-session fields describe
-                # yesterday. The pre-market fields are the live ones.
-                pic.update({"last": None, "change_pct": None, "gap_pct": None,
+            if not trading:
+                # Before the bell, and after it until the first trade, the
+                # regular-session fields describe yesterday. The pre-market
+                # fields are the live ones.
+                pic.update({"last": None, "change_pct": None, "gap_pct": None, "open": None,
                             "high": None, "low": None, "rvol": None, "volume": None})
             st["pic"] = pic
             pics.append(pic)
-            if prev_pic is None:
-                continue        # the first look at a symbol only sets the baseline
-            for s in setups_now:
+            if ph == "open" and pic["minutes"] <= AT_THE_OPEN_MIN:
+                st["from_open"] = True
+            watch = setups_now
+            if prev_pic is None or (trading and prev_pic["last"] is None):
+                # The first look at a symbol only sets the baseline. But when
+                # the scanner was there at the bell, a stock that opened
+                # through its 52-week range broke it since last night's
+                # close: that is the baseline for those setups. A "move" past
+                # a third is more likely a split the board has not taken in.
+                if not (trading and st.get("from_open") and pic["prev_close"]
+                        and abs(pic["change_pct"] or 0) < 33):
+                    continue
+                prev_pic = {"last": pic["prev_close"]}
+                watch = [s for s in setups_now if s["trigger"] in YEAR_RANGE]
+            for s in watch:
                 spec = TRIGGERS[s["trigger"]]
                 if spec["session"] != ph:
                     continue

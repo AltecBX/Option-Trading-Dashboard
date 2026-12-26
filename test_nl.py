@@ -63,7 +63,7 @@ def _configure(bars_map=None, push_log=None, tags=None):
         universe_fn=lambda: {"starred": ["AAA", "BBB"], "all": ["AAA", "BBB", "CCC"]},
         tags_fn=lambda: (TAGS if tags is None else tags),
         bars_fn=lambda sym, days: (bars_map or {}).get(sym, []),
-        push_fn=(lambda t, m: push_log.append((t, m))) if push_log is not None else None,
+        push_fn=(lambda t, m: push_log.append((t, m)) or {"ok": True}) if push_log is not None else None,
         et_tz=None,
     )
 
@@ -286,6 +286,56 @@ class TestValidator(_NLBase):
         self.assertEqual(o["management"]["profit_take_pct"], 50)
         self.assertNotIn("hold_to_expiry", o["management"])
 
+    def _entry(self, *conds, **rules):
+        return self._v({"intent": "scan", "rules": {"entry": list(conds), **rules}})
+
+    def test_the_way_a_comparison_is_written_never_turns_it_round(self):
+        # v5.51: ">" was not in the list, so it became the first choice, "<=":
+        # "up more than 5%" scanned for stocks that were NOT up 5%.
+        for word in (">", ">=", "=>", "\u2265", "above", "Over", "greater than", "at least", "gte"):
+            c = self._entry({"type": "day_change_pct", "op": word, "value": 5})["rules"]["entry"]
+            self.assertEqual([x["op"] for x in c], [">="], word)
+        for word in ("<", "<=", "=<", "\u2264", "below", "Under", "less than", "at most", "lte"):
+            c = self._entry({"type": "rsi", "op": word, "value": 30})["rules"]["entry"]
+            self.assertEqual([x["op"] for x in c], ["<="], word)
+
+    def test_a_choice_it_cannot_read_is_said_and_not_guessed(self):
+        for cond in ({"type": "day_change_pct", "op": "==", "value": 5},
+                     {"type": "day_change_pct", "value": 5},
+                     {"type": "sma_cross", "fast": 50, "slow": 200},
+                     {"type": "sma_cross", "fast": 50, "slow": 200, "direction": "sideways"},
+                     {"type": "market_regime", "regime": "bearish-ish"}):
+            r = self._entry(cond)
+            self.assertEqual(r["rules"]["entry"], [], cond)
+            self.assertEqual(len(r["unsupported"]), 1, cond)
+        self.assertIn("==", self._entry({"type": "rsi", "op": "==", "value": 5})["unsupported"][0]["reason"])
+
+    def test_the_direction_words_of_a_cross_and_of_the_market(self):
+        r = self._entry({"type": "sma_cross", "fast": 50, "slow": 200, "direction": "below"},
+                        {"type": "market_regime", "regime": "Bear"})
+        self.assertEqual(r["rules"]["entry"][0]["direction"], "down")
+        self.assertEqual(r["rules"]["entry"][1]["regime"], "downtrend")
+
+    def test_a_drop_written_as_a_negative_number_keeps_its_size(self):
+        # -30 was cut to the smallest allowed, 1: "down 30% from its high"
+        # became "1% below its high", and an 8% stop became 0.1%.
+        r = self._v({"intent": "backtest", "rules": {
+            "entry": [{"type": "drawdown_from_high", "pct": -30}],
+            "exit": [{"type": "stop_pct", "value": -8}, {"type": "trailing_stop_pct", "value": -5}]}})
+        self.assertEqual(r["rules"]["entry"][0]["pct"], 30.0)
+        self.assertEqual([x["value"] for x in r["rules"]["exit"]], [8.0, 5.0])
+        self.assertEqual((r["warnings"], r["unsupported"]), ([], []))
+
+    def test_a_number_that_had_to_be_changed_is_said(self):
+        r = self._entry({"type": "rsi", "op": "<=", "value": 150, "period": 14})
+        self.assertEqual(r["rules"]["entry"][0]["value"], 99.0)
+        self.assertTrue(any("150" in w and "99" in w for w in r["warnings"]), r["warnings"])
+
+    def test_the_model_is_told_which_words_are_legal(self):
+        doc = nl._vocab_doc(TAGS)
+        self.assertIn('"op" is "<=" or ">="', doc)
+        self.assertIn('"uptrend", "downtrend" or "chop"', doc)
+
     def test_unknown_structure_rejected(self):
         r = self._v({"intent": "backtest", "rules": {"options": {
             "structure": "quantum_condor"}}})
@@ -465,6 +515,53 @@ class TestStrategiesAndAlerts(_NLBase):
         bars_hit["AAA"] = with_last(make_bars(), chg_pct=-5)
         nl.check_alerts()
         self.assertEqual(len(push_log), 1)
+
+    def _movers(self, n, answer):
+        """n stocks down 5% and one alert on them; `answer` is the push service's."""
+        names = [f"S{i:02d}" for i in range(n)]
+        got = []
+        nl.configure(data_dir=os.environ["JERRY_DATA_DIR"],
+                     universe_fn=lambda: {"starred": names, "all": names}, tags_fn=lambda: {},
+                     bars_fn=lambda s, d: with_last(make_bars(), chg_pct=-5),
+                     push_fn=lambda t, m: got.append(m) or answer["is"], et_tz=None)
+        return got
+
+    def test_an_alert_the_service_refused_is_sent_on_the_next_pass(self):
+        # _push_notify does not raise: it answers {"ok": False}. That was
+        # taken for delivered, and the match was never heard of again.
+        answer = {"is": {"ok": False, "configured": True}}
+        got = self._movers(2, answer)
+        sid = nl.save_strategy("Dips", "", RULES_DOWN3, "alert", alert=True)["id"]
+        r = nl.check_alerts()
+        self.assertEqual((r["pushed"], r["failed"]), (0, 1))
+        self.assertEqual(nl.get_strategy(sid)["alert"]["last_pushed"], {})
+        answer["is"] = {"ok": True}
+        self.assertEqual(nl.check_alerts()["pushed"], 2)
+        self.assertEqual(nl.check_alerts()["pushed"], 0)
+        self.assertEqual(len(got), 2, "one refused, one delivered")
+
+    def test_with_no_push_service_nothing_waits_for_one(self):
+        answer = {"is": None}                    # what the app's sender answers then
+        got = self._movers(2, answer)
+        nl.save_strategy("Dips", "", RULES_DOWN3, "alert", alert=True)
+        self.assertEqual(nl.check_alerts()["pushed"], 0)
+        answer["is"] = {"ok": True}
+        nl.check_alerts()
+        self.assertEqual(len(got), 1, "setting push up later does not deliver old matches")
+
+    def test_every_match_is_in_the_message(self):
+        got = self._movers(10, {"is": {"ok": True}})
+        nl.save_strategy("Dips", "", RULES_DOWN3, "alert", alert=True)
+        self.assertEqual(nl.check_alerts()["pushed"], 10)
+        for i in range(10):
+            self.assertIn(f"S{i:02d}", got[0])
+
+    def test_a_very_long_list_says_how_many_it_left_out(self):
+        got = self._movers(60, {"is": {"ok": True}})
+        nl.save_strategy("Dips", "", RULES_DOWN3, "alert", alert=True)
+        nl.check_alerts()
+        self.assertIn("more", got[0].splitlines()[-1])
+        self.assertLess(len(got[0]), 1024, "the push service cuts longer messages")
 
     def test_disabled_alerts_fetch_nothing(self):
         calls = []

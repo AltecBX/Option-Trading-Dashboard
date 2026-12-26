@@ -16,6 +16,8 @@ from pathlib import Path
 
 import sell_scan as ss
 import sp_engine as E
+import sp_evidence as ev
+from metrics import wilson_interval
 
 
 def _N(x):
@@ -216,6 +218,80 @@ class Scanner(unittest.TestCase):
     def test_empty_chain_is_ignored(self):
         self.assertIsNone(ss.on_chain("EMPTY", {"chains": {}}, BARS, _ctx()))
         self.assertIsNone(ss.on_chain("EMPTY", _chain(SPOT, TODAY), [], _ctx()))
+
+
+class ACondorIsAsGoodAsItsWorseSide(unittest.TestCase):
+    """v5.51: an iron condor was gated and measured on its put side alone, so
+    one whose call could not be sold at all still qualified, and its measured
+    odds of keeping the credit left out every rally."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cfg, _ = E.config()
+        cls.cands = [c for c in E.build_candidates(
+            "TEST", _chain(SPOT, TODAY), BARS, TODAY, cls.cfg,
+            evidence_table=ev.breach_table(BARS), state="all") if c["strategy"] == "iron_condor"]
+        cls.condor = cls.cands[0]
+
+    def ev(self, call=None, call_wing=None, **kw):
+        c = json.loads(json.dumps(self.condor))
+        c["quote"]["call"].update(call or {})
+        if call_wing:
+            c["long_quote"]["call"].update(call_wing)
+        c.update(kw)
+        return E.evaluate(c, _ctx(), self.cfg, mode="income")
+
+    def test_a_call_nobody_trades_is_refused(self):
+        self.assertTrue(self.ev()["gates"]["liquidity"]["ok"])
+        got = self.ev({"oi": 3, "volume": 0, "spread_pct": 70.0})["gates"]["liquidity"]
+        self.assertFalse(got["ok"])
+        self.assertTrue(all("call side" in w for w in got["why"]), got["why"])
+        self.assertEqual((70.0, 3), (got["details"]["spread_pct"], got["details"]["oi"]), "the worse side is shown")
+
+    def test_a_call_with_no_bid_or_a_stale_quote_is_refused(self):
+        for bad in ({"bid": 0.0}, {"quote_age_s": 5000}, {"ask": 0.01, "bid": 0.5}):
+            got = self.ev(bad)["gates"]["data"]
+            self.assertFalse(got["ok"], bad)
+            self.assertTrue(all("call side" in w for w in got["why"]), got["why"])
+        self.assertEqual(5000, self.ev({"quote_age_s": 5000})["gates"]["data"]["provenance"]["quote_age_s"])
+
+    def test_a_wing_nobody_trades_is_refused_on_either_side(self):
+        got = self.ev(call_wing={"oi": 1})["gates"]["liquidity"]
+        self.assertFalse(got["ok"])
+        self.assertIn("call side: long wing open interest 1 is thin", got["why"])
+
+    def test_the_measured_odds_count_both_sides(self):
+        c = self.ev()
+        put, call, pb = c["evidence"], c["evidence_call"], c["probability"]
+        self.assertGreater(call["p_itm"], 0)
+        self.assertAlmostEqual(1 - put["p_itm"] - call["p_itm"], pb["p0_measured"], places=6)
+        self.assertAlmostEqual(put["p_touch"] + call["p_touch"], pb["p_touch_measured"], places=6)
+        # One week can touch both strikes, so that sum is a ceiling, and said so.
+        self.assertRegex(E.explain(c)["evidence"], r"first: at most \d+% model, at most \d+% measured")
+        n = min(put["n_eff"], call["n_eff"])
+        self.assertEqual(n, pb["n_eff"])
+        low = 1 - wilson_interval(round((put["p_itm"] + call["p_itm"]) * n), n)["hi"]
+        self.assertLessEqual(pb["p0_conservative"], low + 1e-4)
+
+    def test_one_side_without_history_is_not_measured(self):
+        c = self.ev(evidence_call={"n": 0, "n_eff": 0})
+        self.assertEqual("model", c["probability"]["grade"])
+        self.assertIsNone(c["probability"]["p0_measured"])
+
+    def test_the_reasons_speak_of_the_whole_structure(self):
+        """The credit was set against the short put's fair value (or "None"),
+        and the breach history was the put side's alone."""
+        for c in (self.condor, next(x for x in E.build_candidates(
+                "TEST", _chain(SPOT, TODAY), BARS, TODAY, self.cfg) if x["strategy"] == "put_credit_spread")):
+            self.assertAlmostEqual(c["credit"] - c["fair_at_forecast"], c["ev_per_share"], delta=0.05)
+        c = self.ev()
+        said = E.explain(c)["comparable_breaches"]
+        both = c["evidence"]["levels"][0]["itm_raw"] + c["evidence_call"]["levels"][0]["itm_raw"]
+        self.assertIn(f"finished beyond one of the two short strikes {both * 100:.0f}% of the time", said)
+
+    def test_the_board_row_shows_the_worse_side(self):
+        r = ss._row(self.ev({"oi": 3, "volume": 0, "spread_pct": 70.0}))
+        self.assertEqual((70.0, 3, 0), (r["spread_pct"], r["oi"], r["volume"]))
 
 
 if __name__ == "__main__":

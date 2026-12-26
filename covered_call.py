@@ -52,6 +52,7 @@ from __future__ import annotations
 import math
 from datetime import date, timedelta
 
+import market_calendar as mc
 import bt_options as bto
 import chain_store
 import metrics as mx
@@ -223,11 +224,10 @@ def pick_expiry(day: str, target_dte: int, expiries=None, cfg=None) -> str | Non
             if best is None or score < best[0]:
                 best = (score, e)
         return best[1] if best else None
-    # Weekly options settle on Fridays; the nearest Friday to the target is
-    # the honest stand-in when the caller has no expiration calendar.
-    d = d0 + timedelta(days=int(target_dte))
-    d += timedelta(days=(4 - d.weekday()) % 7)
-    return d.isoformat()
+    # Weekly options settle on Fridays, or on Thursday when that Friday is a
+    # holiday (v5.51); the first one past the target is the honest stand-in
+    # when the caller has no expiration calendar.
+    return mc.weekly_expiry(mc.expiry_friday(d0 + timedelta(days=int(target_dte)))).isoformat()
 
 
 def pick_strike(rule: str, spot: float, dte: float, iv: float,
@@ -310,7 +310,10 @@ def simulate(bars: list, iv_series: list, policy: dict, cfg=None,
         close = _num(b.get("close") if b.get("close") is not None else b.get("c"))
         high = _num(b.get("high") if b.get("high") is not None else b.get("h"))
         if day and close and close > 0:
-            rows.append({"date": day, "close": close, "high": high or close,
+            # Calendar days since the bar before: cash and dividends also earn
+            # over a weekend (v5.51: they were given one day a bar).
+            days = (_d(day) - _d(rows[-1]["date"])).days if rows else 0
+            rows.append({"date": day, "close": close, "high": high or close, "days": days,
                          "iv": _num(iv_series[i]) if i < len(iv_series or [])
                          else None})
     if len(rows) < 30:
@@ -381,7 +384,7 @@ def simulate(bars: list, iv_series: list, policy: dict, cfg=None,
     for idx, row in enumerate(rows):
         day, px, iv = row["date"], row["close"], row["iv"]
         if cash:
-            gained = cash * (growth - 1.0)
+            gained = cash * (growth ** row["days"] - 1.0)
             cash += gained
             interest_earned += gained
 
@@ -393,7 +396,7 @@ def simulate(bars: list, iv_series: list, policy: dict, cfg=None,
                 ledger.append(_event("DIVIDEND", day, amount=amt,
                                      per_share=div_map[day]))
             elif div_daily:
-                amt = div_daily * shares
+                amt = div_daily * row["days"] * shares
                 cash += amt
                 dividends_received += amt
 
@@ -737,7 +740,7 @@ def _buy_and_hold(rows, capital, div_map, div_daily, contracts) -> dict:
         if div_map.get(row["date"]):
             cash += div_map[row["date"]] * shares
         elif div_daily:
-            cash += div_daily * shares
+            cash += div_daily * row["days"] * shares
     final = cash + shares * rows[-1]["close"]
     years = max((_d(rows[-1]["date"]) - _d(rows[0]["date"])).days, 1) / 365.25
     return {"terminal_wealth": final, "dividend_income": cash,

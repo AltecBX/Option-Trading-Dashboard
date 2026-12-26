@@ -43,11 +43,9 @@ concurrency:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    # 30, not 20 (v5.47). The last green run took 19m13s (Python tests
-    # 16.5 minutes, the 400-day run two), and the market-cap browser tests
-    # add about a minute: the next run hit the limit mid-suite, with no test
-    # failed, after an npm install that took 7 minutes instead of 4 seconds.
-    # The limit is there to stop a hung job, not to time a healthy one.
+    # A hung job is stopped; a healthy one takes a fraction of this. The
+    # browser tests are the slow part and run beside it (v5.51): together
+    # they had grown from 19 to 27 minutes, against this same limit.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -83,16 +81,8 @@ jobs:
       - name: JS tests (recommendation, journal, weather, BS fixture match)
         run: npm test
 
-      - name: Browser for the render check
-        # verify_frontend.js loads every file and mounts the app, but it never
-        # runs a component's render body. Six real defects lived in that gap.
-        # test_hf_render draws the tab in a real browser and skips itself when
-        # this step has not run, so installing Chromium here is what turns it
-        # from a skip into a check.
-        run: |
-          pip install playwright
-          python3 -m playwright install --with-deps chromium
-
+      # One process, so a test file that leaves something behind is caught. No
+      # browser here: those tests skip, and the `browser` job runs them.
       - name: Python tests (deterministic — no live network)
         env:
           JERRY_NO_NET: "1"
@@ -124,3 +114,30 @@ jobs:
         env:
           JERRY_NO_NET: "1"
         run: python3 test_time_travel.py 400
+
+  # verify_frontend.js loads every file and mounts the app, but never runs a
+  # component's render body. Six real defects lived in that gap. These draw the
+  # tabs in a real browser; ci_browser_tests.py fails if it finds none.
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Python deps and a browser
+        run: |
+          pip install -r requirements.txt pandas numpy freezegun playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Browser tests, share ${{ matrix.share }} of 4
+        env:
+          JERRY_NO_NET: "1"
+        run: python3 ci_browser_tests.py ${{ matrix.share }} 4

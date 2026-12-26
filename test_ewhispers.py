@@ -698,6 +698,35 @@ class TestForcedRefreshWithoutCredentials(Base):
         self.wait_idle()
         self.assertIn("HPH7loKWIAA7HRP", ew._load_state()["manual"]["image_url"])
 
+    def test_a_refresh_that_reaches_nobody_keeps_what_the_post_said(self):
+        # Refresh reads the pasted post again. With X out of reach the answer
+        # was empty, it replaced the good record, and a post with no week was
+        # shown as this week's: a calendar six weeks old under today's date
+        # (v5.51).
+        fake = _FakeSession()
+        ew.configure(self._tmp.name, session_factory=lambda: fake)
+        ew.set_manual(EXAMPLE_URL)
+        before = dict(ew._load_state()["manual"])
+        ew._today = lambda: TODAY + timedelta(weeks=6)
+        ew._SESSION_FACTORY = _NoNetSession
+        ew.trigger_refresh(force=True)
+        self.wait_idle()
+        after = ew._load_state()["manual"]
+        for k in ("text", "week_start", "published_at", "image_url", "image_status", "tickers"):
+            self.assertEqual(after[k], before[k], k)
+        out = ew.get_weekly()
+        self.assertEqual((out["showing"], out["week_start"], out["weeks_old"]), ("previous", "2026-08-10", 6))
+
+    def test_an_old_post_with_no_week_is_not_this_week_s_calendar(self):
+        # What the fault above already left on disk. The post's own number
+        # says when it was posted.
+        for weeks, showing in ((0, "manual"), (6, None)):
+            ew._today = lambda: TODAY + timedelta(weeks=weeks)
+            with ew._LOCK:
+                st = ew._load_state()
+                st["manual"] = {"post_id": EXAMPLE_ID, "post_url": EXAMPLE_URL, "week_start": None}
+            self.assertEqual(ew.get_weekly()["showing"], showing)
+
     def test_unforced_refresh_without_creds_now_still_checks(self):
         """Contract change (v4.62): a deployment with no API key used to be
         turned away here, which meant no detection of any kind ever ran and

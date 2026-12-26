@@ -29,6 +29,8 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Optional
 
+from smart_buyers import without_corrected
+
 INSIDER_DAYS = 90
 CONGRESS_DAYS = 180
 DARK_LEVELS = 3
@@ -274,7 +276,7 @@ def insiders_section(rows, today: date) -> Optional[dict]:
         return None
     since = today - timedelta(days=INSIDER_DAYS)
     buys, sells = [], []
-    for r in _rows(rows):
+    for r in without_corrected(rows):
         code = str(r.get("transaction_code") or "").upper()
         if str(r.get("formtype") or "").startswith("144"):
             continue                           # a notice of intent, not a trade
@@ -567,7 +569,11 @@ def board_risks(uw, rows, today: Optional[date] = None, workers: int = 6,
 
 
 def next_friday(today: date) -> date:
-    return today + timedelta(days=(4 - today.weekday()) % 7)
+    """The next weekly expiry, today included: Friday, or the Thursday before
+    a holiday Friday (v5.51)."""
+    from market_calendar import expiry_friday, weekly_expiry
+    exp = weekly_expiry(expiry_friday(today))
+    return exp if exp >= today else weekly_expiry(expiry_friday(today) + timedelta(days=7))
 
 
 def expiry_oi_levels(rows, spot: Optional[float]) -> list:

@@ -199,6 +199,58 @@ class TestPeerSelection(PeersBase):
         self.assertLessEqual(len(g["peers"]), P.MAX_GROUP)
 
 
+class TestAFailedReadIsNoAnswer(PeersBase):
+    """v5.51: one failed request to SEC left a company without an industry
+    code, and so without peers, for ninety days."""
+
+    def test_it_is_asked_again_the_next_day(self):
+        saved, clock = (P.sic_light, P.time.time), [1.8e9]
+        self.universe = ["AAA", "BBB"]
+        codes = {"AAA": None, "BBB": "3674"}
+        asked = []
+        P.sic_light = lambda s: asked.append(s) or codes[s]
+        P.time.time = lambda: clock[0]
+        try:
+            P.warm_index()
+            P.warm_index()
+            self.assertEqual(["AAA", "BBB"], asked, "not on every pass")
+            clock[0] += 90000
+            codes["AAA"] = "7372"
+            P.warm_index()
+            self.assertEqual(["AAA", "BBB", "AAA"], asked)
+            self.assertEqual("7372", P._load_index()["AAA"]["sic"])
+            clock[0] += P._INDEX_TTL + 1          # the next refresh fails
+            codes["AAA"] = None
+            P.warm_index()
+            self.assertEqual("7372", P._load_index()["AAA"]["sic"], "a known code is kept")
+        finally:
+            P.sic_light, P.time.time = saved
+
+
+class TestAPeerFarBehindItsFilings(PeersBase):
+    def test_it_is_no_yardstick(self):
+        # v5.51: Citigroup's data stopped at December 2025 a year later.
+        import fundamentals as F
+        saved = F.company_facts, F.reports_missing, P._QUOTE_FN
+        quarter = [("01-01", "03-31"), ("04-01", "06-30"), ("07-01", "09-30"), ("10-01", "12-31")]
+        rows = lambda v: [{"start": f"2025-{a}", "end": f"2025-{b}", "val": v, "form": "10-Q",
+                           "filed": "2026-02-20"} for a, b in quarter]
+        F.company_facts = lambda s, *a, **k: {"entityName": "Citi", "facts": {
+            "us-gaap": {"EarningsPerShareDiluted": {"units": {"USD/shares": rows(1.5)}},
+                        "NetIncomeLoss": {"units": {"USD": rows(3e9)}}},
+            "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+                {"end": "2026-01-31", "val": 1.8e9, "filed": "2026-02-20"}]}}}}}
+        P._QUOTE_FN = lambda s: {"price": 100.0}
+        gone = []
+        F.reports_missing = lambda s, f: gone
+        try:
+            self.assertAlmostEqual(6.0, P.member_metrics("C")["eps_ttm"])
+            gone = [{"form": "10-Q", "date": "2026-08-06"}, {"form": "10-Q", "date": "2026-05-07"}]
+            self.assertIsNone(P.member_metrics("C"))
+        finally:
+            F.company_facts, F.reports_missing, P._QUOTE_FN = saved
+
+
 class TestBuild(PeersBase):
     def setUp(self):
         super().setUp()

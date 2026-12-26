@@ -69,6 +69,26 @@ class Insiders(unittest.TestCase):
     def setUp(self):
         self.out = SB.build(FakeUW(INSIDERS, CONGRESS), watchlist=["bigco"], today=TODAY)
 
+    def test_an_amended_form_4_is_not_a_second_purchase(self):
+        # A Form 4/A repeats the line it corrects, so $500K read as $1M (v5.51).
+        first = ins("XYZ", "SMITH JOHN", 10000, 50, "2026-09-15", title="CEO")
+        fixed = ins("XYZ", "SMITH JOHN", 10000, 50.5, "2026-09-15", title="CEO", form="4/A",
+                    filing_date="2026-09-18")
+        for rows in ([first, dict(first, formtype="4/A")], [fixed, first], [first, fixed]):
+            got = SB.insiders(rows, TODAY, set())[0]
+            self.assertIn(got["value"], (500000.0, 505000.0))
+        self.assertEqual(got["value"], 505000.0, "the corrected price is the one that counts")
+
+    def test_a_line_an_amendment_adds_is_counted_with_the_rest(self):
+        rows = [ins("XYZ", "SMITH JOHN", 10000, 50, "2026-09-15"),
+                ins("XYZ", "SMITH JOHN", 10000, 50, "2026-09-15"),       # two equal lots are two lots
+                ins("XYZ", "SMITH JOHN", 300, 51, "2026-09-15", form="4/A")]
+        self.assertEqual(SB.insiders(rows, TODAY, set())[0]["value"], 1015300.0)
+        two = [ins("XYZ", "SMITH JOHN", 1000, 50, "2026-09-15"),
+               ins("XYZ", "SMITH JOHN", 1000, 50, "2026-09-15", form="4/A", filing_date="2026-09-18"),
+               ins("XYZ", "SMITH JOHN", 2000, 50, "2026-09-15", form="4/A", filing_date="2026-09-18")]
+        self.assertEqual(SB.insiders(two, TODAY, set())[0]["value"], 150000.0)
+
     def test_only_open_market_buys_in_30_days_grouped_by_stock(self):
         self.assertEqual(["ACME", "BIGCO"], [x["symbol"] for x in self.out["insiders"]],
                          "a cluster of three outranks one bigger buyer; sells, 144s, old rows and $0 are out")

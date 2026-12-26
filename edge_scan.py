@@ -41,6 +41,7 @@ from pathlib import Path
 import bt_iv
 import bt_options
 import bt_validate as bv
+import market_calendar as _mktcal
 import premium_edge as pe
 import vol_forecast as vf
 
@@ -167,11 +168,26 @@ def forecast_for(sym: str, bars: list, cfg: dict, today: str,
                             earnings_hist_n=earn_n)
 
 
+def _observations(sym: str) -> list:
+    """The readings on file for this ticker, less any dated on a day the
+    market was shut (v5.51: one was filed every holiday evening, a copy of
+    the session before it). A date that cannot be read stays."""
+    out = []
+    for o in pe.load_observations(sym):
+        try:
+            if not _mktcal.is_session(date.fromisoformat(str(o.get("date"))[:10])):
+                continue
+        except ValueError:
+            pass
+        out.append(o)
+    return out
+
+
 def record_forecast_error(sym: str, bars: list, today: str) -> None:
     """Live error ledger: find the observation ~1 horizon ago, compare its
     stored erv30 with the realized vol since, keep the last 200 errors.
     This is the ongoing proof (or indictment) of the forecaster per ticker."""
-    obs = pe.load_observations(sym)
+    obs = _observations(sym)
     if not obs:
         return
     target_day = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
@@ -303,12 +319,17 @@ def analyze_symbol(sym: str, intent: str = "premium_only", record: bool = False,
     vrp = pe.vrp_block(iv["iv30"], erv_pack)
     macro = _macro_events_within(int(cfg.get("event", {}).get("macro_window_days", 30)), now)
     cls = pe.classify_premium(vrp, earnings_within, macro, cfg)
-    hist = pe.vrp_stats(pe.load_observations(sym), vrp["vrp_points"], cfg)
+    hist = pe.vrp_stats(_observations(sym), vrp["vrp_points"], cfg)
     feats = _bar_features(bars)
     structures = pe.select_structures(chain, now, intent, erv_pack, cfg, term=term)
     best = (structures or {}).get("best") or {}
+    # Inside the option actually picked, which can run to 60 days (v5.51).
+    # `earnings_within` stays 30 days: that is the forecast's own horizon.
+    expiry = (structures or {}).get("expiry")
+    earnings_inside = (bool(earn_next and today <= earn_next <= expiry)
+                       if expiry else earnings_within)
     danger_features = {
-        "earnings_inside": earnings_within,
+        "earnings_inside": earnings_inside,
         "rv5_over_rv20": feats.get("rv5_over_rv20"),
         "gap_freq_2pct": feats.get("gap_freq_2pct"),
         "term_shape": (term or {}).get("shape"),
@@ -350,7 +371,7 @@ def analyze_symbol(sym: str, intent: str = "premium_only", record: bool = False,
         "vrp_z": hist.get("z"), "vrp_percentile": hist.get("percentile"),
         "hist_n": hist.get("n", 0), "hist_status": hist.get("status"),
         "premium_class": cls["class"], "event_share": cls.get("event_share"),
-        "earnings_date": earn_next, "earnings_inside": earnings_within,
+        "earnings_date": earn_next, "earnings_inside": earnings_inside,
         "term_shape": (term or {}).get("shape"),
         "rr25_volpts": (sk or {}).get("rr25_volpts"),
         "best_kind": best.get("kind"), "best_expiry": (structures or {}).get("expiry"),
@@ -437,7 +458,7 @@ def _measured_richness(sym: str, today: str) -> tuple[float, str] | None:
     admitting we do not know.
     """
     try:
-        hist = pe.load_observations(sym) or []
+        hist = _observations(sym) or []
     except Exception:  # noqa: BLE001
         return None
     for h in reversed(hist):
@@ -501,7 +522,7 @@ def _stage1_candidates(cfg: dict, today: str | None = None) -> list:
             continue
         if avol and avol < float(sn.get("min_avg_volume", 1e6)):
             continue
-        tkr = r.get("ticker")
+        tkr = r.get("symbol")       # the board's key; "ticker" skipped every row (v5.51)
         if not tkr:
             continue
         rank = float(r.get("rvol_rank") or 0)
@@ -586,11 +607,11 @@ def _scan_worker(force: bool = False) -> None:
             _STATE["universe"] = len(syms)
             _STATE["scanned"] = 0
         # after the close, record the day's observations exactly once —
-        # trading days only (a weekend scan would write frozen Friday
-        # quotes under Saturday's date and pollute the daily history)
+        # trading days only (a weekend or holiday scan would write frozen
+        # quotes under that date and pollute the daily history)
         now_et = _now_et()
         record = (not _market_open()) and now_et.hour >= 16 \
-            and now_et.weekday() < 5 \
+            and _mktcal.is_session(now_et) \
             and _STATE.get("eod_recorded_for") != now_et.date().isoformat()
         rows = []
         for sym in syms:
@@ -708,7 +729,7 @@ def start_scheduler() -> None:
                 due = time.time() - _STATE["last_scan_ts"] >= cadence
                 eod_due = (now_et.hour == 16 and now_et.minute >= 5
                            and _STATE.get("eod_recorded_for") != now_et.date().isoformat()
-                           and now_et.weekday() < 5)
+                           and _mktcal.is_session(now_et))
                 if (_SCHWAB and _SCHWAB() is not None
                         and not _STATE["scanning"]
                         and ((_market_open() and due) or eod_due)):

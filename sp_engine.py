@@ -42,12 +42,13 @@ import time
 from datetime import date
 from pathlib import Path
 
+import market_calendar
 import premium_edge as pe
 import sp_evidence as ev
 import sp_probability as sp
 from metrics import _bs_price
 
-SP_ENGINE_VERSION = "sp-engine-1.0.0"
+SP_ENGINE_VERSION = "sp-engine-1.1.0"      # 1.1: the forecast runs on sessions (v5.51)
 
 STRATEGIES = ("cash_secured_put", "covered_call", "put_credit_spread",
               "call_credit_spread", "iron_condor")
@@ -156,7 +157,7 @@ def _leg_costs(n_legs: int, cfg: dict) -> float:
 def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                      evidence_table: dict | None = None, state: str | None = None,
                      strategies=STRATEGIES, iv_entry_by_row: bool = True,
-                     with_paths: bool = False) -> list[dict]:
+                     with_paths: bool = False, clock=None) -> list[dict]:
     """Every short-premium structure the chain supports inside the seller
     window, each carrying its economics, its separated probabilities at the
     CONTRACT's horizon, and its measured evidence. No gates yet — that is
@@ -164,7 +165,10 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
 
     The early-profit path simulation is expensive and only matters for the
     finalists, so it is off here (`with_paths=False`) and added by
-    `attach_paths` after ranking."""
+    `attach_paths` after ranking.
+
+    `clock` is the moment of the quotes, for how much of today is left; with
+    only the date, the trade is measured from that day's close."""
     spot = _num((chain.get("underlying") or {}).get("last")) or 0.0
     if spot <= 0 or not bars:
         return []
@@ -173,7 +177,10 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
     widths = [spot * float(w) for w in st["spread_widths_frac"]]
     out = []
     for exp, dte in _expirations(chain, now, cfg):
-        h_td = sp.trading_days(dte)
+        # The forecast is per session, so it gets the sessions left and not
+        # 252/365 of the calendar days: Monday to Friday is 4, not 2.8 (v5.51).
+        h_td = max(0.25, market_calendar.sessions_left(clock or now, date.fromisoformat(exp[:10])))
+        f_years = h_td / sp.TD
         sig = sp.sigma_for_horizon(bars, h_td, cfg.get("forecast") or {})
         if not sig:
             continue
@@ -187,22 +194,23 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                 d = _num(r.get("delta"))
                 if d is None or not (band[0] <= abs(d) <= band[1]):
                     continue
-                m = pe.contract_economics(r, spot, side, t_years, sigma_h, cfg, rate=0.0)
+                m = pe.contract_economics(r, spot, side, t_years, sigma_h, cfg, rate=0.0,
+                                          forecast_years=f_years)
                 if m is None:
                     continue
                 ok, why = pe.liquidity_gate(m, cfg)
                 m["liquidity_ok"], m["liquidity_notes"] = ok, why
-                k = abs(math.log(m["strike"] / spot)) / (sigma_h * math.sqrt(t_years))
+                k = abs(math.log(m["strike"] / spot)) / (sigma_h * math.sqrt(f_years))
                 iv_row = m.get("iv") or None
                 probs = sp.contract_probabilities(
                     spot, m["strike"], side, dte, sigma_h, m["credit_exec"],
                     costs_per_share=_leg_costs(1, cfg) + float(cfg["costs"]["slippage_per_share"]),
                     iv_entry=(iv_row if iv_entry_by_row else None),
-                    paths=(with_paths and bool(iv_row)))
+                    paths=(with_paths and bool(iv_row)), sessions=h_td)
                 evid = ev.evidence_for_strike(evidence_table, h_td, k, side, state=state,
                                               kappa=float(cfg["evidence"]["kappa"]))
                 ctx = ev.strike_context(evidence_table, h_td, k, side)
-                shorts.append({**m, "k_sigma": round(k, 3), "sigma_h": sigma_h,
+                shorts.append({**m, "k_sigma": round(k, 3), "sigma_h": sigma_h, "sessions": round(h_td, 2),
                                "sigma_basis": sig["basis"], "probs": probs,
                                "evidence": evid, "excursion": ctx})
             per_side[side] = (rows, shorts)
@@ -214,7 +222,7 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                 if f"{side}_credit_spread" in strategies:
                     seen_wings = set()
                     for w in widths:
-                        sprd = _spread(sym, exp, dte, side, m, rows, spot, t_years, sigma_h, w, cfg)
+                        sprd = _spread(sym, exp, dte, side, m, rows, spot, f_years, sigma_h, w, cfg)
                         # two configured widths can round to the same listed
                         # wing — one structure, not two
                         if sprd and sprd["long_strike"] not in seen_wings:
@@ -268,7 +276,7 @@ def _single(sym, exp, dte, side, kind, m, spot, cfg) -> dict:
             "es99_per_share": (m["probs"] or {}).get("es_99") if m.get("probs") else None,
             "short": m, "quote": _quote_block(m), "probs": m["probs"], "evidence": m["evidence"],
             "excursion": m["excursion"], "k_sigma": m["k_sigma"], "sigma_h": m["sigma_h"],
-            "sigma_basis": m["sigma_basis"], "delta": m["delta"],
+            "sessions": m["sessions"], "sigma_basis": m["sigma_basis"], "delta": m["delta"],
             "dist_pct": m["dist_pct"], "expected_moves_out": m["expected_moves_out"]}
 
 
@@ -280,7 +288,7 @@ def _quote_block(m: dict) -> dict:
             "iv": m.get("iv")}
 
 
-def _spread(sym, exp, dte, side, m, rows, spot, t_years, sigma_h, width_pref, cfg) -> dict | None:
+def _spread(sym, exp, dte, side, m, rows, spot, f_years, sigma_h, width_pref, cfg) -> dict | None:
     k = m["strike"]
     want = k - width_pref if side == "put" else k + width_pref
     best, gap = None, 1e18
@@ -302,14 +310,14 @@ def _spread(sym, exp, dte, side, m, rows, spot, t_years, sigma_h, width_pref, cf
     net = credit - costs
     if credit <= 0.01:
         return None
-    fair_long = _bs_price(spot, best["strike"], t_years, sigma_h, side, r=0.0, q=0.0)
+    fair_long = _bs_price(spot, best["strike"], f_years, sigma_h, side, r=0.0, q=0.0)
     ev_share = m["ev_per_share"] + (fair_long - long_ask) - float(cfg["costs"]["slippage_per_share"])
     max_loss = width - credit
     cap = max_loss * 100.0
     # POP for the spread: profit iff the short leg settles below net credit
     probs = dict(m["probs"] or {})
-    pp = sp.p_profit(spot, k, sigma_h, t_years, side, credit, costs_per_share=costs)
-    pml = sp.p_itm(spot, best["strike"], sigma_h, t_years, side)
+    pp = sp.p_profit(spot, k, sigma_h, f_years, side, credit, costs_per_share=costs)
+    pml = sp.p_itm(spot, best["strike"], sigma_h, f_years, side)
     probs["p_profit"] = round(pp, 4) if pp is not None else None
     probs["p_max_loss"] = round(pml, 4) if pml is not None else None
     return {**_base(sym, exp, dte, f"{side}_credit_spread", spot),
@@ -322,14 +330,15 @@ def _spread(sym, exp, dte, side, m, rows, spot, t_years, sigma_h, width_pref, cf
             "annualized_roc_pct": (round(net / max_loss * 100.0 * 365.0 / max(dte, 1), 1)
                                    if max_loss > 0 else None),
             "ev_per_share": round(ev_share, 3), "ev_per_contract": round(ev_share * 100.0, 0),
-            "fair_at_forecast": m["fair_at_erv"],
+            "fair_at_forecast": round(m["fair_at_erv"] - fair_long, 3),
             "es95_per_share": round(min(m["es5_per_share"] or max_loss, max_loss), 4),
             "es99_per_share": round(min((probs.get("es_99") or max_loss), max_loss), 4),
             "short": m, "quote": _quote_block(m), "long_quote": {"bid": best.get("bid"), "ask": long_ask,
                                                                  "oi": best.get("openInterest"),
                                                                  "volume": best.get("volume")},
             "probs": probs, "evidence": m["evidence"], "excursion": m["excursion"],
-            "k_sigma": m["k_sigma"], "sigma_h": m["sigma_h"], "sigma_basis": m["sigma_basis"],
+            "k_sigma": m["k_sigma"], "sigma_h": m["sigma_h"], "sessions": m["sessions"],
+            "sigma_basis": m["sigma_basis"],
             "delta": m["delta"], "dist_pct": m["dist_pct"], "expected_moves_out": m["expected_moves_out"]}
 
 
@@ -362,32 +371,62 @@ def _condor(sym, exp, dte, pc, cc, spot, cfg) -> dict:
             "roc_pct": round(net / max_loss * 100.0, 2) if max_loss > 0 else None,
             "annualized_roc_pct": (round(net / max_loss * 100.0 * 365.0 / max(dte, 1), 1) if max_loss > 0 else None),
             "ev_per_share": round(ev_share, 3), "ev_per_contract": round(ev_share * 100.0, 0),
+            "fair_at_forecast": round(pc["fair_at_forecast"] + cc["fair_at_forecast"], 3),
             "es95_per_share": round(min(probs["es_95"], max_loss), 4),
             "es99_per_share": round(min(probs["es_99"] or max_loss, max_loss), 4),
             "short": pc["short"], "short_call_leg": cc["short"],
             "quote": {"put": pc["quote"], "call": cc["quote"]},
+            "long_quote": {"put": pc["long_quote"], "call": cc["long_quote"]},
             "probs": probs, "evidence": pc["evidence"], "evidence_call": cc["evidence"],
             "excursion": pc["excursion"],
             "k_sigma": min(pc["k_sigma"], cc["k_sigma"]), "sigma_h": pc["sigma_h"],
-            "sigma_basis": pc["sigma_basis"],
+            "sessions": pc["sessions"], "sigma_basis": pc["sigma_basis"],
             "delta": pc["delta"], "delta_call": cc["delta"], "dist_pct": pc["dist_pct"],
             "expected_moves_out": min(pc["expected_moves_out"] or 99, cc["expected_moves_out"] or 99)}
 
 
 # ── the gates ────────────────────────────────────────────────────────────────
+def _sides(c: dict) -> list[tuple]:
+    """(words, quote, wing quote, short leg) for each side sold. An iron condor
+    has two, and is only as good as the worse one (v5.51)."""
+    if c["legs"] < 4:
+        return [("", c["quote"], c.get("long_quote"), c.get("short") or {})]
+    wings = c.get("long_quote") or {}
+    return [("put side: ", c["quote"]["put"], wings.get("put"), c.get("short") or {}),
+            ("call side: ", c["quote"]["call"], wings.get("call"), c.get("short_call_leg") or {})]
+
+
+def _both_evidence(p: dict, q: dict) -> dict:
+    """What history says of a condor: finishing below the put and finishing
+    above the call are separate weeks, so the rates add. One week can TOUCH
+    both, and the tables do not say how often, so that sum is a ceiling and is
+    shown as one ("at most"). The sample is the smaller one, and a side without
+    a measured rate leaves nothing measured."""
+    n = min(int(p.get("n_eff") or 0), int(q.get("n_eff") or 0))
+    if p.get("p_itm") is None or q.get("p_itm") is None or not n:
+        return {"n_eff": n, "basis": p.get("basis")}
+    itm = min(1.0, p["p_itm"] + q["p_itm"])
+    ci = sp.conservative_bound(itm, n) or {}
+    return {**p, "p_itm": itm, "p_touch": min(1.0, (p.get("p_touch") or 0) + (q.get("p_touch") or 0)),
+            "p_itm_ci": {"lo": ci.get("low"), "hi": ci["high"]} if ci else None, "n_eff": n,
+            "weight_own": min(p.get("weight_own") or 0, q.get("weight_own") or 0)}
+
+
 def _gate_data(c: dict, ctx: dict, cfg: dict) -> tuple[bool, list, dict]:
     """Gate 1: current, sourced, complete. Returns (ok, reasons, provenance)."""
     d = cfg["data"]
     why = []
-    q = c["quote"] if c["legs"] < 4 else c["quote"]["put"]
+    sides = _sides(c)
+    age = max((q.get("quote_age_s") for _, q, _, _ in sides if q.get("quote_age_s") is not None), default=None)
+    greeks = [q.get("delta_source") or "missing" for _, q, _, _ in sides]
     prov = {
         "source": ctx.get("source") or "unknown",
         "delayed": bool(ctx.get("delayed")),
         "provider_serving": ctx.get("provider_serving"),
         "chain_ts": ctx.get("chain_ts"), "chain_age_s": ctx.get("chain_age_s"),
-        "quote_age_s": q.get("quote_age_s"), "bars_last": ctx.get("bars_last"),
+        "quote_age_s": age, "bars_last": ctx.get("bars_last"),
         "bars_age_days": ctx.get("bars_age_days"),
-        "greeks": q.get("delta_source") or "missing",
+        "greeks": next((g for g in greeks if g != "provider"), "provider"),
         "probability_basis": ((c.get("probs") or {}).get("basis") or {}).get("terminal"),
         "evidence_basis": (c.get("evidence") or {}).get("basis"),
         "market_open": bool(ctx.get("market_open")),
@@ -396,16 +435,18 @@ def _gate_data(c: dict, ctx: dict, cfg: dict) -> tuple[bool, list, dict]:
         why.append("the broker is signed in but not answering — a refusal, not a fact about this symbol")
     if prov["delayed"]:
         why.append(f"quotes are delayed ({prov['source']}); a live decision needs live quotes")
-    if ctx.get("market_open") and (q.get("quote_age_s") or 0) > float(d["max_quote_age_s"]):
-        why.append(f"option quote is {int(q['quote_age_s'])}s old (limit {int(d['max_quote_age_s'])}s)")
+    for side, q, _, _ in sides:
+        if ctx.get("market_open") and (q.get("quote_age_s") or 0) > float(d["max_quote_age_s"]):
+            why.append(f"{side}option quote is {int(q['quote_age_s'])}s old (limit {int(d['max_quote_age_s'])}s)")
     if ctx.get("market_open") and ctx.get("chain_age_s") is not None and ctx["chain_age_s"] > float(d["max_chain_age_s"]):
         why.append(f"chain snapshot is {int(ctx['chain_age_s'])}s old")
     if ctx.get("bars_age_days") is not None and ctx["bars_age_days"] > float(d["max_bars_age_days"]):
         why.append(f"daily history ends {int(ctx['bars_age_days'])} days ago")
-    if d.get("require_two_sided") and ((q.get("bid") or 0) <= 0 or (q.get("ask") or 0) <= 0):
-        why.append("quote is not two-sided (zero bid or ask)")
-    if (q.get("ask") or 0) < (q.get("bid") or 0):
-        why.append("crossed market (ask below bid)")
+    for side, q, _, _ in sides:
+        if d.get("require_two_sided") and ((q.get("bid") or 0) <= 0 or (q.get("ask") or 0) <= 0):
+            why.append(f"{side}quote is not two-sided (zero bid or ask)")
+        if (q.get("ask") or 0) < (q.get("bid") or 0):
+            why.append(f"{side}crossed market (ask below bid)")
     if (c.get("probs") or {}).get("p_itm") is None:
         why.append("no probability could be computed (missing volatility or inputs)")
     if (c.get("probs") or {}).get("insufficient"):
@@ -416,24 +457,31 @@ def _gate_data(c: dict, ctx: dict, cfg: dict) -> tuple[bool, list, dict]:
 def _gate_liquidity(c: dict, ctx: dict, cfg: dict, mode_cfg: dict) -> tuple[bool, list, dict]:
     lq = cfg["liquidity"]
     why = []
-    q = c["quote"] if c["legs"] < 4 else c["quote"]["put"]
-    ok, notes = pe.liquidity_gate({"oi": q.get("oi"), "volume": q.get("volume"),
-                                   "spread_pct": q.get("spread_pct")}, cfg)
-    why.extend(notes)
-    sp_pct = _num(q.get("spread_pct"))
-    if sp_pct is not None and sp_pct > float(mode_cfg["max_spread_pct"]):
-        why.append(f"spread {sp_pct:.0f}% of mid > {mode_cfg['max_spread_pct']:.0f}% allowed in this mode")
-    if q.get("bid") is not None and q.get("bid") <= 0:
-        why.append("zero bid — nothing to sell into")
+    sides = _sides(c)
+    for side, q, wing, _ in sides:
+        _, notes = pe.liquidity_gate({"oi": q.get("oi"), "volume": q.get("volume"),
+                                      "spread_pct": q.get("spread_pct")}, cfg)
+        why.extend(side + n for n in notes)
+        sp_pct = _num(q.get("spread_pct"))
+        if sp_pct is not None and sp_pct > float(mode_cfg["max_spread_pct"]):
+            why.append(f"{side}spread {sp_pct:.0f}% of mid > {mode_cfg['max_spread_pct']:.0f}% allowed in this mode")
+        if q.get("bid") is not None and q.get("bid") <= 0:
+            why.append(f"{side}zero bid — nothing to sell into")
+        if wing and (wing.get("oi") or 0) < int(lq["min_oi"]) / 2:
+            why.append(f"{side}long wing open interest {wing.get('oi')} is thin")
     udv = _num(ctx.get("underlying_dollar_volume"))
     if udv is not None and udv < float(lq["min_underlying_dollar_volume"]):
         why.append(f"underlying trades ${udv / 1e6:.1f}M/day, under ${float(lq['min_underlying_dollar_volume']) / 1e6:.0f}M")
-    if c.get("long_quote") and (c["long_quote"].get("oi") or 0) < int(lq["min_oi"]) / 2:
-        why.append(f"long wing open interest {c['long_quote'].get('oi')} is thin")
-    thin = (q.get("bid_size") is not None and q.get("ask_size") is not None
-            and q["bid_size"] < int(lq["thin_size"]) and q["ask_size"] < int(lq["thin_size"]))
-    details = {"spread_pct": sp_pct, "oi": q.get("oi"), "volume": q.get("volume"),
-               "bid_size": q.get("bid_size"), "ask_size": q.get("ask_size"), "thin_size": thin,
+
+    def worst(key, pick):
+        vals = [q.get(key) for _, q, _, _ in sides if q.get(key) is not None]
+        return pick(vals) if vals else None
+    bid_size, ask_size = worst("bid_size", min), worst("ask_size", min)
+    thin = any(q.get("bid_size") is not None and q.get("ask_size") is not None
+               and q["bid_size"] < int(lq["thin_size"]) and q["ask_size"] < int(lq["thin_size"])
+               for _, q, _, _ in sides)
+    details = {"spread_pct": _num(worst("spread_pct", max)), "oi": worst("oi", min), "volume": worst("volume", min),
+               "bid_size": bid_size, "ask_size": ask_size, "thin_size": thin,
                "underlying_dollar_volume": udv}
     return (not why), why, details
 
@@ -502,12 +550,15 @@ def _gate_tail(c: dict, ctx: dict, cfg: dict, mode_cfg: dict) -> tuple[bool, lis
         notes.append(f"the average loss in the worst 5% ({es95:.2f}/share) is {ratio:.1f}× the credit "
                      f"(this mode allows {mode_cfg['max_es95_over_credit']:.0f}×)")
         pts += 100  # hard fail
-    ex = c.get("excursion") or {}
-    gap95 = _num(ex.get("gap_toward_strike_sigma_p95"))
-    k = _num(c.get("k_sigma"))
-    if gap95 is not None and k is not None and gap95 >= k:
-        pts += float(t["gap_reach_penalty_pts"])
-        notes.append(f"one ordinary overnight gap (95th pct {gap95:.2f}σ) reaches this strike ({k:.2f}σ away)")
+    legs = [(c.get("excursion"), c.get("k_sigma"))]
+    if c["legs"] == 4:
+        legs = [(leg.get("excursion"), leg.get("k_sigma")) for _, _, _, leg in _sides(c)]
+    for ex, k in legs:
+        gap95, k = _num((ex or {}).get("gap_toward_strike_sigma_p95")), _num(k)
+        if gap95 is not None and k is not None and gap95 >= k:
+            pts += float(t["gap_reach_penalty_pts"])
+            notes.append(f"one ordinary overnight gap (95th pct {gap95:.2f}σ) reaches this strike ({k:.2f}σ away)")
+            break
     feats = ctx.get("bar_features") or {}
     ra = _num(feats.get("rv5_over_rv20"))
     if ra is not None and ra >= float(t["rv_accel_ratio"]):
@@ -542,6 +593,8 @@ def _probability_block(c: dict, cfg: dict) -> dict:
     and which of them is the headline — in words."""
     p = c.get("probs") or {}
     e = c.get("evidence") or {}
+    if c["legs"] == 4:
+        e = _both_evidence(e, c.get("evidence_call") or {})
     p0_model = _num(p.get("p_expire_worthless_tail_adjusted"))
     if p0_model is None:
         p0_model = _num(p.get("p_expire_worthless"))
@@ -774,7 +827,7 @@ def attach_paths(ranked: list[dict], top_n: int = 10, n_paths: int = 2000) -> li
         try:
             paths = sp.profit_path_stats(c["spot"], c["short_strike"], c.get("sigma_h"), iv_entry,
                                          c["dte"], side, short.get("credit_exec") or c["credit"],
-                                         n_paths=n_paths)
+                                         n_paths=n_paths, sessions=c.get("sessions"))
         except Exception:  # noqa: BLE001
             paths = None
         pb["paths"] = paths
@@ -855,19 +908,26 @@ def explain(top: dict, runner_up: dict | None = None, ctx: dict | None = None) -
                         "forecast and the evidence.",
                 "both": "Both sides are sold (iron condor) because each wing clears the gates on its own "
                         "and the two events are disjoint."}[top["side"]]
+    most = "at most " if top["legs"] == 4 else ""       # _both_evidence: two sides, added
     support = (f"P0 (expires worthless) is {_pct(pb.get('p0_model'))} on the model at the "
                f"{_vol(top.get('sigma_h'))} forecast, {_pct(pb.get('p0_measured'))} on this "
                f"stock's own measured history, and {_pct(pb.get('p0_conservative'))} on the conservative "
                f"bound ({pb.get('conservative_basis')}). Probability of touching the strike first: "
-               f"{_pct(pb.get('p_touch'))} model, {_pct(pb.get('p_touch_measured'))} measured. "
+               f"{most}{_pct(pb.get('p_touch'))} model, {most}{_pct(pb.get('p_touch_measured'))} measured. "
                f"Probability of profit after costs: {_pct(pb.get('p_profit'))}.")
     overpay = (f"The market pays {top.get('credit')} at the bid against a fair value of "
                f"{top.get('fair_at_forecast')} at the forecast volatility — an expected value of "
                f"{top.get('ev_per_contract'):+.0f} per contract after commissions"
                + (", wing bought at the ask" if top["legs"] > 1 else "") + ".")
     lv = (ev_.get("levels") or [{}])[0]
+    where = "a strike this far"
+    if top["legs"] == 4:
+        lv2 = ((top.get("evidence_call") or {}).get("levels") or [{}])[0]
+        lv = {k: min(1.0, lv[k] + lv2[k]) if lv.get(k) is not None and lv2.get(k) is not None else None
+              for k in ("itm_raw", "touch_raw")}
+        where = "one of the two short strikes"
     breach = (f"Over {ev_.get('n', 0)} comparable windows ({ev_.get('n_eff', 0)} independent) this stock "
-              f"finished beyond a strike this far {_pct(lv.get('itm_raw'))} of the time and touched it "
+              f"finished beyond {where} {_pct(lv.get('itm_raw'))} of the time and touched it "
               f"{_pct(lv.get('touch_raw'))}."
               if ev_.get("levels") else "No measurable breach history for this stock at this horizon; the "
                                         "probability rests on the pooled universe calibration.")

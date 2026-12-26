@@ -15,6 +15,7 @@ touches a network.
 """
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
@@ -26,6 +27,23 @@ import korea_lead_engine as kle
 
 KST = ZoneInfo("Asia/Seoul")
 ET = ZoneInfo("America/New_York")
+
+
+# v5.51: these tests inject their own fetchers, so the offline flag has to be
+# off for them, and back as it was for the next file. They used to rely on
+# another test having cleared it, and left it cleared for everyone after.
+_NO_NET = None
+
+
+def setUpModule():
+    global _NO_NET
+    _NO_NET = os.environ.pop("JERRY_NO_NET", None)
+
+
+def tearDownModule():
+    os.environ.pop("JERRY_NO_NET", None)
+    if _NO_NET is not None:
+        os.environ["JERRY_NO_NET"] = _NO_NET
 
 
 # ── fixture builders ────────────────────────────────────────────────────────
@@ -682,6 +700,16 @@ class TestKoreaToday(KoreaLeadCase):
             self.assertTrue(got["series"][name]["ok"], name)
             self.assertEqual(got["series"][name]["session_date"],
                              self.korea[kl.KOREA_SYMBOLS[name]][-1]["date"])
+
+    def test_the_session_is_the_stock_markets_not_the_currencys(self):
+        """The won trades on days Seoul is shut: on Saturday, Dec 26, 2026 the
+        panel named that Saturday as Korea's session."""
+        won = self.korea[kl.KOREA_SYMBOLS["usdkrw"]]
+        later = (datetime.fromisoformat(FIXTURE_END) + timedelta(days=1)).date().isoformat()
+        won.append(dict(won[-1], date=later))
+        got = kl.korea_today()
+        self.assertEqual(later, got["series"]["usdkrw"]["session_date"])
+        self.assertEqual(FIXTURE_END, got["as_of"])
 
     def test_usd_krw_is_marked_out_of_the_model_and_says_why(self):
         got = kl.korea_today()["series"]["usdkrw"]

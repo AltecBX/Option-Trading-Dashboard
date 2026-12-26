@@ -967,7 +967,9 @@ def korea_today(force: bool = False) -> dict:
                                 "freshness":
                                     out["series"][name]["freshness"]["state"],
                                 "bars": len(bars)}
-        if last_date and (newest is None or last_date > newest):
+        # Korea's session is the stock market's (v5.51): the won trades on
+        # days Seoul is shut, and a Saturday was named as the session.
+        if name in SIGNAL_SERIES and last_date and (newest is None or last_date > newest):
             newest = last_date
     out["as_of"] = newest
     fx = out["series"][USDKRW]

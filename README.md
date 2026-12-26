@@ -50,7 +50,7 @@ See `DEPLOY.md` for the full walkthrough. Short version:
 | `strategies.jsx` | 26 strategies + payoff math + reference docs |
 | `tooltips.jsx` | Glossary popovers |
 | `tweaks-panel.jsx` | Theme + layout settings drawer |
-| `data.js` | Mock fallback data |
+| `data.js` | What `/api/ticker` last answered for each symbol, and small date and statistics helpers (no demo prices since v5.51) |
 | `styles.css` | All styles, including mobile-friendly breakpoints |
 | `strat_states.py` | Candle-state engine (1 / 2U / 2D / 3) and calendar bucketing — pure |
 | `gex_engine.py` | Gamma exposure by strike and the Black-Scholes flip profile — pure |
@@ -94,6 +94,7 @@ See `DEPLOY.md` for the full walkthrough. Short version:
 | `UI_FRAME.md` | The permanent frame: what was measured, where things mount and why, and the feature-preservation checklist |
 | `test_ui_frame.js` | Guards for the frame — the page cannot scroll, ten charts at every width, the navigation groups partition the thirty destinations |
 | `test_frame_render.py` | The frame stays inside the viewport with a production-sized news tape — the check that would have caught the track-inflation defect |
+| `test_page_truth.py` | The page shows what the server said or nothing: no made-up quotes, no symbol's numbers under another's name, no saved position that takes the page down (v5.51) |
 | `assets/app-logo.png` | Brand logo |
 
 ## Environment variables (production)

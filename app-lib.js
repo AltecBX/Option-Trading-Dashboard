@@ -240,6 +240,26 @@ const TABS = [{
 //
 // One definition, and the arithmetic is done in UTC on the Eastern Y/M/D so
 // no zone can drag it across a midnight.
+function fridayIsHoliday(f) {
+  // A Friday the NYSE is closed (market_calendar.py's rules; f is a UTC date).
+  const y = f.getUTCFullYear(),
+    m = f.getUTCMonth() + 1,
+    d = f.getUTCDate();
+  if (m === 1 && d === 1) return true;
+  if (m === 6 && (d === 19 || d === 18)) return true; // Juneteenth, or observed from Saturday
+  if (m === 7 && (d === 4 || d === 3)) return true;
+  if (m === 12 && (d === 25 || d === 24)) return true;
+  // Good Friday: two days before Easter Sunday (Gregorian).
+  const a = y % 19,
+    b = Math.floor(y / 100),
+    c = y % 100,
+    h = (19 * a + b - (b >> 2) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+  const l = (32 + 2 * (b % 4) + 2 * (c >> 2) - h - c % 4) % 7;
+  const k = Math.floor((a + 11 * h + 22 * l) / 451),
+    n = h + l - 7 * k + 114;
+  const easter = Date.UTC(y, Math.floor(n / 31) - 1, n % 31 + 1);
+  return f.getTime() === easter - 2 * 864e5;
+}
 function etNextFridayISO(now) {
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -255,14 +275,61 @@ function etNextFridayISO(now) {
     const dow = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(get("weekday"));
     if (dow < 0) return null;
     const hour = parseInt(get("hour"), 10) % 24; // some ICU builds say "24"
-    let add = (5 - dow + 7) % 7;
-    if (add === 0 && hour >= 16) add = 7; // after Friday's close, next week's
-    const base = new Date(Date.UTC(+get("year"), +get("month") - 1, +get("day")));
-    base.setUTCDate(base.getUTCDate() + add);
-    return base.toISOString().slice(0, 10);
+    const today = Date.UTC(+get("year"), +get("month") - 1, +get("day"));
+    // The weekly expiry closing the week `add` days out: Friday, or the
+    // Thursday before a holiday Friday (v5.51: 2027-01-01).
+    const expiry = add => {
+      const f = new Date(today + add * 864e5);
+      return fridayIsHoliday(f) ? f.getTime() - 864e5 : f.getTime();
+    };
+    const add = (5 - dow + 7) % 7;
+    const exp = expiry(add);
+    const over = exp < today || exp === today && hour >= 16; // after the close, next week's
+    return new Date(over ? expiry(add + 7) : exp).toISOString().slice(0, 10);
   } catch (_) {
     return null;
   }
+}
+
+// The weekly expiry `weeks` weeks after the week of a YYYY-MM-DD: the Friday,
+// or the Thursday before a holiday Friday (v5.51). Seven days after such a
+// Thursday is a Thursday with no options on it.
+function weeklyExpiryAfter(iso, weeks) {
+  const day = new Date(iso + "T00:00:00Z");
+  const f = new Date(day.getTime() + (5 - day.getUTCDay() + 7 * weeks) * 864e5);
+  return new Date(f.getTime() - (fridayIsHoliday(f) ? 864e5 : 0)).toISOString().slice(0, 10);
+}
+
+// Today, on New York's calendar — the other half of the day count, and the
+// same shape as etNextFridayISO so the two subtract cleanly.
+function etTodayISO(now) {
+  try {
+    const p = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(now || new Date());
+    const get = t => (p.find(x => x.type === t) || {}).value;
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  } catch (_) {
+    return null;
+  }
+}
+
+// The YYYY-MM-DD a date object shows on this computer. Not toISOString(): that
+// is the day in UTC, which is tomorrow for a Pacific afternoon and yesterday
+// for a New Zealand morning (v5.51).
+function isoDay(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+// Calendar days from today in New York to a YYYY-MM-DD: 0 on the day itself,
+// negative after it, null when there is no date (v5.51). Subtracting the
+// clock instead made tomorrow's earnings "in 2d" until 4pm.
+function daysUntil(iso, now) {
+  const n = (Date.parse(String(iso || "").slice(0, 10) + "T00:00:00Z") - Date.parse(etTodayISO(now) + "T00:00:00Z")) / 864e5;
+  return isNaN(n) ? null : n;
 }
 const TAB_KEY = "jerry_active_tab_v1";
 
@@ -1323,6 +1390,59 @@ function throttleClear() {
   _THROTTLE.tries = 0;
 }
 
+// ── an answer belongs to the question it was asked for (v5.51) ──────────
+//
+// Switch from AAPL to TSLA while AAPL's answer is still on its way, and the
+// late answer was drawn under TSLA's name. Pass what the answer will be
+// about; the function that comes back says, when the answer lands, whether
+// the card still shows what it showed when the request was made:
+//   const still = useStillOn(ticker);
+//   const load = async () => { const d = await …; if (still()) setData(d); };
+// Clearing the old numbers on a switch is the card's own effect.
+function useStillOn(...about) {
+  const key = about.join("|");
+  const now = useRef(key);
+  now.current = key;
+  useEffect(() => () => {
+    now.current = null;
+  }, []); // off the page: nobody is asking
+  return () => now.current === key;
+}
+
+// The body of an answer that worked. A failed one throws with the server's own
+// reason, so it cannot be read as an answer with no rows (v5.51).
+async function okJson(r) {
+  const d = await r.json().catch(() => null);
+  if (r.ok && d && d.ok !== false) return d;
+  throw new Error(d && (d.error || d.reason) || `the dashboard's server answered HTTP ${r.status}`);
+}
+
+// Follows a job on the server until it ends: onEnd(error, result), once. The
+// server keeps jobs in memory, so a restart loses them: "unknown job" was
+// asked for again for ever, under a spinner (v5.51). So was one that never
+// answered; ten failed reads in a row end it.
+function pollJob(ref, ask, ms, onEnd, onProgress) {
+  let failed = 0,
+    over = false;
+  if (ref.current) clearInterval(ref.current);
+  const id = ref.current = setInterval(async () => {
+    let s = null;
+    try {
+      s = await (await ask()).json();
+    } catch (_) {/* counted below */}
+    if (over || ref.current !== id) return;
+    if (s && s.status) {
+      failed = 0;
+      if (s.progress && onProgress) onProgress(s.progress);
+      if (s.status !== "done" && s.status !== "error") return;
+    } else if (!(s && s.error === "unknown job") && ++failed < 10) return;
+    over = true;
+    clearInterval(id);
+    ref.current = null;
+    if (!s || !s.status) onEnd(s && s.error === "unknown job" ? "The app restarted and this run was lost. Start it again." : "The app stopped answering. Start it again.");else onEnd(s.result && s.result.error || (s.status === "error" ? s.error || "the run failed" : null), s.result);
+  }, ms);
+}
+
 // Shared US date format (M-D-YYYY, e.g. 6-19-2026) used app-wide.
 function fmtUSDate(s) {
   if (!s) return "—";
@@ -1332,11 +1452,19 @@ function fmtUSDate(s) {
 }
 Object.assign(window, {
   etNextFridayISO,
+  etTodayISO,
+  isoDay,
+  daysUntil,
+  weeklyExpiryAfter,
+  fridayIsHoliday,
   useState,
   useEffect,
   useMemo,
   useRef,
   skipWhenHidden,
+  useStillOn,
+  okJson,
+  pollJob,
   ACCENT_PRESETS,
   fmt$M,
   fmtPct,

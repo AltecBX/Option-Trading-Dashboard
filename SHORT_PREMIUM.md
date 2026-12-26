@@ -110,7 +110,7 @@ charges, never P0.
 | Terminal distribution for P(ITM) | lognormal at forecast · Student-t(4) · empirical | **lognormal** (ECE 0.6–1.5%; at 1σ claimed 15.9% vs realized 15.5%) | t(4) under-predicts near strikes; empirical over-predicts |
 | Tails | none · fixed fat-tail multiplier · measured table | **measured table** {1.25σ: 1.00, 1.5σ: 1.054, 2σ: 1.345} | lognormal under-predicts beyond 1.5σ (at 2σ: 2.3% claimed vs 3.1% realized) |
 | Touch | continuous reflection · BGK discrete-monitoring shift (β = 0.5826) | **continuous** (ECE 1.2–2.6%) with horizon ratios {5: 0.93, 10: 0.96, 21: 1.01, 42: 1.04} | BGK is for close-monitored barriers; strikes are touched on highs/lows |
-| Horizon-specific vol blends | per-bucket short blends · 60-day long blend · one flat blend | **flat blend** {RV20 .30, EWMA94 .35, PARK20C .35}, horizon enters only via √T | short blends lost at every horizon; the long blend won 2024–26 but lost 2018–21 including 2020 — rejected by the both-halves rule |
+| Horizon-specific vol blends | per-bucket short blends · 60-day long blend · one flat blend | **flat blend** {RV20 .30, EWMA94 .35, PARK20C .35}, horizon enters only via √T, T = sessions left ÷ 252 (v5.51) | short blends lost at every horizon; the long blend won 2024–26 but lost 2018–21 including 2020 — rejected by the both-halves rule |
 | Calibration layer | none · Platt · isotonic · beta | **none applied** — `sp_forward.learning_check` reports whether Platt on the first half improves the second half; a human applies it | no graded live data exists yet (see §8) |
 
 Overlapping windows are not independent trials: `n_eff` counts starts spaced

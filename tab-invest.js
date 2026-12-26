@@ -1046,7 +1046,7 @@ function InvDecisionBar({
   }, value));
   return /*#__PURE__*/React.createElement("div", {
     className: "inv-decision"
-  }, cell("Current price", invPrice(snap && snap.price), "The live share price every number on this page is measured against."), cell("Bear / Base / Bull", f.available ? `${invPrice(f.bear)} / ${invPrice(f.base)} / ${invPrice(f.bull)}` : invNA, "Three defensible values, not an average of methods. The base is the " + "single highest-confidence method that could be built; the bear is " + "the most pessimistic value any valid method produced and the bull " + "the most optimistic, so methods that disagree widen the range " + "instead of being blended into a false middle."), cell("Fair value confidence", f.confidence_level || invNA, INV_CONFIDENCE_TIP + (f.confidence && f.confidence.reason ? `\n\n${f.confidence.reason}` : ""), INV_CONFIDENCE_TONE[f.confidence_level] || ""), cell("Buy zone", invPrice(zone), (f.credit_note || "") + "\n\nThis is the price at which this analysis " + "says the shares are worth owning. It gates everything below it: a " + "put strike above this level is never considered, however rich the " + "premium."), cell("Discount to buy zone", gap == null ? invNA : `${gap >= 0 ? "+" : ""}${gap.toFixed(1)}%`, "How far today's price sits above (positive) or below (negative) the " + "buy zone. Below zero the shares themselves qualify.", gap == null ? "" : gap <= 0 ? "up" : "down"), cell("Expected return", (er || {}).weighted_total_cagr_pct == null ? invNA : `${er.weighted_total_cagr_pct.toFixed(1)}% a year`, "Probability-weighted total return over the scenario horizon, " + "including dividends carried to the horizon as cash at the matching " + "Treasury yield. The weights are assumptions and are shown below.", (er || {}).weighted_total_cagr_pct == null ? "" : er.weighted_total_cagr_pct >= 0 ? "up" : "down"), cell("Preferred structure", comp.preferred || invNA, "Which way of taking this position returned most on IDENTICAL " + "capital, at an identical expiration, on identical scenario prices. " + "Never ranked on return-on-premium or on buying-power reduction — " + "those denominators reward a structure for the money it did not put " + "to work."));
+  }, cell("Current price", invPrice(snap && snap.price), "The live share price every number on this page is measured against."), cell("Bear / Base / Bull", f.available ? `${invPrice(f.bear)} / ${invPrice(f.base)} / ${invPrice(f.bull)}` : invNA, "Three defensible values, not an average of methods. The base is the " + "single highest-confidence method that could be built; the bear is " + "the most pessimistic value any valid method produced and the bull " + "the most optimistic, so methods that disagree widen the range " + "instead of being blended into a false middle."), cell("Fair value confidence", f.confidence_level || invNA, INV_CONFIDENCE_TIP + (f.confidence && f.confidence.reason ? `\n\n${f.confidence.reason}` : ""), INV_CONFIDENCE_TONE[f.confidence_level] || ""), cell("Buy zone", invPrice(zone), (f.credit_note || "") + "\n\nThis is the price at which this analysis " + "says the shares are worth owning. It gates everything below it: a " + "put strike above this level is never considered, however rich the " + "premium."), cell("Price vs buy zone", gap == null ? invNA : `${gap >= 0 ? "+" : ""}${gap.toFixed(1)}%`, "How far today's price sits above (positive) or below (negative) the " + "buy zone. Below zero the shares themselves qualify.", gap == null ? "" : gap <= 0 ? "up" : "down"), cell("Expected return", (er || {}).weighted_total_cagr_pct == null ? invNA : `${er.weighted_total_cagr_pct.toFixed(1)}% a year`, "Probability-weighted total return over the scenario horizon, " + "including dividends carried to the horizon as cash at the matching " + "Treasury yield. The weights are assumptions and are shown below." + ((er || {}).weighted_total_cagr_pct == null && (er || {}).reason ? "\n\nNot available: " + er.reason : ""), (er || {}).weighted_total_cagr_pct == null ? "" : er.weighted_total_cagr_pct >= 0 ? "up" : "down"), cell("Preferred structure", comp.preferred || invNA, "Which way of taking this position returned most on IDENTICAL " + "capital, at an identical expiration, on identical scenario prices. " + "Never ranked on return-on-premium or on buying-power reduction — " + "those denominators reward a structure for the money it did not put " + "to work."));
 }
 
 // ── fair value ────────────────────────────────────────────────────────────
@@ -1231,6 +1231,7 @@ answer.`
     label: "Probability-weighted return",
     value: e.weighted_total_cagr_pct == null ? invNA : `${e.weighted_total_cagr_pct.toFixed(2)}% a year`,
     tone: e.weighted_total_cagr_pct == null ? "" : e.weighted_total_cagr_pct >= 0 ? "up" : "down",
+    reason: e.reason,
     tip: "Terminal wealth across the three scenarios, weighted by the probabilities shown, expressed as a compound annual rate on today's price."
   }), /*#__PURE__*/React.createElement(InvStat, {
     label: "Scenario weights",
@@ -2628,16 +2629,24 @@ function InvCoveredCall({
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(false);
   const [years, setYears] = useState(3);
-  const load = React.useCallback(yrs => {
+  const still = useStillOn(symbol);
+  const load = yrs => {
     if (!symbol) return;
     setBusy(true);
-    apiFetch(`/api/invest/covered_call?symbol=${encodeURIComponent(symbol)}&years=${yrs}`).then(r => r.json()).then(j => setData(j)).catch(e => setData({
-      available: false,
-      reason: String(e.message || e)
-    })).finally(() => setBusy(false));
-  }, [apiFetch, symbol]);
+    apiFetch(`/api/invest/covered_call?symbol=${encodeURIComponent(symbol)}&years=${yrs}`).then(r => r.json()).then(j => {
+      if (still()) setData(j);
+    }).catch(e => {
+      if (still()) setData({
+        available: false,
+        reason: String(e.message || e)
+      });
+    }).finally(() => {
+      if (still()) setBusy(false);
+    });
+  };
   useEffect(() => {
     setData(null);
+    setBusy(false);
   }, [symbol]);
   const d = data || {};
   const rows = d.rows || [];
@@ -3685,6 +3694,9 @@ function InvestTab({
   onOpenTicker
 }) {
   const [sym, setSym] = useState(() => (ticker || "AAPL").toUpperCase());
+  // What is in the box, which is not the company on the page until Enter:
+  // each letter used to load a company of its own (v5.51).
+  const [typed, setTyped] = useState(sym);
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -3699,35 +3711,52 @@ function InvestTab({
     return next;
   });
   useEffect(() => {
-    if (ticker && ticker.toUpperCase() !== sym) setSym(ticker.toUpperCase());
+    if (!ticker) return;
+    setSym(ticker.toUpperCase());
+    setTyped(ticker.toUpperCase());
   }, [ticker]);
-
+  const still = useStillOn(sym, years);
   // useCallback is not among the hooks app-lib publishes on window, so it is
   // reached through React itself — same as app.jsx does.
-  const load = React.useCallback((symbol, yrs, force) => {
-    if (!symbol) return;
+  const load = React.useCallback(force => {
+    if (!sym) return;
     setBusy(true);
     setErr(null);
-    apiFetch(`/api/invest?symbol=${encodeURIComponent(symbol)}&years=${yrs}${force ? "&force=1" : ""}`).then(r => r.json()).then(j => {
+    apiFetch(`/api/invest?symbol=${encodeURIComponent(sym)}&years=${years}${force ? "&force=1" : ""}`).then(r => r.json()).then(j => {
+      if (!still()) return;
       if (j && j.error) {
         setErr(j.error);
         setData(null);
       } else {
         setData(j);
       }
-    }).catch(e => setErr(String(e.message || e))).finally(() => setBusy(false));
-  }, [apiFetch]);
+    }).catch(e => {
+      if (still()) setErr(String(e.message || e));
+    }).finally(() => {
+      if (still()) setBusy(false);
+    });
+  }, [apiFetch, sym, years]);
+  // Enter or Refresh: the company in the box if it is a new one, else this
+  // one's figures again.
+  const go = () => {
+    if (typed && typed !== sym) setSym(typed);else load(true);
+  };
+
+  // One company's figures never stand under another's name.
   useEffect(() => {
-    load(sym, years, false);
-  }, [sym, years, load]);
+    setData(null);
+  }, [sym]);
+  useEffect(() => {
+    load(false);
+  }, [load]);
 
   // The peer group builds in a background thread on a cold cache, so one
   // quiet re-read fills it in rather than leaving "building…" on screen.
   useEffect(() => {
     if (!data || (data.peers || {}).status !== "building") return undefined;
-    const t = setTimeout(() => load(sym, years, false), 6000);
+    const t = setTimeout(() => load(false), 6000);
     return () => clearTimeout(t);
-  }, [data, sym, years, load]);
+  }, [data, load]);
   const d = data || {};
   const prov = d.provenance || {};
   const v = d.verdict || {};
@@ -3756,26 +3785,26 @@ function InvestTab({
     className: "inv-ctrl"
   }, /*#__PURE__*/React.createElement("input", {
     className: "inv-sym",
-    value: sym,
+    value: typed,
     maxLength: 8,
-    onChange: e => setSym(
+    onChange: e => setTyped(
     // Hyphens belong here. The SEC writes a class share as
     // BRK-B, and stripping the hyphen turned every lookup of
     // one into a search for a ticker that does not exist.
     e.target.value.toUpperCase().replace(/[^A-Z.\-]/g, "")),
     onKeyDown: e => {
-      if (e.key === "Enter") load(sym, years, true);
+      if (e.key === "Enter") go();
     },
     title: "Type a ticker and press Enter. Follows the dashboard's selected ticker automatically.",
     "aria-label": "Ticker"
   }), /*#__PURE__*/React.createElement("button", {
     className: "btn",
-    onClick: () => load(sym, years, true),
+    onClick: go,
     disabled: busy,
     title: "Re-read the filings, the quote, the peer group and the Treasury curve now."
   }, busy ? "Loading…" : "Refresh"), onOpenTicker && /*#__PURE__*/React.createElement("button", {
     className: "btn ghost",
-    onClick: () => onOpenTicker(sym),
+    onClick: () => onOpenTicker(typed || sym),
     title: "Open this ticker on the Trade tab."
   }, "Trade tab \u2192"))), err && /*#__PURE__*/React.createElement("div", {
     className: "card-error"

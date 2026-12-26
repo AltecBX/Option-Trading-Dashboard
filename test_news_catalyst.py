@@ -10,10 +10,15 @@ rules that keep it from lying are the whole point:
   * two days old at most
 """
 
+import os
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
-import news_catalyst as nc
+os.environ.setdefault("JERRY_NO_NET", "1")
+
+import news  # noqa: E402
+import news_catalyst as nc  # noqa: E402
 
 NOW = datetime(2026, 8, 17, 13, 0, tzinfo=timezone.utc)
 
@@ -102,6 +107,44 @@ class TestFeedSelection(unittest.TestCase):
         ), "Reddit Inc", now=NOW, max_age_hours=96)
         self.assertEqual(stretched["kind"], "INDEX ADD")
 
+    def test_the_company_being_replaced_is_leaving_the_index(self):
+        # Both sides stand in one headline. The one on its way out was tagged
+        # INDEX ADD, the opposite trade (v5.51).
+        t = ("Palantir, Dell and Erie Indemnity set to join S&P 500, replacing "
+             "American Airlines, Etsy and Bio-Rad")
+        for sym, name, kind in (("PLTR", "Palantir Technologies Inc.", "INDEX ADD"),
+                                ("ERIE", "Erie Indemnity Company", "INDEX ADD"),
+                                ("AAL", "American Airlines Group Inc.", "INDEX DROP"),
+                                ("ETSY", "Etsy, Inc.", "INDEX DROP")):
+            self.assertEqual(nc.catalyst_from_news(sym, feed(item(t)), name, now=NOW)["kind"], kind, sym)
+        t = "Intel to be removed from Dow Jones, replaced by Nvidia"
+        for sym, name, kind in (("INTC", "Intel Corporation", "INDEX DROP"),
+                                ("NVDA", "NVIDIA Corporation", "INDEX ADD")):
+            self.assertEqual(nc.catalyst_from_news(sym, feed(item(t)), name, now=NOW)["kind"], kind, sym)
+
+    def test_each_company_gets_the_verb_that_follows_it(self):
+        t = "Etsy removed from S&P 500 as Palantir joins S&P 500"
+        for sym, name, kind in (("PLTR", "Palantir Technologies Inc.", "INDEX ADD"),
+                                ("ETSY", "Etsy, Inc.", "INDEX DROP")):
+            self.assertEqual(nc.catalyst_from_news(sym, feed(item(t)), name, now=NOW)["kind"], kind, sym)
+
+    def test_an_ordinary_word_is_not_a_ticker(self):
+        for sym, name, title in (
+                ("ON", "ON Semiconductor Corporation", "Robinhood set to join S&P 500 on September 22"),
+                ("NOW", "ServiceNow, Inc.", "Why Super Micro is falling now: Hindenburg short report"),
+                ("AI", "C3.ai, Inc.", "AI darling Palantir set to join S&P 500"),
+                ("S", "SentinelOne, Inc.", "Robinhood set to join S&P 500"),
+                ("AAL", "American Airlines Group Inc.", "American Express set to join S&P 500"),
+                ("INTC", "Intel Corporation", "Intelligence firm Palantir set to join S&P 500")):
+            self.assertIsNone(nc.catalyst_from_news(sym, feed(item(title)), name, now=NOW), sym)
+
+    def test_and_the_ticker_itself_still_is(self):
+        for sym, title in (("ON", "ON set to join Nasdaq 100"), ("F", "Ford (F) set to join Dow Jones"),
+                           ("T", "AT&T (NYSE: T) set to join Dow Jones"), ("AI", "C3.ai $AI added to Russell 1000")):
+            self.assertIsNotNone(nc.catalyst_from_news(sym, feed(item(title)), None, now=NOW), sym)
+        self.assertIsNotNone(nc.catalyst_from_news("BA", feed(
+            item("Boeing removed from Dow Jones")), "The Boeing Company", now=NOW))
+
     def test_undated_and_future_stories_are_dropped(self):
         self.assertIsNone(nc.catalyst_from_news("ACME", feed(
             {"title": "Hindenburg Research publishes report on ACME Corp",
@@ -113,6 +156,25 @@ class TestFeedSelection(unittest.TestCase):
     def test_an_empty_or_broken_feed_is_silent(self):
         for f in ({}, {"items": []}, {"items": [{"title": ""}]}, None):
             self.assertIsNone(nc.catalyst_from_news("ACME", f, "ACME Corp", now=NOW))
+
+
+class TestTheTickerFeed(unittest.TestCase):
+    """The Google News half of a ticker's feed asked whether the headline
+    CONTAINS the ticker: "t" is in nearly every one (v5.51)."""
+    TITLES = ("Best dividend stock to buy this week", "Why Ford shares jumped", "Tesla deliveries beat",
+              "Gold hits record", "AT&T raises its outlook", "Boeing wins a new order")
+
+    def _kept(self, symbol, name):
+        rows = [{"title": t, "source": "Some Blog"} for t in self.TITLES]
+        with mock.patch.object(news, "_gnews_fetch", lambda q: [dict(r) for r in rows]):
+            return {r["title"] for r in news._google_news(symbol, name)}  # noqa: SLF001
+
+    def test_only_stories_about_the_company_stay(self):
+        self.assertEqual(self._kept("T", "AT&T Inc."), {"AT&T raises its outlook"})
+        self.assertEqual(self._kept("F", "Ford Motor Company"), {"Why Ford shares jumped"})
+        self.assertEqual(self._kept("BA", "The Boeing Company"), {"Boeing wins a new order"})
+        self.assertEqual(self._kept("C", "Citigroup Inc."), set())
+        self.assertEqual(self._kept("BBY", "Best Buy Co., Inc."), set())
 
 
 if __name__ == "__main__":

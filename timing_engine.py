@@ -102,6 +102,12 @@ def _now_et() -> datetime:
     return datetime.now(_ET) if _ET else datetime.utcnow()
 
 
+def _et_time(day: str, hh: int, mm: int) -> datetime:
+    """A New York time on `day`, winter or summer (v5.51: it was a fixed
+    UTC-4, an hour early from November to March)."""
+    return datetime.fromisoformat(day[:10]).replace(hour=hh, minute=mm, tzinfo=_ET)
+
+
 # ── §35 Config: thresholds.json (repo defaults + data-dir overlay) ──────────
 
 def _deep_merge(base: dict, over: dict) -> dict:
@@ -309,7 +315,7 @@ def _clock_blocked(cfg: dict) -> str | None:
 
 def _todays_events(now: datetime, cfg: dict) -> list[dict]:
     """CPI (8:30 ET) / FOMC (14:00 ET) from treasury.MACRO_SCHEDULE plus the
-    jobs report (first Friday, 8:30 ET). Sourced from the repo's maintained
+    jobs report (BLS dates, 8:30 ET). Sourced from the repo's maintained
     calendar — never invented (Amendment F)."""
     out = []
     d = now.date()
@@ -322,10 +328,12 @@ def _todays_events(now: datetime, cfg: dict) -> list[dict]:
             out.append({"kind": "fomc", "at_et": "14:00"})
     except Exception:
         pass
-    first_fri = date(d.year, d.month, 1)
-    first_fri += timedelta(days=(4 - first_fri.weekday()) % 7)
-    if d == first_fri:
-        out.append({"kind": "jobs", "at_et": "08:30"})
+    try:
+        from treasury import next_jobs_report
+        if next_jobs_report(d)[0] == d:
+            out.append({"kind": "jobs", "at_et": "08:30"})
+    except Exception:
+        pass
     return out
 
 
@@ -590,6 +598,7 @@ def simulate(snap: dict, cfg: dict, seed: int) -> dict:
             "expected_time_to_better_min": exp_time_to_better,
             "wait_edge": wait_edge, "capture_mean": float(capture.mean()),
             "died_frac": float(died.mean()),
+            "expected_loss": float(intrinsic_T.mean()),     # what the short leg pays out at the close
             "risk_headroom_dollars": headroom,
             "mc_se": mc_se, "paths": n_paths, "steps": M,
             "sigma_used": sig,
@@ -1471,7 +1480,7 @@ def _evaluate_uncached(symbol, strike, kind, expiry, contracts, cfg, cfg_hash) -
                   "seed": seed, "paths": sim["paths"],
                   "snapshot_ids": None, "inputs": snap},
         "_sim": {k: sim[k] for k in ("p_touch", "p_itm", "expected_extra",
-                                     "wait_edge")},
+                                     "wait_edge", "expected_loss")},
     }
     return state
 
@@ -1560,15 +1569,15 @@ def _final_hour(spot, strike, kind, bid, mid, mins, rp_now, sim, cfg) -> dict | 
         return None
     cost_to_close = round((mid if mid is not None else bid) or 0.0, 2)
     remaining = cost_to_close
-    sign = 1.0 if kind == "call" else -1.0
-    dist_pct = sign * (strike - spot) / spot * 100.0
-    exp_loss = sim["p_itm"] * max(spot * abs(dist_pct) / 100.0, 0.0)
-    risk_per_penny = (exp_loss / remaining) if remaining > 0.01 else float("inf")
+    # The mean payout over the simulated closes (v5.51). A fairly priced option
+    # scores about 1: the threshold asks for half as much risk again.
+    risk_per_penny = (sim["expected_loss"] / remaining
+                      if remaining > 0.01 and sim.get("expected_loss") is not None else float("inf"))
     near = abs(strike - spot) / spot * 100.0 <= float(fc.get("strike_near_pct", 1.0))
     recommend = None
     if remaining <= float(fc.get("pennies_max_cost", 0.05)) and near:
-        recommend = "BUY TO CLOSE FOR PENNIES — risk per remaining penny exceeds threshold"
-    elif risk_per_penny > float(fc.get("risk_per_penny_threshold", 1.5)) and remaining > 0:
+        recommend = "BUY TO CLOSE FOR PENNIES — the strike is close and almost nothing is left to earn"
+    elif float(fc.get("risk_per_penny_threshold", 1.5)) < risk_per_penny < float("inf"):
         recommend = "BUY TO CLOSE — expected loss per dollar of remaining premium is above your threshold"
     elif remaining <= 0.01:
         recommend = "carry — nothing meaningful left to buy back"
@@ -1645,8 +1654,9 @@ def manage_position(pos: dict) -> dict:
                 and cost_now >= entry_credit * float(mc.get("tripwire_credit_mult", 2.0)))
     remaining = cost_now or 0.0
     captured = max(entry_credit - remaining, 0.0)
-    risk_per_dollar = ((p_itm * state["model"]["inputs"]["spot"] * abs(dist_pct) / 100.0)
-                       / remaining) if remaining > 0.02 else None
+    # Only when the simulated closes reach the expiry (400 minutes at most).
+    risk_per_dollar = (state["_sim"]["expected_loss"] / remaining
+                       if remaining > 0.02 and state["risk"]["minutes_remaining"] <= 400 else None)
     if spot_beyond:
         mstate = "BREACHED"
     elif tripwire:
@@ -2048,7 +2058,7 @@ def replay_day(day: str, trades: list | None = None) -> dict:
         beyond_mins = sum(1 for _, c in closes if sign * (c - strike) >= 0)
         # 1:00 PM ET snapshot for the portfolio case study.
         try:
-            one_pm = datetime.fromisoformat(f"{day}T13:00:00-04:00").timestamp() * 1000
+            one_pm = _et_time(day, 13, 0).timestamp() * 1000
             at1 = next((c for ts, c in reversed(closes) if ts <= one_pm), None)
             spots_1pm[sym] = at1
         except Exception:
@@ -2068,11 +2078,10 @@ def replay_day(day: str, trades: list | None = None) -> dict:
             # MODELED premium path anchored to the user's own fill.
             try:
                 fh, fm = int(fill_hhmm[:2]), int(fill_hhmm[3:5])
-                fill_dt = datetime.fromisoformat(f"{day}T{fh:02d}:{fm:02d}:00-04:00")
+                fill_dt = _et_time(day, fh, fm)
                 fill_ms = fill_dt.timestamp() * 1000
                 spot_fill = next((c for ts, c in closes if ts >= fill_ms), closes[0][1])
-                mins_fill = minutes_to_close(fill_dt.astimezone(_ET) if _ET else fill_dt,
-                                             date.fromisoformat(day), cfg)
+                mins_fill = minutes_to_close(fill_dt, date.fromisoformat(day), cfg)
                 iv_fill = implied_vol_intraday(credit, spot_fill, strike, mins_fill, kind)
                 if iv_fill:
                     peak = {"premium": None, "ts": None}
@@ -2128,7 +2137,7 @@ def replay_day(day: str, trades: list | None = None) -> dict:
                                       "unavailable (nothing is invented)"}
         # Final-hour case study (§33): the state at 3:30 PM ET.
         try:
-            t330 = datetime.fromisoformat(f"{day}T15:30:00-04:00").timestamp() * 1000
+            t330 = _et_time(day, 15, 30).timestamp() * 1000
             spot_330 = next((c for ts, c in reversed(closes) if ts <= t330), None)
             if spot_330 is not None:
                 dist_pct = abs(strike - spot_330) / spot_330 * 100.0
@@ -2164,7 +2173,7 @@ def replay_day(day: str, trades: list | None = None) -> dict:
                          "mixed directions at 1pm — dispersion day"),
                 "layer": "MEASURED (real minute bars)"}
     result = {"day": day, "trades": out_trades, "portfolio_1pm": port,
-              "model_version": MODEL_VERSION,
+              "model_version": MODEL_VERSION, "clock": "New York",
               "honesty": ("Underlying facts are measured from real minute bars. "
                           "Premium values are modeled (flat IV from your fill) "
                           "because no option tape existed — the spec forbids "
@@ -2183,7 +2192,10 @@ def cached_replay(day: str) -> dict | None:
     try:
         p = _timing_dir() / f"replay_{day}.json"
         if p.exists():
-            return json.loads(p.read_text())
+            out = json.loads(p.read_text())
+            # Saved before v5.51 on a winter day: its times are an hour early.
+            if out.get("clock") or _et_time(day, 12, 0).utcoffset() in (None, timedelta(hours=-4)):
+                return out
     except Exception:
         pass
     return None

@@ -212,15 +212,15 @@ class FundActivity(unittest.TestCase):
 
 
 class NewFilings(unittest.TestCase):
-    ROWS = [{"form": "SC 13D", "manager": "Elliott", "filed": "2026-09-02", "cik": 1},
-            {"form": "SC 13G", "manager": "Passive Co", "filed": "2026-09-02", "cik": 2},
+    ROWS = [{"form": "SCHEDULE 13D", "manager": "Elliott", "issuer": "ACME", "filed": "2026-09-02", "cik": 1},
+            {"form": "SCHEDULE 13G", "manager": "Passive Co", "filed": "2026-09-02", "cik": 2},
             {"form": "13F-HR/A", "manager": "Restater", "filed": "2026-09-03", "cik": 3},
             {"form": "13F-NT", "manager": "Mover", "filed": "2026-09-03", "cik": 4},
             {"form": "SC 13D", "manager": "Old News", "filed": "2026-08-01", "cik": 5}]
 
     def test_a_13d_is_an_event_and_a_13g_is_not(self):
         got = R.new_filings({"new_filings": self.ROWS}, "2026-08-31")
-        self.assertEqual([r["manager"] for r in got["events"]], ["Elliott"])
+        self.assertEqual([(r["manager"], r["issuer"]) for r in got["events"]], [("Elliott", "ACME")])
         self.assertNotIn("Passive Co", str(got))
 
     def test_an_amendment_to_a_holdings_report_is_listed(self):

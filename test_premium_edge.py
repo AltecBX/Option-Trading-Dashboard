@@ -385,6 +385,20 @@ class TestScoreAndSignal(unittest.TestCase):
         notes = " ".join(b["note"] for b in out["breakdown"])
         self.assertIn("9 days of own-history", notes)
 
+    def test_without_history_the_ratio_carries_the_z_scores_weight(self):
+        """v5.51: the breakdown said so, but the configured ratio weight won, so
+        22 of the points were simply lost and a perfect new name read 64."""
+        c = cfg()
+        w = c["score_weights"]
+        young = {"vrp_ratio": 1.5, "hist": {"status": "insufficient_history", "n": 20, "min_required": 60}}
+        row = pe.edge_score(young, c)["breakdown"][0]
+        self.assertEqual(("vrp_ratio", w["vrp_z"] + w["vrp_ratio"]), (row["factor"], row["max"]))
+        self.assertEqual(row["max"], row["pts"], "1.5 times is full marks")
+        self.assertIn("carrying the Z-score's weight too", row["note"])
+        old = pe.edge_score({**young, "hist": {"status": "ok", "n": 80, "z": 2.5, "percentile": 50}}, c)
+        self.assertEqual({"vrp_z": w["vrp_z"], "vrp_ratio": w["vrp_ratio"]},
+                         {b["factor"]: b["max"] for b in old["breakdown"][:2]})
+
     def test_danger_and_event_penalties_reduce_score(self):
         base = {"vrp_ratio": 1.4, "hist": {"status": "ok", "n": 120, "z": 2.0, "percentile": 95},
                 "best_ev_per_tail": 0.4, "liquidity_ok": True, "expected_moves_out": 1.3,

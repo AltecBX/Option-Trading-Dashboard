@@ -160,7 +160,7 @@ class TheDiff(Base):
         ch = rec["change"]
         self.assertEqual(len(ch["new"]), 13)
         self.assertEqual(len(ch["exited"]), 0)
-        self.assertEqual(rec["concentration"]["n"], 15)
+        self.assertEqual(rec["concentration"]["n"], 14, "Howard Hughes is one position on two lines")
         self.assertEqual(rec["top"][0]["issuer"], "UBER TECHNOLOGIES INC")
 
     def test_sectors_use_the_normaliser_and_report_unmapped(self):
@@ -356,7 +356,114 @@ class Snapshot(Base):
         self.assertFalse(out["ok"])
 
 
+def _table(*rows) -> bytes:
+    """A 13F information table: (issuer, cusip, value, shares) per line."""
+    return ("<informationTable>" + "".join(
+        f"<infoTable><nameOfIssuer>{i}</nameOfIssuer><titleOfClass>COM</titleOfClass><cusip>{c}</cusip>"
+        f"<value>{v}</value><shrsOrPrnAmt><sshPrnamt>{n}</sshPrnamt><sshPrnamtType>SH</sshPrnamtType>"
+        f"</shrsOrPrnAmt></infoTable>" for i, c, v, n in rows) + "</informationTable>").encode()
+
+
+class OnePositionPerStock(Base):
+    """A filer may put one stock on many lines: Berkshire's report has 89
+    lines for about 30 stocks (v5.51)."""
+
+    def _book(self, now, before):
+        self.edgar.docs[S.EDGAR_DOC.format(cik=NEW, acc=ACC_Q2.replace("-", ""), doc="infotable.xml")] = _table(*now)
+        self.edgar.docs[S.EDGAR_DOC.format(cik=NEW, acc=ACC_Q1.replace("-", ""), doc="infotable.xml")] = _table(*before)
+        entry = W.registry()["managers"][0]
+        return W._build(entry, {"A" * 9: "AAPL", "B" * 9: "AXP", "G" * 9: "GOOGL"})  # noqa: SLF001
+
+    def test_a_stock_on_twelve_lines_is_one_row_of_the_ten_largest(self):
+        lines = [("APPLE INC", "A" * 9, 100, 10)] * 12 + [("AMERICAN EXPRESS", "B" * 9, 90, 9)]
+        rec = self._book(lines, lines)
+        self.assertEqual([(t["symbol"], t["value"]) for t in rec["top"]], [("AAPL", 1200.0), ("AXP", 90.0)])
+        self.assertAlmostEqual(rec["top"][0]["weight"], 1200 / 1290 * 100)
+        self.assertEqual(rec["concentration"]["top10_weight"], 100.0)
+        self.assertEqual(rec["holdings"]["n"], 13, "the filing's own line count is kept")
+
+    def test_a_stock_sold_out_of_still_has_its_ticker(self):
+        rec = self._book([("APPLE INC", "A" * 9, 100, 10)],
+                         [("APPLE INC", "A" * 9, 100, 10), ("ALPHABET INC", "G" * 9, 50, 5)])
+        self.assertEqual([r["symbol"] for r in rec["change"]["exited"]], ["GOOGL"])
+
+
+class TheSweep(Base):
+    """What the daily index says, checked against the filing itself (v5.51)."""
+    FRIDAY = S.EDGAR_DAILY.format(year=2026, q=3, ymd="20260904")
+
+    def _filing(self, form, accession, issuer=None, cik=OLD):
+        self.edgar.docs.setdefault(self.FRIDAY, b"")
+        self.edgar.docs[self.FRIDAY] += (
+            f"{form}     PERSHING SQUARE CAPITAL MANAGEMENT, L.P.            {cik}     20260904    "
+            f"edgar/data/{cik}/{accession}.txt\n").encode()
+        if issuer:
+            acc = accession.replace("-", "")
+            raw = (FX / "schedule_13d_a_sample.xml").read_bytes().replace(b"0000077543", issuer.encode())
+            self.edgar.docs[S.EDGAR_FOLDER.format(cik=cik, acc=acc)] = _folder(["primary_doc.xml"])
+            self.edgar.docs[S.EDGAR_DOC.format(cik=cik, acc=acc, doc="primary_doc.xml")] = raw
+
+    def _sweep(self):
+        return W._sweep_new_filings(W.registry())  # noqa: SLF001
+
+    def test_a_13d_carries_the_company_it_is_about(self):
+        # The index row names the filer, so the push read "Pershing Square
+        # filed a 13D on Pershing Square Capital Management, L.P."
+        self._filing("SCHEDULE 13D", "0001336528-26-000001", issuer="0000077543")
+        row = self._sweep()[0]
+        self.assertEqual((row["manager"], row["issuer"], row["percent"]),
+                         ("Pershing Square", "Tutor Perini Corporation", 8.2))
+
+    def test_a_filing_about_the_manager_is_not_one_by_the_manager(self):
+        self._filing("SCHEDULE 13G/A", "0000102909-26-000001", issuer=f"{OLD:010d}")
+        self.assertEqual(self._sweep(), [])
+
+    def test_a_filing_that_cannot_be_read_yet_is_listed_without_a_company(self):
+        self._filing("SCHEDULE 13D", "0001336528-26-000002")
+        self.assertIsNone(self._sweep()[0]["issuer"])
+
+    def test_one_filing_under_two_of_its_names_is_one_row(self):
+        self._filing("SCHEDULE 13D", "0001336528-26-000003", issuer="0000077543")
+        self._filing("SCHEDULE 13D", "0001336528-26-000003", issuer="0000077543")
+        self.assertEqual(len(self._sweep()), 1)
+
+    def test_the_card_does_not_list_what_others_filed_about_the_manager(self):
+        doc = S.EDGAR_DOC.format(cik=NEW, acc="000000000026000009", doc="primary_doc.xml")
+        self.edgar.docs[doc] = self.edgar.docs[doc].replace(b"0000077543", f"{NEW:010d}".encode())
+        self.assertEqual(W.fund("pershing")["events"], [])
+
+
 class Budget(Base):
+    def test_a_table_that_did_not_download_is_not_an_empty_book(self):
+        # One 429 on the holdings table used to be kept for ever as a fund
+        # that had sold everything (v5.51).
+        url = S.EDGAR_DOC.format(cik=NEW, acc=ACC_Q2.replace("-", ""), doc="infotable.xml")
+        table = self.edgar.docs.pop(url)
+        rec = W.fund("pershing")
+        self.assertNotEqual((rec["holdings"] or {}).get("as_of"), "2026-06-30")
+        self.assertFalse(any("exited" in k and v for k, v in (rec["change"] or {}).items()))
+        self.assertTrue(any("could not be read" in n or "could not be downloaded" in n for n in rec["notes"]),
+                        rec["notes"])
+        self.edgar.docs[url] = table                    # the SEC answers again
+        W._STATE["records"].clear()  # noqa: SLF001
+        self.assertEqual(W.fund("pershing")["holdings"]["n"], 15)
+
+    def test_an_empty_book_kept_by_mistake_is_read_again(self):
+        W.fund("pershing")
+        p = S._cache_path(f"13f:{NEW}:{ACC_Q2}")  # noqa: SLF001
+        rec = json.loads(p.read_text())
+        self.assertGreater(rec["parsed"]["primary"]["entries"], 0)
+        rec["parsed"]["positions"] = []                 # what the fault left behind
+        p.write_text(json.dumps(rec))
+        self.assertEqual(len(S.fetch_13f(NEW, ACC_Q2)["positions"]), 15)
+
+    def test_a_report_that_really_lists_nothing_is_kept(self):
+        # A notice has no table, and its empty list is the right answer.
+        W.fund("pershing")
+        n = len(self.edgar.calls)
+        self.assertEqual(S.fetch_13f(OLD, ACC_NT)["positions"], [])
+        self.assertEqual(len(self.edgar.calls), n, "not asked for again")
+
     def test_a_filing_is_fetched_once_and_kept(self):
         W.fund("pershing")
         n1 = sum(1 for u in self.edgar.calls if "infotable.xml" in u)

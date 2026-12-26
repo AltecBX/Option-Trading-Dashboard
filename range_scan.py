@@ -25,7 +25,7 @@ from __future__ import annotations
 import gc
 import threading
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 try:
@@ -36,6 +36,7 @@ except Exception:
     _OK = False
 
 import analyst_board
+import market_calendar as _mktcal
 
 CHUNK = 60
 MIN_WEEKS = 8          # skip names with fewer complete weeks than this
@@ -79,8 +80,9 @@ def _symbol_row(sub: "pd.DataFrame", sym: str, weeks: int,
     """Range-location metrics for one symbol from its daily OHLC frame.
 
     Mirrors load_weekly_data's weekly grouping: first/last trading day of
-    each Mon–Fri week are the anchors; a week is complete only when its
-    last traded day is strictly before today.
+    each Mon–Fri week are the anchors; a week is complete only once its last
+    session is behind us (v5.51: its last BAR was asked, and before the open
+    that is yesterday's, so the running week was filed as a finished one).
     """
     sub = sub.dropna(subset=["Open", "High", "Low", "Close"])
     if len(sub) < MIN_WEEKS * 4:
@@ -92,12 +94,12 @@ def _symbol_row(sub: "pd.DataFrame", sym: str, weeks: int,
         pass
     sub = sub.copy()
     sub.index = idx
-    sub["week_start"] = sub.index - pd.to_timedelta(sub.index.weekday, unit="D")
+    sub["week_start"] = sub.index - pd.to_timedelta(sub.index.day_of_week, unit="D")
     today = _et_today()
 
     complete, current_grp, prev_last_close = [], None, None
     for ws, grp in sub.groupby("week_start"):
-        if grp.index[-1].date() < today:
+        if _mktcal.week_finished(grp.index[-1].date(), today):
             complete.append((ws, grp, prev_last_close))
         else:
             current_grp = (grp, prev_last_close)
@@ -120,8 +122,8 @@ def _symbol_row(sub: "pd.DataFrame", sym: str, weeks: int,
             continue
         lows.append((float(grp["Low"].min()) / baseline - 1) * 100)
         highs.append((float(grp["High"].max()) / baseline - 1) * 100)
-        low_days.append(int(grp["Low"].idxmin().dayofweek))
-        high_days.append(int(grp["High"].idxmax().dayofweek))
+        low_days.append(int(grp["Low"].idxmin().day_of_week))
+        high_days.append(int(grp["High"].idxmax().day_of_week))
     if len(lows) < MIN_WEEKS:
         return None
 

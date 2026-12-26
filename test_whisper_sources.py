@@ -237,6 +237,28 @@ class TestManualAndPIT(Base):
         # A DIFFERENT event never sees this entry.
         self.assertEqual(ws.manual_for_event("AMD", "2027-02-02"), [])
 
+    def test_an_entry_follows_its_report_when_the_date_moves(self):
+        # One day's move and the user's own number was gone (v5.51).
+        self.pin_clock("2027-02-01T12:00:00Z")
+        ws.add_manual("NVDA", "desk", eps=1.5, next_earnings="2027-02-24")
+        for day, n in (("2027-02-24", 1), ("2027-02-25", 1), ("2027-03-03", 1), ("2027-05-26", 0)):
+            self.assertEqual(len(ws.manual_for_event("NVDA", day)), n, day)
+
+    def test_an_entry_made_with_no_date_known_is_for_one_report_only(self):
+        # It joined every report after it, a year of them (v5.51).
+        self.pin_clock("2026-09-20T12:00:00Z")
+        ws.add_manual("MU", "desk", eps=2.10, next_earnings=None)
+        for day, n in (("2026-09-24", 1), ("2026-11-10", 1), ("2026-12-17", 0), ("2027-03-18", 0)):
+            self.assertEqual(len(ws.manual_for_event("MU", day)), n, day)
+
+    def test_with_no_date_known_now_a_past_report_s_entry_stays_away(self):
+        self.pin_clock("2026-09-20T12:00:00Z")
+        ws.add_manual("MU", "desk", eps=2.10, next_earnings="2026-09-24")
+        ws.add_manual("MU", "desk", eps=2.20, next_earnings=None)
+        self.assertEqual(len(ws.manual_for_event("MU", None)), 2)
+        self.pin_clock("2026-12-20T12:00:00Z")
+        self.assertEqual(ws.manual_for_event("MU", None), [])
+
     def test_manual_requires_source_and_value(self):
         self.assertFalse(ws.add_manual("AMD", "", eps=1.7)["ok"])
         self.assertFalse(ws.add_manual("AMD", "somewhere")["ok"])

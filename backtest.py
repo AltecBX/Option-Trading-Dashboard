@@ -35,7 +35,7 @@ import re
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # ── module wiring (options_dashboard.configure() fills these) ───────────────
@@ -818,7 +818,7 @@ def run_backtest(rules: dict, progress_cb=None) -> dict:
             "Commission: max(user setting, $0.65/contract)",
         ] if is_option else []) + [
             f"Stock slippage: {int(slip * 10000)} bps + price-bucket half-spread",
-            "Fills at the NEXT bar's open (no look-ahead)",
+            "Fills at the NEXT bar's open (no look-ahead); a stop the market opens past fills at that open",
         ],
     }
     if is_option:
@@ -873,6 +873,10 @@ def _simulate_daily_trade(rules, sym, bars, ctx, i, slip, commission,
     if same_day:
         horizon = 0
     best = trade["entry_px"]   # trailing-stop watermark (premium-space for options)
+    # An option's days are calendar days (v5.51: they were counted in bars, so
+    # 30 days' premium bought 30 sessions, six weeks).
+    expires = date.fromisoformat(trade["entry_date"]) + timedelta(days=trade["option"]["dte"]) if is_option else None
+    at_expiry = False
 
     for k in range(i + 1, min(len(bars), i + 2 + horizon)):
         b = bars[k]
@@ -881,30 +885,38 @@ def _simulate_daily_trade(rules, sym, bars, ctx, i, slip, commission,
             # Model the option's value from the underlying's OHLC each day.
             vol = _realized_vol(ctx.closes, max(0, k - 1), 20)
             iv = (vol or 0.3) * 1.1
-            dte_left = max(0, trade["option"]["dte"] - held_days)
+            dte_left = max(0, (expires - date.fromisoformat(b["date"][:10])).days)
+            if k + 1 < len(bars) and bars[k + 1]["date"][:10] > expires.isoformat():
+                dte_left = 0           # its last session
+            at_expiry = dte_left == 0
             o = trade["option"]
             px_at = lambda spot: _bs_price(spot, o["strike"], dte_left / 365.0, iv, o["right"]) or 0.0
             hi_px, lo_px = px_at(b["high"]), px_at(b["low"])
             if o["right"] == "put":
                 hi_px, lo_px = lo_px, hi_px    # put value peaks at the LOW
-            close_px = px_at(b["close"])
+            open_px, close_px = px_at(b["open"]), px_at(b["close"])
             entry_ref = trade["entry_px"]
         else:
-            hi_px, lo_px, close_px = b["high"], b["low"], b["close"]
+            open_px, hi_px, lo_px, close_px = b["open"], b["high"], b["low"], b["close"]
             entry_ref = trade["entry_px"]
 
         # Conservative intra-bar ordering everywhere below: when both the stop
         # and the target sit inside the same bar, assume the STOP hit first.
+        # A bar that opens past the stop it came in with fills at the open
+        # (v5.51), so that is checked before today's high or low moves a trail.
         exit_spread = _est_spread_pct(b["close"]) if not is_option else 0
         if direction == "short" and not is_option:
             # Short stock: profit at the LOW, stopped at the HIGH.
             stop_px = entry_ref * (1 + stop / 100.0) if stop is not None else None
             tgt_px = entry_ref * (1 - profit / 100.0) if profit is not None else None
             if trail is not None:
+                stop_px = min(stop_px if stop_px is not None else float("inf"), best * (1 + trail / 100.0))
+            gapped = stop_px is not None and open_px >= stop_px
+            if trail is not None:
                 best = min(best, lo_px)
-                tstop = best * (1 + trail / 100.0)
-                stop_px = min(stop_px if stop_px is not None else float("inf"), tstop)
+                stop_px = min(stop_px, best * (1 + trail / 100.0))
             if stop_px is not None and hi_px >= stop_px:
+                stop_px = open_px if gapped else stop_px
                 return _finish_trade(trade, stop_px * (1 + slip + exit_spread), b["date"][:10], "stop", commission)
             if tgt_px is not None and lo_px <= tgt_px:
                 return _finish_trade(trade, tgt_px * (1 + slip + exit_spread), b["date"][:10], "target", commission)
@@ -914,10 +926,13 @@ def _simulate_daily_trade(rules, sym, bars, ctx, i, slip, commission,
             stop_px = entry_ref * (1 - stop / 100.0) if stop is not None else None
             tgt_px = entry_ref * (1 + profit / 100.0) if profit is not None else None
             if trail is not None:
+                stop_px = max(stop_px or 0, best * (1 - trail / 100.0))
+            gapped = stop_px is not None and open_px <= stop_px
+            if trail is not None:
                 best = max(best, hi_px)
-                tstop = best * (1 - trail / 100.0)
-                stop_px = max(stop_px or 0, tstop)
+                stop_px = max(stop_px, best * (1 - trail / 100.0))
             if stop_px is not None and lo_px <= stop_px:
+                stop_px = open_px if gapped else stop_px
                 px = stop_px * (1 - slip - exit_spread)
                 if is_option:
                     px = max(0.01, stop_px - max(0.02, stop_px * 0.015))
@@ -927,15 +942,16 @@ def _simulate_daily_trade(rules, sym, bars, ctx, i, slip, commission,
                 if is_option:
                     px = max(0.01, tgt_px - max(0.02, tgt_px * 0.015))
                 return _finish_trade(trade, px, b["date"][:10], "target", commission)
-        if held_days >= horizon:
-            px = close_px * (1 - slip - exit_spread) if not is_option else max(0.01, close_px - max(0.02, close_px * 0.015))
-            reason = "expiry" if (is_option and to_expiry) else ("time" if tdays else "close")
+        if held_days >= horizon or at_expiry:
+            cost = (slip + exit_spread) * (-1 if direction == "long" else 1)     # a short buys back dearer
+            px = close_px * (1 + cost) if not is_option else max(0.01, close_px - max(0.02, close_px * 0.015))
+            reason = "expiry" if at_expiry else ("time" if tdays else "close")
             return _finish_trade(trade, px, b["date"][:10], reason, commission)
     # Ran off the end of history with the position open → mark at last close.
     b = bars[-1]
     if is_option:
         return None  # can't fairly mark an unfinished modeled option
-    px = b["close"] * (1 - slip)
+    px = b["close"] * (1 - slip if direction == "long" else 1 + slip)
     return _finish_trade(trade, px, b["date"][:10], "end_of_data", commission)
 
 
@@ -1047,12 +1063,12 @@ def _run_intraday(rules, symbols, per_symbol_bars, ctxs, eff_days, slip, commiss
             lo, hi = mb["low"], mb["high"]
             if direction == "long":
                 if stop_px is not None and lo <= stop_px:
-                    done = _finish_trade(trade, stop_px * (1 - slip - spread), d, "stop", commission); break
+                    done = _finish_trade(trade, min(stop_px, mb["open"]) * (1 - slip - spread), d, "stop", commission); break
                 if tgt_px is not None and hi >= tgt_px:
                     done = _finish_trade(trade, tgt_px * (1 - slip - spread), d, "target", commission); break
             else:
                 if stop_px is not None and hi >= stop_px:
-                    done = _finish_trade(trade, stop_px * (1 + slip + spread), d, "stop", commission); break
+                    done = _finish_trade(trade, max(stop_px, mb["open"]) * (1 + slip + spread), d, "stop", commission); break
                 if tgt_px is not None and lo <= tgt_px:
                     done = _finish_trade(trade, tgt_px * (1 + slip + spread), d, "target", commission); break
             if m >= len(minutes) - 2:
@@ -1377,7 +1393,7 @@ def _run_structure_portfolio(rules, structure, options, signals, daily_entry,
             "American intrinsic floor on all marks; early assignment when extrinsic < $%.02f or dividend > extrinsic" % bo.ASSIGN_EXTRINSIC,
             "Per-leg half-spread f(mid, DTE, moneyness); $%.2f commission + $%.2f fees per contract per side" % (bo.COMMISSION_PER_CONTRACT, bo.REG_FEES_PER_CONTRACT),
             "Buying power per standard broker formulas; entries rejected when BP is exhausted",
-            "Fills at the NEXT bar's open (no look-ahead); same-bar stop-before-target ordering",
+            "Fills at the NEXT bar's open (no look-ahead); same-bar stop-before-target ordering; a stop the market opens past fills at that open",
         ],
     }
     result["warnings"].insert(0,

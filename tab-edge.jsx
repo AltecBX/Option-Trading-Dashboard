@@ -20,6 +20,8 @@ const EDGE_SIG_TONE = {
 const edgeIvPct = (v) => (v == null ? "—" : `${(v * 100).toFixed(1)}%`);
 const edgeNum = (v, d = 2) => (v == null ? "—" : Number(v).toFixed(d));
 const edgeProb = (v) => (v == null ? "—" : `${(v * 100).toFixed(1)}%`);
+// A condor adds its two sides and one week can touch both: at most (v5.51).
+const edgeTouch = (kind, v) => (kind === "iron_condor" && v != null ? "≤ " : "") + edgeProb(v);
 const edgeSgn = (v, d = 1) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${Number(v).toFixed(d)}`);
 // Dates render as "Oct 28, 2026" — never raw ISO (house rule: Month Day, Year).
 const edgeDate = (s) => {
@@ -181,7 +183,7 @@ function EdgeStructRow({ s }) {
       <td className={`scan-num ${((s.ev_per_share ?? 0) > 0) ? "up" : "down"}`}>{edgeSgn(s.ev_per_share, 3)}</td>
       <td className="scan-num">{edgeNum(s.es5_per_share, 2)}</td>
       <td className="scan-num">{edgeProb(s.p_itm_model)}</td>
-      <td className="scan-num">{edgeProb(s.p_touch_model)}</td>
+      <td className="scan-num">{edgeTouch(s.kind, s.p_touch_model)}</td>
       <td className="scan-num">{s.prem_pct_collateral != null ? `${edgeNum(s.prem_pct_collateral, 1)}%` : "—"}</td>
       <td className="scan-num">{s.annualized_pct != null ? `${edgeNum(s.annualized_pct, 0)}%` : "—"}</td>
       <td>{s.liquidity_ok ? <span className="edge-ok">ok</span>
@@ -206,18 +208,8 @@ function EdgeBacktestPanel({ apiFetch, sym }) {
       const d = await r.json();
       if (!d.job) { setErr(d.error || "could not start"); return; }
       setJob(d.job);
-      pollRef.current = setInterval(async () => {
-        try {
-          const jr = await apiFetch(`/api/edge/backtest?job=${d.job}`, { noCache: true });
-          const jd = await jr.json();
-          if (jd.status && jd.status !== "running") {
-            clearInterval(pollRef.current);
-            setJob(null);
-            if (jd.result && !jd.result.error) setRes(jd.result);
-            else setErr((jd.result && jd.result.error) || "backtest failed");
-          }
-        } catch (e) { /* keep polling */ }
-      }, 5000);
+      pollJob(pollRef, () => apiFetch(`/api/edge/backtest?job=${d.job}`, { noCache: true }), 5000,
+        (error, result) => { setJob(null); if (error) setErr(error); else setRes(result); });
     } catch (e) { setErr(String(e)); }
   };
   return (
@@ -381,7 +373,7 @@ function EdgeDetail({ apiFetch, sym, onClose, onOpenTicker }) {
                     <th className="scan-th-num" title="Expected value per share = credit − fair value at Expected RV − costs. This is the VRP in dollars for this exact strike.">EV</th>
                     <th className="scan-th-num" title="Expected shortfall: average loss in the worst 5% of modeled outcomes.">ES 5%</th>
                     <th className="scan-th-num" title="Model probability the short strike finishes in the money.">P(ITM)</th>
-                    <th className="scan-th-num" title="Model probability price touches the short strike before expiry — always ≥ P(ITM).">P(touch)</th>
+                    <th className="scan-th-num" title="Model probability price touches the short strike before expiry — always ≥ P(ITM). A condor adds its two sides, so it is at most (≤).">P(touch)</th>
                     <th className="scan-th-num" title="Credit as % of collateral.">RoC</th>
                     <th className="scan-th-num" title="Annualized return on collateral if repeated. Only meaningful for comparing candidates.">Ann.</th>
                     <th title="Liquidity gates: open interest, volume, spread width.">Liq</th>
@@ -674,7 +666,7 @@ function EdgeTab({ apiFetch, onOpenTicker }) {
                 {th("Earnings", "earn", "Next earnings date. Bold when it falls inside the trade horizon.")}
                 {th("Best structure", "score", "Highest EV-per-tail-risk structure at the richest expiry (defined-risk scan). Click through for all candidates and other intents.")}
                 {th("P(ITM)", "pitm", "Model probability the best structure's short strike finishes in the money (driftless lognormal at Expected RV).")}
-                {th("P(touch)", "ptouch", "Model probability of touching the short strike before expiry — roughly double P(ITM).")}
+                {th("P(touch)", "ptouch", "Model probability of touching the short strike before expiry — roughly double P(ITM). A condor adds its two sides, so it is at most (≤).")}
                 {th("RoC", "roc", "Credit as % of collateral for the best structure.")}
                 {th("Danger", "signal", "JUICY = premium without a live reason to expect the move · DANGEROUS = the market may be pricing something real. Max premium is not max edge.")}
               </tr></thead>
@@ -696,7 +688,7 @@ function EdgeTab({ apiFetch, onOpenTicker }) {
                     <td className="scan-num">{r.earnings_inside ? <b>{edgeDate(r.earnings_date)}</b> : (r.earnings_date ? edgeDate(r.earnings_date) : "—")}</td>
                     <td className="scan-num edge-struct-cell">{r.best_kind ? `${(r.best_kind || "").replace(/_/g, " ")} ${r.best_strike ?? ""} ${r.best_expiry ? edgeDate(r.best_expiry) : ""} $${edgeNum(r.best_credit)}` : "—"}</td>
                     <td className="scan-num">{edgeProb(r.best_p_itm)}</td>
-                    <td className="scan-num">{edgeProb(r.best_p_touch)}</td>
+                    <td className="scan-num">{edgeTouch(r.best_kind, r.best_p_touch)}</td>
                     <td className="scan-num">{r.best_roc_pct != null ? `${edgeNum(r.best_roc_pct, 1)}%` : "—"}</td>
                     <td className={`scan-num ${r.danger === "DANGEROUS" ? "down" : r.danger === "JUICY" ? "up" : ""}`}>{r.danger || "—"}</td>
                   </tr>

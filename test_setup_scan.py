@@ -9,7 +9,9 @@ in advance rather than chosen after seeing which answer is better.
 
 import math
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 import setup_scan as SS
 
@@ -178,6 +180,79 @@ class TestWeeklyRange(unittest.TestCase):
     def test_the_best_week_is_above_the_worst(self):
         r = SS.weekly_range(*self._series())
         self.assertGreater(r["best_week_pct"], r["worst_week_pct"])
+
+
+class TestThisWeekIsThisWeek(unittest.TestCase):
+    """v5.51. The broker's daily bars end with the last finished session, so
+    on a Monday "this week" was last week: a stock up 9% last week and down
+    8% on Monday read "at the top of its range" and the card sold calls."""
+    MON = datetime(2026, 12, 21, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+
+    def setUp(self):
+        import edge_scan
+        self.edge = edge_scan
+        d, bars, px = date(2025, 3, 3), [], 100.0
+        while d <= date(2026, 12, 18):
+            if d.weekday() < 5:
+                px *= 1.018 if d >= date(2026, 12, 14) else (1.004 if d.day % 2 else 0.9962)
+                bars.append({"date": d.isoformat() + "T12:00:00-04:00", "open": px, "high": px * 1.004,
+                             "low": px * 0.996, "close": px, "volume": 1_000_000})
+            d += timedelta(days=1)
+        self.bars, self.last = bars, px
+        SS.invalidate()
+        SS.configure(chain_getter=lambda s: (None, None, None, [], []), earnings_fn=lambda s: {})
+
+    def tearDown(self):
+        SS.configure(schwab_getter=lambda: None)
+        SS.invalidate()
+
+    def run_at(self, clock, quote, spot=None):
+        px = spot or self.last * 0.92
+        exp = (clock.date() + timedelta(days=30)).isoformat()
+        broker = StubBroker(bars=[dict(b) for b in self.bars], chain=_chain(px, exp))
+        broker.get_quote = lambda s: quote
+        SS.configure(schwab_getter=lambda: broker)
+        with mock.patch.object(self.edge, "_now_et", lambda: clock):
+            return SS.analyze("TEST")
+
+    def quote(self, clock, **k):
+        px = self.last * 0.92
+        return dict({"last": px, "regular_last": px, "open": px * 1.01, "high": px * 1.02,
+                     "low": px * 0.99, "trade_time_ms": int(clock.timestamp() * 1000)}, **k)
+
+    def test_monday_reads_mondays_price(self):
+        out = self.run_at(self.MON, self.quote(self.MON))
+        self.assertAlmostEqual(-8.0, out["range"]["this_week_pct"], 1)
+        self.assertEqual("fade_down", out["bias"]["lean"])
+        self.assertEqual("down", out["streak"]["streak_dir"])
+
+    def test_no_quote_falls_back_to_the_price_on_the_card(self):
+        out = self.run_at(self.MON, None)
+        self.assertAlmostEqual(-8.0, out["range"]["this_week_pct"], 1)
+
+    def test_before_mondays_open_the_new_week_has_not_moved(self):
+        early = self.MON.replace(hour=8)
+        out = self.run_at(early, self.quote(early, open=0, regular_last=self.last))
+        self.assertEqual(0.0, out["range"]["this_week_pct"])
+        self.assertGreater(out["range"]["best_week_pct"], 9.0)      # last week is history now
+        self.assertEqual("up", out["streak"]["streak_dir"])
+
+    def test_a_bar_already_there_is_not_doubled(self):
+        px = self.last * 0.92
+        self.bars.append({"date": "2026-12-21T12:00:00-05:00", "open": px, "high": px, "low": px,
+                          "close": px, "volume": 1})
+        out = self.run_at(self.MON.replace(hour=20), self.quote(self.MON, regular_last=px * 0.5))
+        self.assertAlmostEqual(-8.0, out["range"]["this_week_pct"], 1)
+
+    def test_a_holiday_adds_no_bar(self):
+        xmas = datetime(2026, 12, 25, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+        out = self.run_at(xmas, self.quote(self.MON))
+        self.assertEqual("up", out["streak"]["streak_dir"])
+
+    def test_the_weekend_still_reads_the_week_that_just_ended(self):
+        sat = datetime(2026, 12, 19, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+        out = self.run_at(sat, self.quote(self.MON))
+        self.assertGreater(out["range"]["this_week_pct"], 9.0)
 
 
 # ══════════════════════════════════════════════════════════════════════════

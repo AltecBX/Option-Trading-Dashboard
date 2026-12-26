@@ -598,6 +598,47 @@ def cap_confidence(conf: dict, cap: str | None, why: str = "") -> dict:
     return out
 
 
+def _credited(conf: dict, bear, base, price, cfg=None) -> dict:
+    """What a confidence level does to a valuation: how far above the
+    pessimistic case it is credited, and so the buy zone."""
+    credit_map = cfg_get(cfg, "confidence_credit") or {}
+    credit = float(credit_map.get(conf["level"],
+                                  DEFAULTS["confidence_credit"][conf["level"]]))
+    credited = None
+    if bear is not None and base is not None:
+        credited = bear + credit * (base - bear)
+    mos = float(cfg_get(cfg, "min_margin_of_safety"))
+    zone = credited * (1.0 - mos) if credited is not None else None
+
+    p = _num(price)
+    disc = None
+    if p is not None and zone and zone > 0:
+        # Negative = trading BELOW the buy zone (a discount); positive = above.
+        disc = (p / zone - 1.0) * 100.0
+    return {
+        "confidence": conf, "confidence_level": conf["level"],
+        "confidence_credit": credit,
+        "credited": credited, "margin_of_safety": mos, "buy_zone": zone,
+        "price": p, "premium_to_buy_zone_pct": disc,
+        "credit_note": (
+            f"Credited fair value = Bear + {credit:.0%} × (Base − Bear). The "
+            f"confidence decides how far above the pessimistic case the "
+            f"valuation is credited, so LOWER confidence LOWERS the price we "
+            f"are willing to pay. The buy zone is that credited value less a "
+            f"{mos:.0%} margin of safety."),
+    }
+
+
+def cap_fair_value(fair: dict, cap: str | None, why: str = "", cfg=None) -> dict:
+    """`cap_confidence` for a finished valuation: the credited value and the
+    buy zone move with the level (v5.51; the level alone used to be lowered,
+    on the wrong dict, so nothing moved at all)."""
+    conf = cap_confidence((fair or {}).get("confidence") or {}, cap, why)
+    if not (fair or {}).get("available") or conf is fair.get("confidence"):
+        return fair
+    return {**fair, **_credited(conf, fair.get("bear"), fair.get("base"), fair.get("price"), cfg)}
+
+
 def fair_value(methods, price=None, cfg=None,
                business_type: dict | None = None,
                confidence_cap: str | None = None,
@@ -651,10 +692,6 @@ def fair_value(methods, price=None, cfg=None,
     spread = disagreement(bases)
     conf = cap_confidence(confidence_for(spread, len(valid), cfg),
                           confidence_cap, confidence_cap_reason)
-    credit_map = cfg_get(cfg, "confidence_credit") or {}
-    credit = float(credit_map.get(conf["level"],
-                                  DEFAULTS["confidence_credit"][conf["level"]]))
-
     chosen = max(valid, key=lambda m: (m.get("confidence_rank") or 0.0,
                                        m.get("n") or 0))
     base = chosen["base"]
@@ -670,36 +707,15 @@ def fair_value(methods, price=None, cfg=None,
     if bull is not None and bull < base:
         bull = max(bull, base)
 
-    credited = None
-    if bear is not None and base is not None:
-        credited = bear + credit * (base - bear)
-    mos = float(cfg_get(cfg, "min_margin_of_safety"))
-    zone = credited * (1.0 - mos) if credited is not None else None
-
-    p = _num(price)
-    disc = None
-    if p is not None and zone and zone > 0:
-        # Negative = trading BELOW the buy zone (a discount); positive = above.
-        disc = (p / zone - 1.0) * 100.0
-
     return {
         "available": True, "verdict": None,
         "bear": bear, "base": base, "bull": bull,
         "base_method": chosen["key"], "base_method_label": chosen["label"],
         "base_method_basis": chosen["basis"],
-        "confidence": conf, "confidence_level": conf["level"],
-        "confidence_credit": credit,
-        "credited": credited, "margin_of_safety": mos, "buy_zone": zone,
-        "price": p, "premium_to_buy_zone_pct": disc,
+        **_credited(conf, bear, base, price, cfg),
         "n_methods": len(valid), "methods": methods or [],
         "business_type": btype,
         "reason": "",
-        "credit_note": (
-            f"Credited fair value = Bear + {credit:.0%} × (Base − Bear). The "
-            f"confidence decides how far above the pessimistic case the "
-            f"valuation is credited, so LOWER confidence LOWERS the price we "
-            f"are willing to pay. The buy zone is that credited value less a "
-            f"{mos:.0%} margin of safety."),
         "version": FAIR_VALUE_VERSION,
     }
 
@@ -748,6 +764,18 @@ def growth_scenarios(growth_rates_pct, cfg=None) -> dict:
             out["clamped"].append(name)
         out[name] = val
         out[f"{name}_raw"] = raw
+    # All three on the same limit are one case, not three (v5.51). Averaged,
+    # NVIDIA's bear, base and bull at 40% each read as "55.6% a year".
+    out["one_case"] = ""
+    if out["bear"] == out["bull"] and len(out["clamped"]) == 3:
+        hot = out["bull"] == cap
+        out["one_case"] = (
+            (f"Even this company's slower years grew earnings {out['bear_raw']:,.0f}% "
+             f"a year, above the {cap:.0f}% this model allows" if hot else
+             f"Even this company's better years changed earnings {out['bull_raw']:,.0f}% "
+             f"a year, below the {floor:.0f}% this model allows")
+            + f", so all three cases assume {out['bull']:.0f}%. With no "
+            + ("bad" if hot else "good") + " case to weigh, no average is given.")
     out["note"] = ("Percentiles of this company's own realized year-over-year "
                    f"earnings growth, clamped to {floor:.0f}%–{cap:.0f}% a "
                    f"year. It is a record, not a forecast.")
@@ -925,7 +953,10 @@ def expected_return(price, eps_ttm, growth, multiples, years=None,
         else:
             weighted_ok = False
     p0 = _num(price)
-    if weighted_ok and p0 and p0 > 0 and y > 0 and weighted_tw > 0:
+    if g.get("one_case"):
+        out["weighted_terminal_wealth"] = out["weighted_total_cagr_pct"] = None
+        out["reason"] = g["one_case"]
+    elif weighted_ok and p0 and p0 > 0 and y > 0 and weighted_tw > 0:
         out["weighted_terminal_wealth"] = weighted_tw
         out["weighted_total_cagr_pct"] = (
             (weighted_tw / p0) ** (1.0 / y) - 1.0) * 100.0

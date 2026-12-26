@@ -57,6 +57,7 @@ import re
 import threading
 import time
 from datetime import date, timedelta
+from fractions import Fraction
 from pathlib import Path
 
 try:
@@ -309,8 +310,14 @@ def latest_filed(entry: dict, unit: str) -> list[dict]:
     split falls between two filings that share no period at all — the value
     keeps the basis it was filed on, and `basis_breaks` below reports where
     the series stops being comparable across time.
+
+    A proxy statement never counts (v5.51). Its pay table tags the year's net
+    income again, later than the annual report and in its own rounding or
+    units: Arista's says 3511 for 2025 where the 10-K says 3,511,400,000,
+    which made its fourth quarter a loss of 2.6 billion.
     """
-    rows = (entry or {}).get("units", {}).get(unit, [])
+    rows = [r for r in (entry or {}).get("units", {}).get(unit, [])
+            if "14" not in str(r.get("form") or "")]        # DEF 14A, PREC14A, DEF 14C
     factors = _basis_factors(rows) if unit in _SHARE_BASIS_UNITS else {}
     best: dict = {}
     first: dict = {}
@@ -346,6 +353,175 @@ def latest_filed(entry: dict, unit: str) -> list[dict]:
                     "first_filed": first.get((start, end)) or r.get("filed"),
                     "fy": r.get("fy"), "fp": r.get("fp")})
     out.sort(key=lambda r: (r["end"], r["dur"]))
+    return out
+
+
+def _real_split(ratio) -> bool:
+    """A ratio only a stock split has: a small whole-number fraction (10,
+    3/2, 1/25)."""
+    try:
+        x = float(ratio)
+        x = max(x, 1.0 / x)
+        near = Fraction(x).limit_denominator(20)
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return False
+    return near != 1 and abs(x / float(near) - 1.0) < 1e-4
+
+
+def _share_ratio(facts: dict, day: str, ratio: float) -> float:
+    """How many shares one share became on `day`, which is not always the
+    ratio Yahoo gives. It lists a spin-off as a "split" too (GE, 1.281 in
+    2023), which moves the price and never the share count; and Honeywell's
+    one-for-two of Jun 29, 2026 came with a spin-off, listed together as
+    0.9535. A ratio no split can have is measured on the filings instead: the
+    same periods' share counts as stated just before and just after it."""
+    if _real_split(ratio):
+        return ratio
+    gaap = facts.get("facts", {}).get("us-gaap") or {}
+    for concept in CONCEPTS["diluted_shares"][0]:
+        before: dict = {}
+        after: dict = {}
+        for r in ((gaap.get(concept) or {}).get("units") or {}).get("shares") or []:
+            filed, key = r.get("filed") or "", (r.get("start"), r.get("end"))
+            if not filed or not r.get("val"):
+                continue
+            if filed < day:
+                if key not in before or filed > before[key][0]:
+                    before[key] = (filed, float(r["val"]))
+            elif key not in after or filed < after[key][0]:
+                after[key] = (filed, float(r["val"]))
+        both = sorted(after[k][1] / before[k][1] for k in set(before) & set(after))
+        if len(both) >= 2:
+            mid = both[len(both) // 2]
+            same = all(abs(x / mid - 1.0) <= 0.03 for x in both)
+            return (_snap_split(mid) or 1.0) if same else 1.0
+    return 1.0
+
+
+_SPLITS_OK: dict = {}        # SYMBOL -> the last split list that could be read
+_TODAY_MEM: dict = {}        # SYMBOL -> (facts, splits, facts on today's shares)
+
+
+def _split_history(sym: str) -> list | None:
+    """[(ex-date, ratio)] so far, from the split list share_history.py uses
+    for the market-cap charts, or None when it could not be read."""
+    try:
+        import share_history as _sh
+        today = date.today().isoformat()
+        got = [(d, r) for d, r in _sh._splits(sym) if d <= today]    # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        with _LOCK:
+            return _SPLITS_OK.get(sym)
+    with _LOCK:
+        _SPLITS_OK[sym] = got
+    return got
+
+
+def on_todays_shares(facts: dict, splits: list) -> dict:
+    """Company Facts with every share count and per-share figure on today's
+    shares, from the dates of the splits (v5.51).
+
+    A filing is on the share basis of the day it was filed. Netflix split ten
+    for one on Nov 17, 2025, after its October report: until January its filed
+    earnings of $24 a share stood beside a $94 price (a P/E of 3.9, not 39)
+    and its filed count made the market cap a tenth of the truth. Then the
+    annual report came on the new basis and the three quarters before it stayed
+    on the old one until their own 2026 reports, so a fourth quarter differenced
+    from the two was nonsense. `_basis_factors` can only see a split when two
+    filings in a row state the same periods, which a 10-Q and the 10-K after it
+    do not.
+
+    This is the ONE place a split is applied to these facts: nothing that reads
+    them adjusts again. Dollar amounts never move. A cover-page count is placed
+    by share_history.py's own rule, which also spots a filing already stated
+    after a split that is still a few days away.
+
+    The cover counts also show a period filed in the wrong units: McDonald's
+    has stated its average shares as "708.3", in millions, since 2023, which
+    put its free cash flow yield at 3,684,642%.
+    """
+    import share_history as _sh
+    splits = [(d, r) for d, r in ((d, _share_ratio(facts, d, r)) for d, r in splits)
+              if r != 1.0]
+    entry = (facts.get("facts", {}).get("dei") or {}).get(
+        "EntityCommonStockSharesOutstanding") or {}
+    covers: dict = {}
+    for r in (entry.get("units") or {}).get("shares") or []:
+        if r.get("end") and r.get("val"):
+            prev = covers.get(r["end"])
+            if prev is None or (r.get("filed") or "") < prev["filed"]:
+                covers[r["end"]] = {"as_of": r["end"], "reported": float(r["val"]),
+                                    "filed": r.get("filed") or ""}
+    pts = [covers[k] for k in sorted(covers)]
+    _sh._place_on_todays_basis(pts, splits)              # noqa: SLF001
+    early = {p["filed"]: p["split_factor"] for p in pts if p.get("basis_note")}
+
+    def factor(r: dict, is_cover: bool) -> float:
+        if is_cover and r.get("end") in covers:
+            return covers[r["end"]]["split_factor"]
+        filed = r.get("filed") or "9999"
+        return early.get(filed) or _sh._factor(filed, splits)    # noqa: SLF001
+
+    days = [p["as_of"] for p in pts]
+
+    def units_error(r: dict, val: float) -> float:
+        """1,000 or 1,000,000 when an average count is that far below the
+        cover counts around it, else 1. The middle one of five is used: one
+        cover can have the units wrong too (Fortinet, 2014)."""
+        if len(pts) < 3 or val <= 0 or not r.get("start"):
+            return 1.0
+        i = min(bisect.bisect_left(days, r["end"]), len(pts) - 1)
+        near = sorted(p["shares"] for p in pts[max(0, i - 2):i + 3])
+        for k in (1e3, 1e6):
+            if 0.2 <= near[len(near) // 2] / (val * k) <= 5.0:
+                return k
+        return 1.0
+
+    changed = False
+    out: dict = {}
+    for ns, tags in (facts.get("facts") or {}).items():
+        out[ns] = dict(tags)
+        for tag, ent in tags.items():
+            units = dict(ent.get("units") or {})
+            for unit, rows in units.items():
+                per_share = unit.endswith("/shares")
+                if not per_share and unit != "shares":
+                    continue
+                fixed = []
+                for r in rows:
+                    f = factor(r, ent is entry)
+                    if r.get("val") is not None:
+                        if not per_share and tag in CONCEPTS["diluted_shares"][0]:
+                            f *= units_error(r, r["val"] * f)
+                        if f != 1.0:
+                            r = {**r, "val": r["val"] / f if per_share else r["val"] * f}
+                            changed = True
+                    fixed.append(r)
+                units[unit] = fixed
+            out[ns][tag] = {**ent, "units": units}
+    return {**facts, "facts": out} if changed else facts
+
+
+def facts_today(symbol: str) -> dict | None:
+    """`company_facts` on today's shares: what every per-share figure and
+    share count set beside a price is read from. share_history.py and other
+    readers that adjust for splits themselves take `company_facts`."""
+    facts = company_facts(symbol)
+    if not facts:
+        return facts
+    sym = (symbol or "").upper().strip()
+    splits = _split_history(sym)
+    with _LOCK:
+        hit = _TODAY_MEM.get(sym)
+    if hit and hit[0] is facts and hit[1] == splits:
+        return hit[2]
+    out = on_todays_shares(facts, splits or [])
+    if splits is None:
+        out = {**out, "_splits_unknown": True}
+    with _LOCK:
+        _TODAY_MEM[sym] = (facts, splits, out)
+        while len(_TODAY_MEM) > _MEM_MAX:
+            _TODAY_MEM.pop(next(iter(_TODAY_MEM)))
     return out
 
 
@@ -691,15 +867,11 @@ INSTANT_CONCEPTS = {
                "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
     "cash": ["CashAndCashEquivalentsAtCarryingValue",
              "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
-    "short_investments": ["ShortTermInvestments", "MarketableSecuritiesCurrent",
-                          "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+    # When it was last tagged, not how much is owed: that takes several
+    # concepts read off one balance sheet (`balance_sheets`, v5.51).
     "long_term_debt": ["LongTermDebtNoncurrent", "LongTermDebt",
                        "LongTermDebtAndCapitalLeaseObligations",
                        "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"],
-    "short_term_debt": ["LongTermDebtCurrent", "DebtCurrent",
-                        "ShortTermBorrowings", "OtherShortTermBorrowings",
-                        "NotesPayableCurrent",
-                        "LongTermDebtAndCapitalLeaseObligationsCurrent"],
     "assets": ["Assets"],
 
     # ── Phase 4 ────────────────────────────────────────────────────────
@@ -710,6 +882,10 @@ INSTANT_CONCEPTS = {
     # that its tangible book value is refused rather than overstated by
     # treating its preferred stock as zero.
     "goodwill": ["Goodwill"],
+    # Property held to let or to sell, not the office a company sits in.
+    "investment_property": ["RealEstateInvestmentPropertyNet",
+                            "RealEstateInvestmentPropertyAtCost",
+                            "RealEstateInvestments"],
     "intangible_assets": ["IntangibleAssetsNetExcludingGoodwill",
                           "FiniteLivedIntangibleAssetsNet"],
     "preferred_equity": ["PreferredStockLiquidationPreferenceValue",
@@ -795,11 +971,11 @@ INSTANT_RATIO_BASIS = {
 INSTANT_BASIS = {
     "equity": "Shareholders' equity at the latest reported balance-sheet date",
     "cash": "Cash and cash equivalents at the latest reported balance-sheet date",
-    "short_investments": "Short-term investments at the latest balance-sheet date",
     "long_term_debt": "Long-term borrowings at the latest balance-sheet date",
-    "short_term_debt": "Short-term and current borrowings at the latest balance-sheet date",
     "assets": "Total assets at the latest reported balance-sheet date",
     "goodwill": "Goodwill carried at the latest reported balance-sheet date",
+    "investment_property": "Investment property at the latest reported "
+                           "balance-sheet date",
     "intangible_assets": "Intangible assets other than goodwill, at the "
                          "latest reported balance-sheet date",
     "preferred_equity": "Preferred stock at the latest reported "
@@ -842,15 +1018,14 @@ INSTANT_BASIS = {
 # filers measured. Interactive Brokers' book value came out 73% too high,
 # American Tower's 65%, Simon Property Group's 21%: in each case the public
 # company owns a slice of a partnership and the rest was being credited to
-# its shareholders. The same applies to total versus component borrowings
-# (Goldman Sachs' short-term borrowings read 28 times too small), to total
-# versus finite-lived intangibles, and to cash with and without restricted
-# balances. For these, the list order is a statement about scope and
+# its shareholders. The same applies to total versus component borrowings,
+# to total versus finite-lived intangibles, and to cash with and without
+# restricted balances. For these, the list order is a statement about scope and
 # outranks coverage; recency still comes first, so a filer that stops
 # tagging its preferred concept still falls back cleanly.
 STRICT_INSTANT_PRIORITY = frozenset({
     "equity", "preferred_equity", "loans", "cash",
-    "long_term_debt", "short_term_debt", "intangible_assets",
+    "long_term_debt", "intangible_assets",
     "insurance_reserves", "investments", "future_policy_benefits",
     "policyholder_liabilities",
 })
@@ -1044,9 +1219,50 @@ def _annual_fact(gaap: dict, name: str, as_of: str | None) -> dict | None:
             "derived": False}
 
 
+# How far a figure may end before the newest report it is read beside. An average share count is often stated only in the annual report,
+# which is 280 days behind by the third quarter; anything past that is a tag
+# the filer has stopped using.
+_METRIC_MAX_LAG = 300.0
+
+_EVERY_REPORT = ("Assets", "LiabilitiesAndStockholdersEquity", "StockholdersEquity",
+                 "NetIncomeLoss", "ProfitLoss")
+
+
+def _last_report(facts: dict) -> str:
+    """The newest period end of the figures every 10-Q and 10-K carries."""
+    gaap = facts.get("facts", {}).get("us-gaap") or {}
+    return max((r.get("end") or "" for name in _EVERY_REPORT
+                for rows in ((gaap.get(name) or {}).get("units") or {}).values()
+                for r in rows), default="")
+
+
+def _long_ago(facts: dict, end: str, as_of: str | None = None) -> str:
+    """The date of the report a figure dated `end` is too old to stand beside
+    (the newest one, or the newest by `as_of`), or "" when it is current."""
+    newest = _last_report(facts)
+    ref = min(as_of, newest) if as_of and newest else (as_of or newest)
+    return ref if (_days_between(end, ref) or 0.0) > _METRIC_MAX_LAG else ""
+
+
 def metric(facts: dict, name: str, as_of: str | None = None) -> dict:
     """One trailing-twelve-month metric with its full provenance, or an
-    explicit N/A carrying the reason it could not be built."""
+    explicit N/A carrying the reason it could not be built.
+
+    A figure the filer stopped tagging is N/A, not its last value (v5.51):
+    KLA's operating income was still the one for March 2015 and Oracle's
+    pre-tax income August 2018, each divided into today's figures."""
+    out = _metric(facts, name, as_of)
+    if out.get("value") is None:
+        return out
+    since = _long_ago(facts, out["period_end"], as_of)
+    if since:
+        return _na(f"This company last reported that figure for the twelve "
+                   f"months to {out['period_end']}. Its reports since then, up "
+                   f"to {since}, do not carry it, so there is no current one.")
+    return out
+
+
+def _metric(facts: dict, name: str, as_of: str | None = None) -> dict:
     gaap = facts.get("facts", {}).get("us-gaap") or {}
     agg = CONCEPTS[name][2]
     got = pick_concept(gaap, name)
@@ -1198,6 +1414,10 @@ def instant_pick(facts: dict, name: str,
     alternatives are synonyms. Every reader of a balance-sheet series goes
     through here, so a per-share figure and the ratio built on it can never
     end up reading two different concepts.
+
+    None too when the newest reading is long before the newest report
+    (v5.51, `_METRIC_MAX_LAG`): Wells Fargo's loans last came under these tags
+    in June 2022, and stood against this year's deposits.
     """
     gaap = facts.get("facts", {}).get("us-gaap") or {}
     strict = name in STRICT_INSTANT_PRIORITY
@@ -1214,7 +1434,9 @@ def instant_pick(facts: dict, name: str,
                  else (rows[-1]["end"], len(rows), -rank))
         if best is None or score > best[0]:
             best = (score, concept, rows)
-    return (best[1], best[2]) if best else None
+    if not best or _long_ago(facts, best[2][-1]["end"], as_of):
+        return None
+    return best[1], best[2]
 
 
 def instant(facts: dict, name: str, as_of: str | None = None) -> dict:
@@ -1222,7 +1444,7 @@ def instant(facts: dict, name: str, as_of: str | None = None) -> dict:
     best = instant_pick(facts, name, as_of)
     if not best:
         return _na("This company does not report that balance-sheet figure "
-                   "to the SEC in a machine-readable form.")
+                   "to the SEC in a machine-readable form, or no longer does.")
     concept, rows = best
     last = rows[-1]
     return {"value": last["val"], "concept": concept, "unit": "USD",
@@ -1278,9 +1500,7 @@ def net_income_to_common(facts: dict, as_of: str | None = None) -> dict:
     for a return on common equity — it is after preferred dividends and after
     the slice belonging to non-controlling interests — and LPL Financial's
     series stopped in 2012, so reading it blind put LPL's return on equity at
-    2.8% against a real 18.6%. `NetIncomeLoss` is current far more often and
-    at Charles Schwab picks up a series that reads 1.3 billion dollars
-    against a real 9.7.
+    2.8% against a real 18.6%. `NetIncomeLoss` is current far more often.
 
     So: whichever is CURRENT wins, and where both are equally current the
     common figure wins, because it is the one that matches the denominator.
@@ -1293,6 +1513,9 @@ def net_income_to_common(facts: dict, as_of: str | None = None) -> dict:
         return {**common, "attributable_to": "common shareholders"}
     if total.get("value") is not None:
         note = ""
+        if common.get("value") is None:
+            common = _metric(facts, "net_income_common", as_of)
+            c_end = common.get("period_end") or ""
         if common.get("value") is not None:
             note = (f" This filer's net-income-to-common series stops at "
                     f"{c_end}, so the figure used is total net income to "
@@ -1453,86 +1676,224 @@ def preferred_equity(facts: dict, as_of: str | None = None) -> dict:
             "source": "SEC EDGAR Company Facts (XBRL)", "reason": ""}
 
 
-def net_debt(facts: dict, as_of: str | None = None) -> dict:
-    """Borrowings minus cash and short-term investments.
-
-    Requires at least one debt figure; a company that reports no borrowings
-    at all is reported as N/A rather than as zero net debt, because "we could
-    not find the debt" and "there is no debt" are different statements.
-    """
-    lt = instant(facts, "long_term_debt", as_of)
-    st = instant(facts, "short_term_debt", as_of)
-    cash = instant(facts, "cash", as_of)
-    inv = instant(facts, "short_investments", as_of)
-    debt_parts = [x["value"] for x in (lt, st) if x.get("value") is not None]
-    if not debt_parts:
-        return _na("No borrowings are tagged in this company's filings, so "
-                   "net debt cannot be told apart from a company that simply "
-                   "has none.")
-    liquid = sum(x["value"] for x in (cash, inv) if x.get("value") is not None)
-    return {"value": sum(debt_parts) - liquid,
-            "debt": sum(debt_parts), "liquid": liquid,
-            "as_of": (lt.get("as_of") or st.get("as_of")),
-            "components": {"long_term_debt": lt, "short_term_debt": st,
-                           "cash": cash, "short_investments": inv},
-            "basis": "Long-term plus short-term borrowings, less cash and "
-                     "short-term investments, at the latest balance-sheet date",
-            "source": "SEC EDGAR Company Facts (XBRL)", "reason": ""}
-
-
-# ── Balance-sheet history (v5.49) ───────────────────────────────────────────
+# ── The debt on each balance sheet (v5.51) ───────────────────────────────────
 #
-# A past day gets the balance sheet the company had then. The credit
-# monitor's default point and the valuation history's net debt used to hold
-# the latest one for every day, so a company that tripled its borrowings
-# last quarter looked just as levered a year ago. Each metric is read
-# through instant_pick, the concept every other reader uses, and a day takes
-# the last value dated on or before it: never a later one, and not one so
-# old that a missed filing is papered over.
+# No one concept is "the debt", and filers move between them: Oracle's
+# `LongTermDebt` ends at zero in 2022 and its $125 billion is under
+# `LongTermNotesAndLoans`. Taking each metric's own latest value made one
+# balance sheet out of several: Oracle came out with net cash. So each
+# balance sheet is read by itself, from the facts dated on that very day,
+# and one whose borrowings can't be told is refused, never filled in from an
+# older one. The rules below were measured on 132 filers.
+
+_LT_NONCURRENT = ("LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations")
+# Totals by name, current maturities included. Beside a current-maturities
+# line on the same sheets it is the noncurrent line under the wrong name
+# (Tesla, Adobe, KLA, Qualcomm, and Chevron's second one).
+_LT_TOTAL = ("LongTermDebt",
+             "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities")
+# Every borrowing at Oracle, GameStop, Plug and Cloudflare; only the
+# convertible notes at DraftKings and Super Micro, which have bank loans too.
+_LT_NOTES = ("LongTermNotesAndLoans", "LongTermNotesPayable",
+             "ConvertibleLongTermNotesPayable", "ConvertibleDebtNoncurrent")
+_ST_MATURITIES = ("LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent")
+_ST_NOTES = ("NotesPayableCurrent", "ConvertibleNotesPayableCurrent",
+             "ConvertibleDebtCurrent")
+_ST_PAPER = ("CommercialPaper", "OtherShortTermBorrowings")
+# Not read as the debt, only as proof that there is some.
+_DEBT_EVIDENCE = ("DebtInstrumentCarryingAmount", "DebtLongtermAndShorttermCombinedAmount",
+                  "NotesPayable", "LoansPayable", "NotesAndLoansPayable",
+                  "ConvertibleNotesPayable", "ConvertibleDebt", "SeniorNotes",
+                  "SecuredDebt", "UnsecuredDebt", "LineOfCredit",
+                  "LongTermLineOfCredit", "LongTermLoansPayable")
+_CASH = ("CashAndCashEquivalentsAtCarryingValue",
+         "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents", "Cash")
+# One line, one part of it, or the same line twice: the largest is the line.
+_INVESTMENTS = ("ShortTermInvestments", "MarketableSecuritiesCurrent",
+                "OtherShortTermInvestments", "DebtSecuritiesCurrent",
+                "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+                "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent")
+_SHEET_TAGS = (_LT_NONCURRENT + _LT_TOTAL + _LT_NOTES + _ST_MATURITIES + _ST_NOTES
+               + _ST_PAPER + ("DebtCurrent", "ShortTermBorrowings")
+               + _DEBT_EVIDENCE + _CASH + _INVESTMENTS)
+
+
+def _borrowings_hold_maturities(series: dict, ends: list) -> bool:
+    """Whether this filer's `ShortTermBorrowings` is all its short-term debt,
+    current maturities included (IBM, Johnson & Johnson, Applied Materials),
+    or the borrowings beside them, as the name says (Walmart, Honeywell).
+    A total is never smaller than its part."""
+    pairs = [(series["ShortTermBorrowings"][e]["val"], series[t][e]["val"])
+             for e in ends for t in _ST_MATURITIES
+             if e in series["ShortTermBorrowings"] and e in series[t]
+             and series[t][e]["val"] > 0]
+    if not pairs:
+        return False
+    whole, part = pairs[-1]
+    if abs(whole - part) <= 0.005 * max(whole, part):
+        return True                                  # one line, tagged twice
+    return len(pairs) >= 4 and all(w >= p * 0.995 for w, p in pairs)
+
+
+def _sheet_debt(series: dict, ends: list, i: int) -> dict:
+    """The borrowings on balance sheet `ends[i]`:
+    {long, short, long_tag, short_tag}, or {reason, unknown}: `unknown` when
+    there are borrowings and how much can't be told, rather than none tagged."""
+    end = ends[i]
+    on = {t: series[t][end]["val"] for t in _SHEET_TAGS if end in series[t]}
+    near = [e for e in ends[max(0, i - 1):i + 2] if e != end]
+
+    def footnote(tag):
+        """In the annual report's debt note only, not a balance-sheet line:
+        on this sheet, on neither one beside it, and on an earlier one."""
+        return not any(e in series[tag] for e in near) \
+            and any(e in series[tag] for e in ends[:max(0, i - 1)])
+
+    def first(tags):
+        return next((t for t in tags if t in on), None)
+
+    # Short-term: the total if there is one, else maturities + borrowings.
+    short_tags = [t for t in ("DebtCurrent", "ShortTermBorrowings") + _ST_MATURITIES + _ST_PAPER
+                  if t in on]
+    lines = [t for t in short_tags if not footnote(t)]
+    use = lines or [t for t in short_tags if t not in _ST_PAPER]   # McDonald's: inside the long-term line
+    due = next((t for t in _ST_MATURITIES if t in use), None)
+    if "DebtCurrent" in use:
+        parts = ["DebtCurrent"]
+    elif "ShortTermBorrowings" in use:
+        parts = ["ShortTermBorrowings"]
+        if due and not _borrowings_hold_maturities(series, ends[max(0, i - 11):i + 1]):
+            parts.append(due)
+    else:
+        parts = ([due] if due else []) + [t for t in _ST_PAPER if t in use]
+    if not parts:
+        notes = [t for t in _ST_NOTES if t in on]
+        parts = [max(notes, key=on.get)] if notes else []
+    short = sum(on[t] for t in parts)
+
+    tag = first(_LT_NONCURRENT) or first(_LT_TOTAL)
+    if tag:
+        long = on[tag]
+        if tag in _LT_TOTAL and parts and not lines:
+            # Equinix: a total, with its maturities only in the yearly note.
+            due_in = sum(on[t] for t in parts if t not in _ST_PAPER + ("ShortTermBorrowings",))
+            long = max(0.0, long - due_in)
+        return {"long": long, "short": short, "long_tag": tag, "short_tag": " + ".join(parts)}
+
+    evidence = {t: on[t] for t in _DEBT_EVIDENCE if on.get(t)}
+    notes = [t for t in _LT_NOTES if t in on]
+    if notes:
+        tag = max(notes, key=on.get)
+        whole = on[tag] + short
+        other = {t: v for t, v in evidence.items()
+                 if abs(v - whole) > 0.1 * whole and abs(v - on[tag]) > 0.1 * on[tag]}
+        if tag == "LongTermNotesAndLoans":
+            other = {t: v for t, v in other.items() if v > whole}
+        if not other:
+            return {"long": on[tag], "short": short, "long_tag": tag,
+                    "short_tag": " + ".join(parts)}
+        return {"unknown": True,
+                "reason": f"Only part of the borrowings on the {end} balance sheet is "
+                          f"tagged in a field that says what it is ({tag}); "
+                          f"{next(iter(other))} shows there is more."}
+
+    # No long-term borrowings on this sheet. None, or tagged another way?
+    dead = [series[t][max(past)]["val"] for t in _LT_NONCURRENT + _LT_TOTAL + _LT_NOTES
+            if (past := [e for e in series[t] if e < end])]
+    if any(dead) or any(v > max(short, 0.0) * 1.1 for v in evidence.values()):
+        return {"unknown": True,
+                "reason": f"This company's long-term borrowings are not tagged in the "
+                          f"standard fields on its {end} balance sheet, so its debt "
+                          f"can't be told from the filings."}
+    if not parts and not dead:
+        return {"reason": "No borrowings are tagged in this company's filings, so "
+                          "net debt cannot be told apart from a company that simply "
+                          "has none."}
+    return {"long": 0.0, "short": short, "long_tag": None, "short_tag": " + ".join(parts)}
+
+
+def balance_sheets(facts: dict | None) -> list[dict]:
+    """Every balance sheet on file, oldest first: {end, filed, form, long,
+    short, debt, cash, investments, net_debt, unknown, reason, tags}. `debt`
+    is None when the borrowings on it can't be told, `net_debt` when either
+    they or the cash can't, and `reason` says why."""
+    gaap = ((facts or {}).get("facts") or {}).get("us-gaap") or {}
+    series = {t: {r["end"]: r for r in instant_series(gaap[t])} if t in gaap else {}
+              for t in _SHEET_TAGS}
+    dates = {r["end"]: r for t in ("LiabilitiesAndStockholdersEquity", "Assets")
+             for r in instant_series(gaap.get(t) or {})}
+    if not dates:
+        dates = {e: r for t in _SHEET_TAGS for e, r in series[t].items()}
+    ends = sorted(dates)
+    out = []
+    for i, end in enumerate(ends):
+        d = _sheet_debt(series, ends, i)
+        cash_tag = next((t for t in _CASH if end in series[t]), None)
+        cash = series[cash_tag][end]["val"] if cash_tag else None
+        inv_tag = max((t for t in _INVESTMENTS if end in series[t]),
+                      key=lambda t: series[t][end]["val"], default=None)
+        inv = series[inv_tag][end]["val"] if inv_tag else 0.0
+        debt = d["long"] + d["short"] if "long" in d else None
+        reason = d.get("reason") or (
+            "" if cash_tag else f"No cash is tagged on the {end} balance sheet.")
+        out.append({"end": end, "filed": dates[end].get("filed"),
+                    "form": dates[end].get("form"),
+                    "long": d.get("long"), "short": d.get("short"), "debt": debt,
+                    "cash": cash, "investments": inv,
+                    "net_debt": debt - cash - inv if debt is not None and cash_tag else None,
+                    "unknown": bool(d.get("unknown") or (debt is not None and not cash_tag)),
+                    "reason": reason,
+                    "tags": {"long_term_debt": d.get("long_tag"),
+                             "short_term_debt": d.get("short_tag"),
+                             "cash": cash_tag, "short_investments": inv_tag}})
+    return out
+
 
 HISTORY_MAX_AGE_DAYS = 200     # the reach of a filed share count (share_history)
-_STALE_REACH_DAYS = 730
-
-
-def balance_history(facts: dict, names) -> dict:
-    """{name: dated series, oldest first} for balance-sheet metrics; [] for
-    one this company does not tag."""
-    out = {}
-    for name in names:
-        best = instant_pick(facts, name) if facts else None
-        out[name] = best[1] if best else []
-    return out
 
 
 def _days(a: str, b: str) -> int:
     return (date.fromisoformat(b[:10]) - date.fromisoformat(a[:10])).days
 
 
-def balance_on(history: dict, day: str,
-               max_age_days: int = HISTORY_MAX_AGE_DAYS) -> dict:
-    """{name: row or None}: each metric's last value dated on or before
-    `day`; None before the first, or when that one is over max_age_days old."""
-    out = {}
-    for name, rows in history.items():
-        i = bisect.bisect_right(rows, day[:10], key=lambda r: r["end"])
-        r = rows[i - 1] if i else None
-        out[name] = r if r is not None and _days(r["end"], day) <= max_age_days else None
-    return out
+def sheet_on(sheets: list[dict], day: str,
+             max_age_days: int | None = HISTORY_MAX_AGE_DAYS) -> dict | None:
+    """The balance sheet a company had on `day`: the last one dated on or
+    before it, or None when that is over max_age_days old, so a missed filing
+    is a gap and not a guess."""
+    i = bisect.bisect_right(sheets, day[:10], key=lambda r: r["end"])
+    if not i or (max_age_days is not None and _days(sheets[i - 1]["end"], day) > max_age_days):
+        return None
+    return sheets[i - 1]
 
 
-def stale_metrics(history: dict, day: str,
-                  max_age_days: int = HISTORY_MAX_AGE_DAYS) -> list[str]:
-    """Metrics reported in the two years before `day` whose last value is
-    now too old to stand for it: a concept the filer stopped tagging (Plug
-    Power's borrowings stop in 2024 while its balance sheets go on). A
-    history built on one would hold a stale figure, or none, for recent days.
-    One not reported for two years is absent, not stale."""
-    out = []
-    for name, rows in history.items():
-        past = [r for r in rows if r["end"] <= day[:10]]
-        if past and max_age_days < _days(past[-1]["end"], day) <= _STALE_REACH_DAYS:
-            out.append(name)
-    return out
+def net_debt(facts: dict, as_of: str | None = None) -> dict:
+    """Borrowings minus cash and short-term investments, all from the latest
+    balance sheet (v5.51).
+
+    A company that reports no borrowings at all is reported as N/A rather
+    than as zero net debt, because "we could not find the debt" and "there is
+    no debt" are different statements. `debt_unknown` says it is the first.
+    """
+    s = sheet_on(balance_sheets(facts), as_of or "9999-12-31", None)
+    if s is None:
+        return _na("This company does not report a balance sheet to the SEC "
+                   "in a machine-readable form.")
+    if s["net_debt"] is None:
+        return {**_na(s["reason"]), "as_of": s["end"], "debt_unknown": s["unknown"]}
+    def part(name, value):
+        return {"value": value, "concept": s["tags"][name], "as_of": s["end"],
+                "filed": s["filed"], "unit": "USD"}
+    return {"value": s["net_debt"], "debt": s["debt"],
+            "liquid": s["cash"] + s["investments"], "as_of": s["end"],
+            "components": {"long_term_debt": part("long_term_debt", s["long"]),
+                           "short_term_debt": part("short_term_debt", s["short"]),
+                           "cash": part("cash", s["cash"]),
+                           "short_investments": part("short_investments", s["investments"])},
+            "basis": "Long-term plus short-term borrowings, less cash and "
+                     "short-term investments, at the latest balance-sheet date",
+            "source": "SEC EDGAR Company Facts (XBRL)", "reason": ""}
+
 
 # ── SEC company metadata (SIC industry, fiscal year, exchange) ──────────────
 #
@@ -1615,6 +1976,9 @@ def _newest_period(facts: dict) -> str:
     is missing there is still a company filing accounts, and its newest fact
     of any kind says how recently. Read from the filings rather than from the
     clock, so the answer does not change with the date the app is run.
+
+    A date after the filing itself is a schedule, not a report (v5.51): Oracle
+    has tagged one for 2199 and Nucor one for 2027.
     """
     newest = ""
     for taxonomy in ("us-gaap", "ifrs-full"):
@@ -1622,7 +1986,7 @@ def _newest_period(facts: dict) -> str:
             for rows in (entry.get("units") or {}).values():
                 for r in rows or ():
                     end = r.get("end") or ""
-                    if end > newest:
+                    if end > newest and end <= (r.get("filed") or end):
                         newest = end
     return newest
 
@@ -1635,7 +1999,7 @@ def _days_between(a: str | None, b: str | None) -> float | None:
         return None
 
 
-def shares_outstanding(facts: dict) -> dict:
+def shares_outstanding(facts: dict, symbol: str | None = None) -> dict:
     """Shares currently outstanding, for market cap.
 
     Preferred: the cover-page count (`dei:EntityCommonStockSharesOutstanding`),
@@ -1651,56 +2015,128 @@ def shares_outstanding(facts: dict) -> dict:
     every ratio built on it. A cover-page count more than `_COVER_MAX_LAG`
     days behind the latest reported period is therefore treated as abandoned
     rather than as current.
+
+    The same limit holds for the average count (v5.51), and it is the newest
+    reported quarter's: the twelve-month average exists only once a year, so
+    Strategy's was 278 million from last year's report with 428 million in the
+    newest quarter. Berkshire last tagged one in 2015, in Class A shares; its
+    count comes from the covers share_history.py reads, which weighs the
+    classes (needs `symbol`).
     """
+    out = _shares_outstanding(facts, symbol)
+    if facts.get("_splits_unknown") and out.get("value"):
+        out["basis"] += (f". The split history could not be read just now: if the stock "
+                         f"split after {out.get('filed')}, this count and earnings per "
+                         f"share are still on the old shares")
+    return out
+
+
+def _shares_outstanding(facts: dict, symbol: str | None) -> dict:
+    newest = _newest_period(facts)
+
+    def behind(day) -> float:
+        return _days_between(day, newest) or 0.0
+
     dei = facts.get("facts", {}).get("dei") or {}
-    entry = dei.get("EntityCommonStockSharesOutstanding")
-    m_dil = metric(facts, "diluted_shares")
-    period = m_dil.get("period_end") or _newest_period(facts)
-    if entry:
-        rows = entry.get("units", {}).get("shares") or []
-        rows = [r for r in rows if r.get("val")]
-        if rows:
-            r = max(rows, key=lambda x: (x.get("end") or "", x.get("filed") or ""))
-            lag = _days_between(r.get("end"), period)
-            if lag is None or lag <= _COVER_MAX_LAG:
-                return {"value": float(r["val"]), "as_of": r.get("end"),
-                        "filed": r.get("filed"),
-                        "basis": "Shares outstanding from the latest filing "
-                                 "cover page",
-                        "source": "SEC EDGAR Company Facts (dei)", "reason": ""}
-            if m_dil.get("value"):
-                return {"value": m_dil["value"], "as_of": m_dil["period_end"],
-                        "filed": m_dil.get("filed"),
-                        "basis": (f"Average diluted shares over the trailing "
-                                  f"twelve months. This filer last tagged a "
-                                  f"cover-page share count for "
-                                  f"{r.get('end')}, {lag:.0f} days before its "
-                                  f"latest reported period, so that count is "
-                                  f"no longer current."),
-                        "source": "SEC EDGAR Company Facts (XBRL)",
-                        "reason": ""}
-    m = m_dil
-    if m["value"]:
-        return {"value": m["value"], "as_of": m["period_end"],
-                "filed": m.get("filed"),
-                "basis": "Average diluted shares over the trailing twelve "
-                         "months (this filer reports its cover-page share "
-                         "count per share class, which SEC Company Facts "
-                         "does not carry)",
+    rows = [r for r in ((dei.get("EntityCommonStockSharesOutstanding") or {})
+                        .get("units", {}).get("shares") or []) if r.get("val")]
+    why = ("this filer reports its cover-page share count per share class, "
+           "which SEC Company Facts does not carry")
+    if rows:
+        r = max(rows, key=lambda x: (x.get("end") or "", x.get("filed") or ""))
+        if behind(r.get("end")) <= _COVER_MAX_LAG:
+            return {"value": float(r["val"]), "as_of": r.get("end"),
+                    "filed": r.get("filed"),
+                    "basis": "Shares outstanding from the latest filing "
+                             "cover page",
+                    "source": "SEC EDGAR Company Facts (dei)", "reason": ""}
+        why = (f"this filer last tagged a cover-page share count for "
+               f"{r.get('end')}, {behind(r.get('end')):.0f} days before its latest "
+               f"reported period, so that count is no longer current")
+    avg = next((p for p in reversed(pit_series(facts, "diluted_shares")) if p["value"]), None)
+    if avg and behind(avg["period_end"]) <= _COVER_MAX_LAG:
+        return {"value": avg["value"], "as_of": avg["period_end"],
+                "filed": avg.get("filed"),
+                "basis": f"Average diluted shares over the {avg['span']} to "
+                         f"{avg['period_end']} ({why})",
                 "source": "SEC EDGAR Company Facts (XBRL)", "reason": ""}
-    return _na("No share count on file.")
+    return _weighed_covers(symbol, newest) or _na(
+        "No current share count on file." if rows or avg else "No share count on file.")
+
+
+def _weighed_covers(symbol: str | None, newest: str) -> dict | None:
+    """share_history.py's newest count, where it knows what each share class
+    is worth. None for the others: Visa's classes do not count one for one."""
+    if not symbol:
+        return None
+    try:
+        import share_history as _sh
+        if not _sh._weights(str(symbol)):                # noqa: SLF001
+            return None
+        got = _sh.get(symbol)
+    except Exception:  # noqa: BLE001
+        return None
+    last = got.get("latest") or {}
+    if got.get("status") != "ok" or not last.get("shares"):
+        return _na("Its share classes are being counted from its filings' cover "
+                   "pages; ask again in a minute.")
+    if (_days_between(last.get("as_of"), newest) or 0.0) > _COVER_MAX_LAG:
+        return None
+    return {"value": last["shares"], "as_of": last["as_of"], "filed": last.get("filed"),
+            "basis": "Every share class on the latest filing cover page, each at "
+                     "what it converts into",
+            "source": "SEC filings (cover page)", "reason": ""}
+
+
+def reports_missing(symbol: str, facts: dict) -> list[dict]:
+    """The 10-Qs and 10-Ks this company has filed since the newest one in its
+    Company Facts, newest first (v5.51). SEC's machine-readable data can lack
+    them for months: in December 2026 it had none of Citigroup's three 10-Qs
+    of the year. The last three days are left out, while SEC catches up."""
+    if _sec is None:
+        return []
+    try:
+        import share_history as _sh
+        have = _sh._filings(facts)                       # noqa: SLF001
+        newest = max((m["filed"] for m in have.values()), default="")
+        settled = (date.today() - timedelta(days=3)).isoformat()
+        return [{"form": r["form"], "date": r["date"], "after": newest}
+                for r in (_sec.filings(symbol) if newest else [])
+                if r.get("form") in ("10-Q", "10-K", "10-KT")
+                and r.get("accession") not in have and newest < r["date"] <= settled]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def missing_note(gone: list) -> str:
+    """What `reports_missing` found, for the page. "" when nothing."""
+    if not gone:
+        return ""
+    many = len(gone) > 1
+    return (f"SEC's machine-readable data for this company stops at the report "
+            f"filed {gone[-1]['after']}. "
+            + (f"The {len(gone)} filed since, the newest a {gone[0]['form']} on "
+               f"{gone[0]['date']}, are" if many else
+               f"The {gone[0]['form']} filed {gone[0]['date']} is")
+            + " not in it, so its earnings and balance sheet here are out of date.")
 
 
 def fundamentals(symbol: str, as_of: str | None = None) -> dict:
     """Everything Phase 1 needs from the filings, for one ticker."""
-    facts = company_facts(symbol)
+    facts = facts_today(symbol)
     elig = eligibility(facts)
+    gone = reports_missing(symbol, facts) if elig["ok"] and as_of is None else []
+    if len(gone) > 1:
+        # Half a year of reports is more than a caution: nothing built on what
+        # is left describes the company the price is for.
+        elig = {"ok": False, "reason": missing_note(gone) + " Nothing is rated until SEC adds them."}
     out = {"symbol": (symbol or "").upper(), "ok": elig["ok"],
            "reason": elig["reason"], "schema": SCHEMA_VERSION,
            "source": "SEC EDGAR Company Facts (XBRL)",
            "entity_name": (facts or {}).get("entityName") or "",
            "cik": (facts or {}).get("_cik"),
            "fetched_ts": (facts or {}).get("_fetched_ts"),
+           "reports_note": missing_note(gone),
            "metrics": {}}
     if not elig["ok"]:
         for name in CONCEPTS:
@@ -1724,7 +2160,7 @@ def fundamentals(symbol: str, as_of: str | None = None) -> dict:
             {"value": prior["value"], "period_end": prior["period_end"]}
             if prior.get("value") is not None else None)
 
-    out["shares_outstanding"] = shares_outstanding(facts)
+    out["shares_outstanding"] = shares_outstanding(facts, symbol)
     ocf = out["metrics"]["operating_cash_flow"]
     cap = out["metrics"]["capex"]
     if ocf.get("value") is not None and cap.get("value") is not None:

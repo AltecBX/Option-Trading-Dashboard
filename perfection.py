@@ -240,14 +240,29 @@ def dcf_value(revenue0, growth, fcf_margin_start, fcf_margin_end,
     return pv
 
 
+# What the two solvers search. An answer on an edge means "at least" or "at
+# most" that, and is worded so.
+_GROWTH_RANGE = (-0.50, 1.50)
+_MARGIN_RANGE = (0.0, 0.80)
+
+
+def _edge(v, rng) -> str:
+    """"over " or "under " when a solver stopped at the edge of its range."""
+    return "" if v is None else "over " if v >= rng[1] else "under " if v <= rng[0] else ""
+
+
 def implied_growth_solve(ev, revenue0, fcf_margin_start, fcf_margin_end,
                          years=5, discount=0.10, terminal_growth=0.025) -> float | None:
     """Revenue CAGR the current EV implies, by bisection (value is monotonic
-    in growth). Returns a decimal (0.18 = 18%/yr) or None."""
+    in growth). Returns a decimal (0.18 = 18%/yr) or None. None as well when
+    the end margin is not positive (v5.51): growth then only adds losses, no
+    rate explains the price, and the search used to stop at 150% a year and
+    score Oracle 100 for it."""
     target = _num(ev)
-    if target is None or target <= 0:
+    end = _num(fcf_margin_end)
+    if target is None or target <= 0 or end is None or end <= 0:
         return None
-    lo, hi = -0.50, 1.50
+    lo, hi = _GROWTH_RANGE
     f = lambda g: dcf_value(revenue0, g, fcf_margin_start, fcf_margin_end,
                             years, discount, terminal_growth)
     v_lo, v_hi = f(lo), f(hi)
@@ -276,7 +291,7 @@ def implied_margin_solve(ev, revenue0, growth, fcf_margin_start,
     target = _num(ev)
     if target is None or target <= 0:
         return None
-    lo, hi = 0.0, 0.80
+    lo, hi = _MARGIN_RANGE
     f = lambda m1: dcf_value(revenue0, growth, fcf_margin_start, m1,
                              years, discount, terminal_growth)
     v_lo, v_hi = f(lo), f(hi)
@@ -354,6 +369,8 @@ def build_execution_hurdle(d: dict, assumptions: dict) -> dict | None:
     req_margin = implied_margin_solve(ev, rev0, cons_g if cons_g is not None else implied_g,
                                       m_start, yrs, dr, tg)
 
+    g_edge, m_edge = _edge(implied_g, _GROWTH_RANGE), _edge(req_margin, _MARGIN_RANGE)
+
     gap_cons = (implied_g - cons_g) * 100.0 if cons_g is not None else None   # pp
     gap_hist = (implied_g - hist_g) * 100.0 if hist_g is not None else None   # pp
     margin_gap = (req_margin - m_best) * 100.0 if (req_margin is not None and m_best is not None) else None
@@ -372,17 +389,17 @@ def build_execution_hurdle(d: dict, assumptions: dict) -> dict | None:
     for tag, ddr, dtg in (("dr-1", -0.01, 0.0), ("dr+1", 0.01, 0.0),
                           ("tg-05", 0.0, -0.005), ("tg+05", 0.0, 0.005)):
         g = implied_growth_solve(ev, rev0, m_start, m_target, yrs, dr + ddr, tg + dtg)
-        sens[tag] = _rnd(g * 100.0, 1) if g is not None else None
+        sens[tag] = _rnd(g * 100.0, 1) if g is not None and not _edge(g, _GROWTH_RANGE) else None
 
     checklist = []
     if gap_cons is not None and gap_cons > 1.0:
-        checklist.append(f"Revenue must compound ~{implied_g * 100:.0f}%/yr for {yrs}y — "
+        checklist.append(f"Revenue must compound {g_edge or '~'}{implied_g * 100:.0f}%/yr for {yrs}y — "
                          f"{gap_cons:.1f}pp ABOVE the ~{cons_g * 100:.0f}% analysts model")
     if margin_gap is not None and margin_gap > 1.0:
-        checklist.append(f"FCF margin must reach ~{req_margin * 100:.0f}% — above the "
+        checklist.append(f"FCF margin must reach {m_edge or '~'}{req_margin * 100:.0f}% — above the "
                          f"~{m_best * 100:.0f}% best of the last 3 years")
     if gap_hist is not None and gap_hist > 2.0 and hist_g is not None:
-        checklist.append(f"Growth must ACCELERATE: price implies ~{implied_g * 100:.0f}%/yr vs "
+        checklist.append(f"Growth must ACCELERATE: price implies {g_edge or '~'}{implied_g * 100:.0f}%/yr vs "
                          f"~{hist_g * 100:.0f}% actually delivered over 3y")
     rev_disp = d.get("revisions_direction")
     val_pct = _num(d.get("valuation_hist_pctile"))
@@ -397,20 +414,21 @@ def build_execution_hurdle(d: dict, assumptions: dict) -> dict | None:
     up, down = [], []
     if gap_cons is not None:
         (up if gap_cons > 0 else down).append(
-            f"Price implies {implied_g * 100:.1f}%/yr revenue growth vs consensus {cons_g * 100:.1f}% "
+            f"Price implies {g_edge}{implied_g * 100:.1f}%/yr revenue growth vs consensus {cons_g * 100:.1f}% "
             f"({gap_cons:+.1f}pp)")
     if margin_gap is not None:
         (up if margin_gap > 0 else down).append(
-            f"Required FCF margin {req_margin * 100:.1f}% vs best-3y {m_best * 100:.1f}%")
+            f"Required FCF margin {m_edge}{req_margin * 100:.1f}% vs best-3y {m_best * 100:.1f}%")
     if gap_hist is not None and gap_hist <= 0:
         down.append(f"Implied growth is BELOW the delivered 3y CAGR ({hist_g * 100:.1f}%)")
 
     return _component(
         "execution_hurdle", "Implied execution hurdle", score, cov,
-        {"implied_rev_cagr_pct": _rnd(implied_g * 100, 1),
+        {"implied_rev_cagr_pct": _rnd(implied_g * 100, 1), "implied_edge": g_edge,
          "consensus_rev_growth_pct": _rnd(cons_g * 100, 1) if cons_g is not None else None,
          "revenue_cagr_3y_pct": _rnd(hist_g * 100, 1) if hist_g is not None else None,
          "required_fcf_margin_pct": _rnd(req_margin * 100, 1) if req_margin is not None else None,
+         "required_edge": m_edge,
          "fcf_margin_ttm_pct": _rnd(m_now * 100, 1) if m_now is not None else None,
          "fcf_margin_best_pct": _rnd(m_best * 100, 1) if m_best is not None else None,
          "market_cap": d.get("market_cap"), "enterprise_value": ev,
@@ -419,7 +437,7 @@ def build_execution_hurdle(d: dict, assumptions: dict) -> dict | None:
          "required_margin_gap_pp": _rnd(margin_gap, 1)},
         up, down,
         (f"Reverse DCF: at a {dr * 100:.0f}% discount rate and {tg * 100:.1f}% terminal growth, "
-         f"today's enterprise value requires ~{implied_g * 100:.1f}%/yr revenue growth for {yrs} years "
+         f"today's enterprise value requires {g_edge or '~'}{implied_g * 100:.1f}%/yr revenue growth for {yrs} years "
          f"at a {m_target * 100:.0f}% end FCF margin."),
         d.get("sources_execution") or [],
         {"assumptions": {"horizon_years": yrs, "discount_rate": dr, "terminal_growth": tg,
@@ -452,7 +470,7 @@ def build_valuation_stretch(d: dict) -> dict | None:
     up, down = [], []
     if hist_pct is not None:
         (up if hist_pct >= 70 else down).append(
-            f"Trailing EV/S in the {hist_pct:.0f}th percentile of its own {d.get('evs_hist_years', 3)}y history")
+            f"Trailing EV/S in the {hist_pct:.0f}th percentile of its own {d.get('evs_hist_years', 3):g}y history")
     if peer_pct is not None:
         (up if peer_pct >= 70 else down).append(
             f"Forward P/E richer than {peer_pct:.0f}% of {d.get('peer_count', 0)} {d.get('peer_basis', 'sector')} peers")
@@ -467,6 +485,7 @@ def build_valuation_stretch(d: dict) -> dict | None:
          "ev_to_ebitda": d.get("ev_to_ebitda"), "peg": peg,
          "price_to_fcf": d.get("price_to_fcf"), "fcf_yield_pct": d.get("fcf_yield_pct")},
         {"evs_hist_pctile": _rnd(hist_pct, 0), "pe_hist_pctile": _rnd(pe_hist_pct, 0),
+         "evs_hist_years": d.get("evs_hist_years"),
          "peer_fwd_pe_pctile": _rnd(peer_pct, 0), "peer_median_fwd_pe": d.get("peer_median_fwd_pe"),
          "evs_expansion_pct": {"d30": _rnd(exp30, 1), "d90": _rnd(exp90, 1), "d180": _rnd(exp180, 1)}},
         up, down,

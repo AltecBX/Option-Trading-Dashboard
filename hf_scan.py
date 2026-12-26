@@ -36,7 +36,9 @@ HEDGE_FUND_INTEL.md §5b, §5e.
 from __future__ import annotations
 
 import json
+import sys
 import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -50,6 +52,7 @@ import hf_pulse as P
 import hf_replay as RP
 import hf_report as RPT
 import hf_sources as S
+import phone_push
 
 HF_SCAN_VERSION = "1.2.0"
 
@@ -81,6 +84,7 @@ _POSITIONS_FN = None         # () -> each read manager's largest positions
 _ALERT_FN = None             # (title, message, priority) -> a result, or None
 _PUSH_READY_FN = None        # () -> can anything actually be delivered right now
 _LOCK = threading.RLock()
+_ALERT_RUN = threading.Lock()    # one check at a time: two workers at once sent it twice
 _STATE: dict = {"board": None, "as_of": None, "refreshing": False, "thread": None,
                 "error": None, "sources": {}, "week": None,
                 "report": None, "report_week": None, "report_at": None,
@@ -1565,13 +1569,17 @@ def data_week(row: dict) -> str | None:
 
 
 def stored_readings() -> list[dict]:
-    """The weeks the board itself recorded, keyed by the data they describe."""
-    out = []
-    for h in history(400):
+    """The weeks the board itself recorded, keyed by the data they describe.
+
+    One reading a week (v5.51): until a new futures report is out, the next
+    week's board reads the same one again. The first of them is kept; the
+    later one also had what came out after that week."""
+    out: dict[str, dict] = {}
+    for h in history(400):             # newest first, so the earliest board wins
         wk = data_week(h)
         if wk:
-            out.append({"week": wk, "verdicts": h.get("verdicts") or {}})
-    return out
+            out[wk] = {"week": wk, "verdicts": h.get("verdicts") or {}}
+    return sorted(out.values(), key=lambda r: r["week"], reverse=True)
 
 
 def replayed_readings() -> list[dict]:
@@ -2187,6 +2195,14 @@ def push_ready() -> bool:
 
 
 def check_alerts(send: bool = True) -> dict:
+    """What deserves a push; see _check_alerts. A preview needs no turn."""
+    if not send:
+        return _check_alerts(send=False)
+    with _ALERT_RUN:
+        return _check_alerts()
+
+
+def _check_alerts(send: bool = True) -> dict:
     """Decide what deserves a push, send it, and remember that it went.
 
     `send=False` answers the same question without delivering anything,
@@ -2222,35 +2238,35 @@ def check_alerts(send: bool = True) -> dict:
         return card
     if not send:
         return card
-    delivered = []
+    delivered, refused = [], set()
     for row in card["send"]:
         words = row.get("rendered") or AL.render(row)
-        ok = False
-        if _ALERT_FN is not None:
-            try:
-                res = _ALERT_FN(words["title"], words["message"], words.get("priority", 0))
-                # A sender that could not deliver says so in its result. Only
-                # a real delivery is recorded as one; anything else stays
-                # unsent so it can go out once a provider exists.
-                ok = bool(res.get("ok")) if isinstance(res, dict) else res is not None
-            except Exception as exc:  # noqa: BLE001
-                row["error"] = str(exc)[:200]
+        # Only a real delivery is recorded as one. One the provider refused is
+        # not remembered at all, so the next run tries it again (v5.51: it
+        # was filed under "seen", and one refusal silenced it for good).
+        did = phone_push.send(_ALERT_FN, words["title"], words["message"], priority=words.get("priority", 0))
+        if did == phone_push.FAILED:
+            refused.add(row["key"])
+            if row["kind"] == AL.CROWDING:
+                card["crowding_state"][row["market_key"]] = row["was"]
         delivered.append({"key": row["key"], "kind": row["kind"],
-                          "at": card["as_of"], "sent": ok,
+                          "at": card["as_of"], "sent": did == phone_push.SENT,
                           "title": words["title"], "message": words["message"]})
     # Everything SEEN is remembered, not only what was delivered — a held
     # alert must never arrive later dressed as new.
     keep = int(_alert_knob("keep_sent"))
     already = {s.get("key") for s in store["sent"]}
     for key in card["remember"]:
-        if key not in already:
+        if key not in already and key not in refused:
             row = next((d for d in delivered if d["key"] == key), None)
             store["sent"].append(row or {"key": key, "at": card["as_of"], "sent": False,
                                          "kind": next((c["kind"] for c in card["send"] + card["held"]
                                                        if c["key"] == key), None)})
     store["sent"] = store["sent"][-keep:]
     store["crowding_state"] = card["crowding_state"]
-    store["primed"] = True
+    # A pass before the first EDGAR sweep has not seen the filings yet, and
+    # calling it the first run would make a week of them look new (v5.51).
+    store["primed"] = store["primed"] or funds.get("last_sweep", True) is not None
     save_alerts(store)
     card["delivered"] = delivered
     return card
@@ -2280,7 +2296,7 @@ def alerts_check() -> dict:
     with _LOCK:
         _STATE["alert_error"] = None
     return {"ok": True, "checked": True,
-            "n_sent": len(card.get("delivered") or []),
+            "n_sent": sum(1 for d in card.get("delivered") or [] if d["sent"]),
             "n_would_send": card.get("n_send") or 0,
             "n_held": len(card.get("held") or []),
             "can_send": push_ready(),
@@ -2304,3 +2320,50 @@ def alerts() -> dict:
             "kinds": list(_alert_knob("kinds") or AL.DEFAULT_KINDS),
             "cap_per_run": int(_alert_knob("cap_per_run")),
             "note": preview.get("note")}
+
+
+# ── the background check (v5.51) ─────────────────────────────────────────────
+#
+# Both layers refreshed only when somebody opened the tab, so the alerts,
+# which are for the days nobody does, had nothing to go on.
+
+CHECK_FIRST_S = 300           # after boot, when the app's own start-up calls are done
+CHECK_EVERY_S = 1800
+CHECK_HOURS = (6, 22)         # ET. EDGAR's daily index is out about 10 PM: the 6 AM look has it
+_THREAD: threading.Thread | None = None
+
+
+def background_tick() -> bool:
+    """One look by each layer, then the alerts. Every call here is the one
+    the tab makes, so each source is still read only as often as its own
+    refresh setting allows. False when it is not the time to look."""
+    if not S.available() or not CHECK_HOURS[0] <= _now().hour < CHECK_HOURS[1]:
+        return False
+    funds = _funds()
+    board = snapshot()
+    # Not before this week's board and the filings are in: the report would
+    # gather the board a second time, or go out without the funds.
+    if board.get("week") == week_key(_today()) and funds.get("last_sweep"):
+        report()
+    alerts_check()            # also what tries a refused push again
+    return True
+
+
+def _loop() -> None:
+    time.sleep(CHECK_FIRST_S)
+    while True:
+        try:
+            background_tick()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hf_scan] background check failed: {exc}", file=sys.stderr)
+        time.sleep(CHECK_EVERY_S)
+
+
+def start_scheduler() -> None:
+    """Called once, from serve(). Nothing to do without a network."""
+    global _THREAD
+    with _LOCK:
+        if not S.available() or (_THREAD is not None and _THREAD.is_alive()):
+            return
+        _THREAD = threading.Thread(target=_loop, name="hf-background", daemon=True)
+        _THREAD.start()

@@ -14,6 +14,8 @@ import gzip
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 from datetime import date, datetime, timedelta, timezone
@@ -880,6 +882,18 @@ class TheWeekAReadingDescribes(Base):
         # The board built at NOW reads CFTC dated 2026-09-01 (2026-W36).
         self.assertIn("2026-W36", weeks)
 
+    def test_two_boards_that_read_one_futures_report_are_one_reading(self):
+        # Until Friday's report is out, Monday's board reads the same one as
+        # last week's. Both were graded, so that week counted twice (v5.51).
+        for week, as_of, verdict in (("2026-W36", "2026-09-01", "ADDING"), ("2026-W37", "2026-09-01", "REDUCING"),
+                                     ("2026-W38", "2026-09-15", "ADDING")):
+            SC._save_snapshot({"week": week, "as_of": "x", "cftc_as_of": as_of,  # noqa: SLF001
+                               "exposure": {"verdict": verdict}})
+        rows = SC.stored_readings()
+        self.assertEqual([r["week"] for r in rows], ["2026-W38", "2026-W36"])
+        self.assertEqual(rows[1]["verdicts"]["exposure"], "ADDING",
+                         "the board that was in hand first: a later one knows more than that week did")
+
 
 class TheReplayWiring(Base):
     def _cftc(self):
@@ -1158,7 +1172,7 @@ class TheAlertLayer(Base):
         self.sent = []
         self.alert_funds = {"managers": [], "new_filings": [
             {"form": "SC 13D", "accession": "0001", "manager": "Elliott Management",
-             "key": "elliott", "company": "ACME Corp", "filed": "2026-09-04", "cik": 1}]}
+             "key": "elliott", "issuer": "ACME Corp", "filed": "2026-09-04", "cik": 1}]}
 
     def _sender(self, title, msg, priority=0):
         self.sent.append((title, msg, priority))
@@ -1183,7 +1197,7 @@ class TheAlertLayer(Base):
         SC.check_alerts()
         self.alert_funds["new_filings"].append(
             {"form": "SC 13D", "accession": "0002", "manager": "Starboard Value",
-             "key": "starboard", "company": "Beta Inc", "filed": "2026-09-05", "cik": 2})
+             "key": "starboard", "issuer": "Beta Inc", "filed": "2026-09-05", "cik": 2})
         out = SC.check_alerts()
         self.assertEqual(out["n_send"], 1)
         self.assertEqual(len(self.sent), 1)
@@ -1198,7 +1212,7 @@ class TheAlertLayer(Base):
         SC.check_alerts()
         self.alert_funds["new_filings"].append(
             {"form": "SC 13D", "accession": "0002", "manager": "Starboard Value",
-             "key": "starboard", "company": "Beta Inc", "filed": "2026-09-05", "cik": 2})
+             "key": "starboard", "issuer": "Beta Inc", "filed": "2026-09-05", "cik": 2})
         SC.check_alerts()
         SC.check_alerts()
         SC.check_alerts()
@@ -1218,7 +1232,7 @@ class TheAlertLayer(Base):
         SC.check_alerts()
         self.alert_funds["new_filings"].append(
             {"form": "SC 13D", "accession": "0003", "manager": "Trian", "key": "trian",
-             "company": "Gamma Ltd", "filed": "2026-09-05", "cik": 3})
+             "issuer": "Gamma Ltd", "filed": "2026-09-05", "cik": 3})
         preview = SC.check_alerts(send=False)
         self.assertEqual(preview["n_send"], 1)
         self.assertEqual(self.sent, [], "a preview must not push")
@@ -1239,7 +1253,7 @@ class TheAlertLayer(Base):
         for i in (2, 3):
             self.alert_funds["new_filings"].append(
                 {"form": "SC 13D", "accession": f"x{i}", "manager": f"M{i}", "key": f"m{i}",
-                 "company": f"C{i}", "filed": "2026-09-05", "cik": i})
+                 "issuer": f"C{i}", "filed": "2026-09-05", "cik": i})
         SC.check_alerts()
         self.assertEqual(len(calls), 2, "the second was still attempted")
 
@@ -1281,9 +1295,67 @@ class TheAlertLayer(Base):
         SC.save_alerts(store)
         self.alert_funds["new_filings"].append(
             {"form": "SC 13D", "accession": "cap", "manager": "M", "key": "m",
-             "company": "C", "filed": "2026-09-05", "cik": 9})
+             "issuer": "C", "filed": "2026-09-05", "cik": 9})
         SC.check_alerts()
         self.assertLessEqual(len(SC.load_alerts()["sent"]), int(SC._alert_knob("keep_sent")))  # noqa: SLF001
+
+
+class TheBackgroundCheck(Base):
+    """An alert is for someone who is not looking. Until v5.51 nothing ran
+    unless the Hedge Funds tab was open (v5.51)."""
+
+    def setUp(self):
+        super().setUp()
+        self.looks, self.sent, self.at = 0, [], NOW.replace(hour=9)
+        self.funds = {"managers": [], "new_filings": [], "last_sweep": "2026-09-06T08:00:00"}
+
+        def funds_fn():
+            self.looks += 1
+            return self.funds
+        SC.configure(data_dir=self.tmp.name, now_fn=lambda: self.at, funds_fn=funds_fn,
+                     alert_fn=lambda t, m, priority=0: self.sent.append(m) or {"ok": True},
+                     push_ready_fn=lambda: True)
+        self.kicked = []
+        for name in ("_kick", "_kick_report"):
+            p = mock.patch.object(SC, name, lambda name=name: self.kicked.append(name))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_filing_reaches_the_phone_with_no_tab_open(self):
+        self.assertTrue(SC.background_tick())
+        self.funds["new_filings"].append(
+            {"form": "SCHEDULE 13D", "accession": "B1", "manager": "Trian", "key": "trian",
+             "issuer": "Beta", "filed": "2026-09-05", "cik": 2})
+        self.at += timedelta(minutes=30)
+        SC.background_tick()
+        self.at += timedelta(minutes=30)
+        SC.background_tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("_kick", self.kicked, "the Pulse is asked, and refreshes at its own pace")
+
+    def test_the_report_waits_for_this_week_s_board(self):
+        SC.background_tick()
+        self.assertNotIn("_kick_report", self.kicked, "it would build the board a second time")
+        SC._STATE.update(board={"week": SC.week_key(self.at.date())}, as_of=self.at.isoformat())  # noqa: SLF001
+        SC.background_tick()
+        self.assertIn("_kick_report", self.kicked)
+
+    def test_nothing_runs_at_night(self):
+        for hour in (0, 5, 22, 23):
+            self.at = NOW.replace(hour=hour)
+            self.assertFalse(SC.background_tick())
+        self.assertEqual((self.looks, self.kicked), (0, []))
+
+    def test_nothing_runs_without_a_network(self):
+        with mock.patch.dict(os.environ, {"JERRY_NO_NET": "1"}):
+            self.assertFalse(SC.background_tick())
+            SC.start_scheduler()
+        self.assertEqual(self.looks, 0)
+        self.assertFalse([t for t in threading.enumerate() if t.name == "hf-background"])
+
+    def test_the_app_starts_it(self):
+        src = (Path(__file__).parent / "options_dashboard.py").read_text(encoding="utf-8")
+        self.assertTrue("_hfscan.start_scheduler()" in src[src.index("\ndef serve("):])
 
 
 class WhetherAPushCouldActuallyBeDelivered(Base):
@@ -1297,7 +1369,7 @@ class WhetherAPushCouldActuallyBeDelivered(Base):
         self.sent = []
         self.funds_with = {"managers": [], "new_filings": [
             {"form": "SC 13D", "accession": "Z1", "manager": "Elliott Management",
-             "key": "elliott", "company": "ACME Corp", "filed": "2026-09-04", "cik": 1}]}
+             "key": "elliott", "issuer": "ACME Corp", "filed": "2026-09-04", "cik": 1}]}
 
     def test_a_sender_that_reports_no_provider_is_not_ready(self):
         # Exactly the live shape: _push_notify returns this when nothing is set up.
@@ -1316,7 +1388,7 @@ class WhetherAPushCouldActuallyBeDelivered(Base):
         SC.check_alerts()
         self.funds_with["new_filings"].append(
             {"form": "SC 13D", "accession": "Z2", "manager": "Trian", "key": "trian",
-             "company": "Beta", "filed": "2026-09-05", "cik": 2})
+             "issuer": "Beta", "filed": "2026-09-05", "cik": 2})
         SC.check_alerts()
         self.assertEqual([s for s in SC.load_alerts()["sent"] if s.get("sent")], [],
                          "nothing went anywhere, so nothing may be recorded as sent")
@@ -1330,7 +1402,7 @@ class WhetherAPushCouldActuallyBeDelivered(Base):
         SC.check_alerts()
         self.funds_with["new_filings"].append(
             {"form": "SC 13D", "accession": "Z3", "manager": "Icahn", "key": "icahn",
-             "company": "Gamma", "filed": "2026-09-05", "cik": 3})
+             "issuer": "Gamma", "filed": "2026-09-05", "cik": 3})
         SC.check_alerts()
         SC.configure(data_dir=self.tmp.name, now_fn=lambda: NOW,
                      funds_fn=lambda: self.funds_with,
@@ -1338,7 +1410,7 @@ class WhetherAPushCouldActuallyBeDelivered(Base):
                      push_ready_fn=lambda: True)
         self.funds_with["new_filings"].append(
             {"form": "SC 13D", "accession": "Z4", "manager": "Jana", "key": "jana",
-             "company": "Delta", "filed": "2026-09-06", "cik": 4})
+             "issuer": "Delta", "filed": "2026-09-06", "cik": 4})
         SC.check_alerts()
         self.assertEqual(len(self.sent), 1, "only the new one — the backlog is not replayed")
 
@@ -1350,11 +1422,74 @@ class WhetherAPushCouldActuallyBeDelivered(Base):
         SC.check_alerts()
         self.funds_with["new_filings"].append(
             {"form": "SC 13D", "accession": "Z5", "manager": "Trian", "key": "trian",
-             "company": "Beta", "filed": "2026-09-05", "cik": 2})
+             "issuer": "Beta", "filed": "2026-09-05", "cik": 2})
         out = SC.check_alerts()
         self.assertEqual(out["n_send"], 1, "it was selected")
         self.assertEqual([s for s in SC.load_alerts()["sent"] if s.get("sent")], [],
                          "but the provider said no, so it is not recorded as delivered")
+
+    def _wire(self, answer):
+        SC.configure(data_dir=self.tmp.name, now_fn=lambda: NOW,
+                     funds_fn=lambda: self.funds_with,
+                     alert_fn=lambda t, m, priority=0: self.sent.append(m) or answer["is"],
+                     push_ready_fn=lambda: True)
+
+    def test_a_refused_push_goes_out_on_the_next_run_and_then_never_again(self):
+        # It was filed under "seen", so one refusal silenced it for good.
+        answer = {"is": {"ok": False, "configured": True}}
+        self._wire(answer)
+        SC.check_alerts()
+        self.funds_with["new_filings"].append(
+            {"form": "SCHEDULE 13D", "accession": "Z7", "manager": "Trian", "key": "trian",
+             "issuer": "Beta", "filed": "2026-09-05", "cik": 2})
+        self.assertEqual(SC.alerts_check()["n_sent"], 0, "a refused push is not a sent one")
+        answer["is"] = {"ok": True}
+        self.assertEqual(SC.alerts_check()["n_sent"], 1)
+        SC.check_alerts()
+        self.assertEqual(len(self.sent), 2, "one refused, one delivered")
+
+    def test_a_refused_crowding_push_is_still_a_change_on_the_next_run(self):
+        def board(state):
+            return {"crowding": {"markets": [{"key": "sp500", "market": "S&P 500", "state": state,
+                                              "side": "long", "as_of": "2026-09-01"}]}}
+        answer = {"is": {"ok": True}}
+        self._wire(answer)
+        SC._STATE["board"] = board("NORMAL")  # noqa: SLF001
+        SC.check_alerts()
+        SC._STATE["board"] = board("CROWDED")  # noqa: SLF001
+        answer["is"] = {"ok": False, "configured": True}
+        SC.check_alerts()
+        answer["is"] = {"ok": True}
+        SC.check_alerts()
+        SC.check_alerts()
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("just became crowded", self.sent[-1])
+
+    def test_filings_not_swept_yet_do_not_count_as_a_first_look(self):
+        # The Pulse can finish before the first EDGAR sweep. Calling that the
+        # first run would make the whole week of filings look new.
+        full = list(self.funds_with["new_filings"])
+        self.funds_with.update(new_filings=[], last_sweep=None)
+        self._wire({"is": {"ok": True}})
+        SC.check_alerts()
+        self.assertFalse(SC.load_alerts()["primed"])
+        self.funds_with.update(new_filings=full, last_sweep="2026-09-06T08:00:00")
+        SC.check_alerts()
+        self.assertTrue(SC.load_alerts()["primed"])
+        self.assertEqual(self.sent, [])
+
+    def test_two_workers_checking_at_once_send_it_once(self):
+        self._wire({"is": {"ok": True}})
+        SC.check_alerts()
+        self.funds_with["new_filings"].append(
+            {"form": "SCHEDULE 13D", "accession": "Z8", "manager": "Trian", "key": "trian",
+             "issuer": "Beta", "filed": "2026-09-05", "cik": 2})
+        slow = SC._ALERT_FN  # noqa: SLF001
+        SC._ALERT_FN = lambda t, m, priority=0: (time.sleep(0.1), slow(t, m))[1]  # noqa: SLF001
+        workers = [threading.Thread(target=SC.check_alerts) for _ in range(3)]
+        [w.start() for w in workers]
+        [w.join() for w in workers]
+        self.assertEqual(len(self.sent), 1)
 
     def test_a_successful_delivery_is_recorded(self):
         SC.configure(data_dir=self.tmp.name, now_fn=lambda: NOW,
@@ -1364,7 +1499,7 @@ class WhetherAPushCouldActuallyBeDelivered(Base):
         SC.check_alerts()
         self.funds_with["new_filings"].append(
             {"form": "SC 13D", "accession": "Z6", "manager": "Trian", "key": "trian",
-             "company": "Beta", "filed": "2026-09-05", "cik": 2})
+             "issuer": "Beta", "filed": "2026-09-05", "cik": 2})
         SC.check_alerts()
         self.assertEqual(len([s for s in SC.load_alerts()["sent"] if s.get("sent")]), 1)
 

@@ -829,6 +829,29 @@ class TestOutcomesAreSeparateRecords(WiredCase):
         self.assertEqual(again["scored"], 0)
         self.assertEqual(again["already"], 1)
 
+    def test_a_friday_is_scored_on_the_monday(self):
+        # Only the calendar day before was looked at, and the day before a
+        # Monday is a Sunday: no Friday was ever scored, nor the day before a
+        # holiday, nor any day the app was down the evening after (v5.51).
+        days = [kle.bar_date(b) for b in self.us[-8:-1]]
+        for day in days:
+            self._snapshot_for(day)
+        self.assertIn(4, [datetime.fromisoformat(d).weekday() for d in days], "a Friday is among them")
+        last = datetime.fromisoformat(days[-1])
+        monday = last + timedelta(days=(7 - last.weekday()) % 7 or 7)
+        self.now = monday.replace(hour=16, minute=45, tzinfo=ET)
+        got = kc._cycle(now_kst=self.now.astimezone(KST), now_et=self.now)
+        self.assertIn("evaluate", got["acted"])
+        scored = [r["et_date"] for r in kc.read_records(30, kinds=[kc.KIND_OUTCOME])]
+        self.assertEqual(sorted(scored), sorted(days))
+        self.assertEqual(kc.evaluate()["scored"], 0, "and each only once")
+
+    def test_today_is_not_scored_before_its_bar_is_final(self):
+        day = kle.bar_date(self.us[-1])
+        self._snapshot_for(day)
+        self.now = datetime.fromisoformat(f"{day}T16:45:00").replace(tzinfo=ET)
+        self.assertEqual(kc.evaluate()["scored"], 0)
+
 
 # ── §18 the forward scorecard ───────────────────────────────────────────────
 

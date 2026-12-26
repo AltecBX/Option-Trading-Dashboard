@@ -222,6 +222,16 @@ class TestPathsAndBounds(unittest.TestCase):
         self.assertLessEqual(t["50"]["expected_days_if_hit"], t["90"]["expected_days_if_hit"])
         self.assertIn("MODELED", a["basis"])
 
+    def test_paths_run_for_the_whole_horizon_part_days_included(self):
+        """Thursday 1:24 PM is 1.4 sessions from Friday's close. The paths
+        ran one, and a half session ran as a whole one."""
+        for left in (0.4, 1.0, 1.4, 1.6, 4.0):
+            sd = 0.4 * math.sqrt(left / sp.TD)
+            want = sp.N((math.log(100 / 98.5) - sd * sd / 2) / sd)     # keeps some of the 0.50
+            got = sp.profit_path_stats(100, 99, 0.4, 0.4, 1, "put", 0.5, n_paths=20000, sessions=left)
+            with self.subTest(sessions=left):
+                self.assertAlmostEqual(want, got["p_profit_expiry"], delta=0.012)
+
     def test_paths_touch_agrees_with_the_closed_form_within_monte_carlo_error(self):
         a = sp.profit_path_stats(100, 90, 0.3, 0.30, 45, "put", 1.2, n_paths=4000, seed=5)
         closed_daily = sp.p_touch(100, 90, 0.3, 45 / 365, "daily")

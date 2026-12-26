@@ -35,7 +35,7 @@ THE CHECK THAT PREVENTS RATHER THAN REPORTS
 
 Given the origin host, the certificate's expiry is readable directly, and a
 warning fourteen days out turns a market-hours outage into a calm evening's
-work. The origin host is optional: without it the other two probes still
+work. It is a warning, once a day in the evening, and never a red run. The origin host is optional: without it the other two probes still
 run, and the monitor says the check was skipped rather than implying it
 passed.
 """
@@ -47,6 +47,7 @@ import os
 import socket
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -56,12 +57,18 @@ SCHEMA = "uptime/v1"
 TIMEOUT = 20
 CERT_WARN_DAYS = 14        # warn this far ahead of expiry
 CERT_CRITICAL_DAYS = 3
-RUNBOOK = "OPERATIONS.md -> Fix \"Invalid SSL certificate\" / Error 526"
+CONFIRM_TRIES, CONFIRM_WAIT = 2, 45   # asked again before a run is called red
+RUNBOOK = ("Cloudflare -> SSL/TLS -> Overview -> set it to Full, not Full "
+           "(strict). OPERATIONS.md -> Fix \"Invalid SSL certificate\" / Error 526")
 
-# Alert on the first failure, then once an hour while it stays broken. At a
-# ten-minute cadence that is every sixth consecutive failure: enough to keep
-# a real outage in front of you, few enough that the phone stays usable.
+# Alert on the first failure, then on every sixth in a row. That was meant as
+# "once an hour" at a ten-minute cadence, but GitHub runs this schedule only
+# every three to seven hours (measured, December 2026). The hourly reminder
+# is the app's own watch now (front_door.py); this is the backstop for the
+# day the app itself is what died.
 REALERT_EVERY = 6
+HISTORY = 12               # earlier runs read back to tell a new failure from an old one
+WARN_DAY_STARTS = 22       # UTC, about 5 PM in New York: the certificate warning is evening work
 
 NTFY_DEFAULT = "https://ntfy.sh"
 
@@ -107,6 +114,29 @@ def classify_health(status, body, error):
         return (False, "WRONG BODY",
                 "The site answered 200 but not with the app's data.")
     return (True, "OK", "Reached the app through Cloudflare.")
+
+
+def classify_open_health(status, body, error):
+    """The health probe with no password (v5.51): GET /healthz, the one path
+    that answers "ok" and nothing about the app. It needs one Cloudflare
+    Access exception for that path. Without it Access answers for the app,
+    and the result is None: this check cannot see, which is neither healthy
+    nor broken. The service-token probe needed three secrets that were never
+    set, so from September to December every run was green and checked
+    nothing."""
+    if not error:
+        if status == 200:
+            if (body or "").strip() == "ok":
+                return (True, "OK", "Reached the app through Cloudflare.")
+            return (False, "WRONG BODY",
+                    "The health address answered 200 but not from the app.")
+        login = status in (301, 302, 303, 307, 308)
+        if login or (status == 403 and "origin check failed" not in (body or "")):
+            return (None, "NOT SET UP",
+                    "Cloudflare's login answered instead of the app, so this "
+                    "check cannot tell whether the app is up. Let /healthz "
+                    "past the login: OPERATIONS.md, 'Switching the alarm on'.")
+    return classify_health(status, body, error)
 
 
 def ntfy_base(raw):
@@ -179,11 +209,34 @@ def consecutive_failures(conclusions):
     return n
 
 
-def should_alert(failures):
-    """First failure, then once an hour. Never silent on a new outage."""
+def should_alert(failures, run_number=0):
+    """First failure, then every sixth. Never silent on a new outage.
+
+    Past HISTORY failures the count stands still, because no more runs are
+    read back, and the reminders stopped for good (v5.51). From there the
+    workflow's own run number, which goes up by one a run, keeps the beat."""
     if failures <= 0:
         return False
+    if failures > HISTORY and run_number:
+        failures = run_number
     return failures == 1 or failures % REALERT_EVERY == 0
+
+
+def _warn_day(when):
+    return (when - _dt.timedelta(hours=WARN_DAY_STARTS)).date()
+
+
+def first_run_of_the_day(runs, now):
+    """Has no earlier run looked since the day's warning became due? With no
+    history to read the answer is yes: noisier, never quieter."""
+    for r in runs:
+        try:
+            then = _dt.datetime.fromisoformat(str(r.get("run_started_at")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if _warn_day(then) == _warn_day(now):
+            return False
+    return True
 
 
 # ── probes ──────────────────────────────────────────────────────────────────
@@ -233,6 +286,11 @@ def probe_health(base, cf_id, cf_secret, api_key):
         headers["X-API-Key"] = api_key
     status, body, err = _get(base.rstrip("/") + "/api/prefs", headers)
     return classify_health(status, body, err) + (status,)
+
+
+def probe_open_health(base):
+    status, body, err = _get(base.rstrip("/") + "/healthz")
+    return classify_open_health(status, body, err) + (status,)
 
 
 def probe_guard(base):
@@ -306,8 +364,12 @@ def notify(title, message, priority=1):
     return sent
 
 
-def recent_conclusions(repo, workflow, token, limit=12):
-    """Conclusions of this workflow's previous runs, newest first.
+def _utc_now():
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
+def recent_runs(repo, workflow, token, limit=HISTORY):
+    """This workflow's previous runs, newest first.
 
     Used only to decide how NOISY to be. If it cannot be read, the monitor
     treats the failure as new and alerts — erring towards telling you.
@@ -325,7 +387,7 @@ def recent_conclusions(repo, workflow, token, limit=12):
     except Exception as exc:  # noqa: BLE001
         print(f"[history] {exc}", file=sys.stderr)
         return []
-    return [r.get("conclusion") for r in data.get("workflow_runs", [])]
+    return data.get("workflow_runs") or []
 
 
 # ── entry point ─────────────────────────────────────────────────────────────
@@ -339,21 +401,27 @@ def main():
         print("NOT CONFIGURED — set the JT_BASE secret to switch monitoring on.")
         return 0
 
-    if not (os.environ.get("CF_ACCESS_CLIENT_ID", "").strip()
-            and os.environ.get("CF_ACCESS_CLIENT_SECRET", "").strip()):
-        # With a site behind Access and no token, EVERY probe returns the
-        # login redirect and the monitor would report a permanent outage it
-        # cannot see past. Say which secret is missing instead.
-        print("MISCONFIGURED — JT_BASE is set but the Cloudflare Access service "
-              "token is not. The health probe cannot reach the app without it.",
-              file=sys.stderr)
-        return 2
+    cf_id = os.environ.get("CF_ACCESS_CLIENT_ID", "").strip()
+    cf_secret = os.environ.get("CF_ACCESS_CLIENT_SECRET", "").strip()
 
-    health_ok, health_code, health_msg, health_status = probe_health(
-        base, os.environ.get("CF_ACCESS_CLIENT_ID", "").strip(),
-        os.environ.get("CF_ACCESS_CLIENT_SECRET", "").strip(),
-        os.environ.get("JT_API_KEY", "").strip())
-    guard_ok, guard_code, guard_msg, guard_status = probe_guard(base)
+    def look():
+        # The service token reads the app's own data; without one, /healthz.
+        if cf_id and cf_secret:
+            health = probe_health(base, cf_id, cf_secret,
+                                  os.environ.get("JT_API_KEY", "").strip())
+        else:
+            health = probe_open_health(base)
+        return health, probe_guard(base)
+
+    (health, guard) = look()
+    for _ in range(CONFIRM_TRIES):
+        if health[0] is not False and guard[0]:
+            break
+        # A deploy restarts the app for a minute. Ask again before crying out.
+        time.sleep(CONFIRM_WAIT)
+        (health, guard) = look()
+    health_ok, health_code, health_msg, health_status = health
+    guard_ok, guard_code, guard_msg, guard_status = guard
 
     origin = os.environ.get("RAILWAY_ORIGIN_HOST", "").strip()
     host = urllib.parse.urlsplit(base).hostname or ""
@@ -364,27 +432,47 @@ def main():
     else:
         cert_ok, cert_code, cert_msg = classify_cert(days)
 
+    # A certificate that is only going to be a problem, or one that stops
+    # nobody because the site answers, is a warning (v5.51). As a red run it
+    # used up the first failure, and an outage in the two weeks before the
+    # expiry was "already alerted". Only when nothing else can say whether
+    # the site is up does a bad certificate stand for an outage.
+    cert_down = health_ok is None and days is not None and days < 0
+
+    word = {True: "PASS", False: "FAIL", None: "NOT WATCHING"}[health_ok]
     lines = [
-        f"health  {'PASS' if health_ok else 'FAIL'}  [{health_code}] {health_msg}"
+        f"health  {word}  [{health_code}] {health_msg}"
         f"  (http {health_status})",
         f"guard   {'PASS' if guard_ok else 'FAIL'}  [{guard_code}] {guard_msg}"
         f"  (http {guard_status})",
-        f"cert    {'PASS' if cert_ok else 'FAIL'}  [{cert_code}] {cert_msg}",
+        f"cert    {'PASS' if cert_ok else 'FAIL' if cert_down else 'WARN'}  [{cert_code}] {cert_msg}",
     ]
     report = "\n".join(lines)
     print(report)
 
-    ok = health_ok and guard_ok and cert_ok
-    if ok:
+    if health_ok is None:
+        # Not an outage, so not a red run and an email every few hours; but
+        # not a quiet green either. GitHub shows this on the run's page.
+        print(f"::warning title=The site alarm is only half on::{health_msg}")
+    down = health_ok is False or not guard_ok or cert_down
+    if not down and cert_ok:
         return 0
 
-    history = recent_conclusions(os.environ.get("GITHUB_REPOSITORY", ""),
-                                 os.environ.get("MONITOR_WORKFLOW_FILE", "uptime.yml"),
-                                 os.environ.get("GITHUB_TOKEN", ""))
-    failures = consecutive_failures(["failure"] + history)
-    if should_alert(failures):
+    runs = recent_runs(os.environ.get("GITHUB_REPOSITORY", ""),
+                       os.environ.get("MONITOR_WORKFLOW_FILE", "uptime.yml"),
+                       os.environ.get("GITHUB_TOKEN", ""))
+    if not down:
+        print(f"::warning title={cert_code}::{cert_msg}")
+        if first_run_of_the_day(runs, _utc_now()):
+            notify(f"Dashboard: {cert_code}", report + f"\n\n{base}",
+                   priority=0 if days is not None and days > CERT_CRITICAL_DAYS else 1)
+        return 0
+
+    failures = consecutive_failures(["failure"] + [r.get("conclusion") for r in runs])
+    number = os.environ.get("GITHUB_RUN_NUMBER", "")
+    if should_alert(failures, int(number) if number.isdigit() else 0):
         headline = next(c for ok_, c in
-                        ((health_ok, health_code), (guard_ok, guard_code), (cert_ok, cert_code))
+                        ((health_ok is not False, health_code), (guard_ok, guard_code), (cert_ok, cert_code))
                         if not ok_)
         notify(f"Dashboard: {headline}", report + f"\n\n{base}")
     else:

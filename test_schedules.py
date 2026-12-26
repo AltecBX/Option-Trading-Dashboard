@@ -69,7 +69,9 @@ class TestScheduleValidity(unittest.TestCase):
 
     def test_all_dates_parse_and_match_their_year(self):
         for year, dates in MACRO_SCHEDULE["cpi"].items():
-            self.assertEqual(len(dates), 12, f"CPI {year}: expected 12 releases")
+            # 2025 has eleven (v5.51): October's CPI was never published, in
+            # the shutdown. bls.gov/bls/2025-lapse-revised-release-dates.htm
+            self.assertEqual(len(dates), 11 if year == "2025" else 12, f"CPI {year}: releases")
             for d in dates:
                 self.assertEqual(date.fromisoformat(d).year, int(year), d)
             self.assertEqual(dates, sorted(dates), f"CPI {year} not sorted")
@@ -117,6 +119,33 @@ class TestExpiryBehavior(unittest.TestCase):
             self.assertIn("requires update", ev["schedule"]["note"])
         finally:
             treasury._et_now = real_now
+
+    def test_one_table_running_out_leaves_the_others(self):
+        # v5.51: with the CPI table spent on 1 January, the Fed's published
+        # meetings and the rate path went blank too.
+        real_now, real_series, real_yf = treasury._et_now, treasury._fred_series, treasury._YF_OK
+        saved = dict(MACRO_SCHEDULE), dict(treasury.CPI_SCHEDULE)
+        try:
+            from datetime import datetime
+            treasury._et_now = lambda: datetime.fromisoformat("2027-01-04T12:00:00").replace(tzinfo=real_now().tzinfo)
+            treasury._fred_series = lambda sid, *a, **k: [("2027-01-01", 4.0)]
+            treasury._YF_OK = False
+            MACRO_SCHEDULE["valid_through"] = "2026-12-31"
+            del treasury.CPI_SCHEDULE["2027"]
+            treasury._CACHE.clear()
+            treasury._CACHE["upcoming_auctions"] = (float("inf"), [])
+            ev = treasury._events()
+            self.assertIsNone(ev["next_cpi"]["date"])
+            self.assertEqual("2027-01-27", ev["next_fomc"]["date"])
+            self.assertIn("no CPI dates left", ev["schedule"]["note"])
+            fed = treasury.get_fed()
+            self.assertEqual("2027-01-27", fed["next_meeting"]["date"])
+            self.assertNotIn("schedule_note", fed)
+        finally:
+            treasury._et_now, treasury._fred_series, treasury._YF_OK = real_now, real_series, real_yf
+            MACRO_SCHEDULE.update(saved[0])
+            treasury.CPI_SCHEDULE.update(saved[1])
+            treasury._CACHE.clear()
 
     def test_events_ok_inside_window(self):
         # With a date safely inside the window (day after `updated`), the

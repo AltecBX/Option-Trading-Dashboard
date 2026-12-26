@@ -47,6 +47,7 @@ import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import market_calendar
 from metrics import _bs_price, _bs_delta, _norm_cdf, normalize_iv
 import vol_forecast as vf
 
@@ -562,36 +563,43 @@ def _z_for(q):
 
 
 def contract_economics(row: dict, spot: float, side: str, t_years: float,
-                       erv: float, cfg: dict, rate: float = 0.04) -> dict | None:
+                       erv: float, cfg: dict, rate: float = 0.04,
+                       forecast_years: float | None = None) -> dict | None:
     """Full §11 economics for one short contract. Credit basis = BID (the
     only number a resting seller is promised — the house rule). Fair value
     = BS at ExpectedRV with r=q=0 (real-world driftless expectation), so
-    EV = bid − fair − costs is the VRP in dollars for THIS strike."""
+    EV = bid − fair − costs is the VRP in dollars for THIS strike.
+
+    `t_years` is calendar time, the clock the row's IV is quoted on.
+    `forecast_years` is the same span on ExpectedRV's clock, sessions / 252
+    (market_calendar.session_years, v5.51): without it a Monday-to-Friday
+    option was priced on 2.8 sessions of movement instead of 4."""
+    f_years = t_years if forecast_years is None else forecast_years
     strike = row.get("strike")
     bid, ask = row.get("bid") or 0.0, row.get("ask") or 0.0
-    if not strike or bid <= 0 or t_years <= 0 or not erv:
+    if not strike or bid <= 0 or t_years <= 0 or f_years <= 0 or not erv:
         return None
     ec = cfg.get("economics", {})
     mid = (bid + ask) / 2.0
     per_contract_costs = (float(ec.get("commission_per_contract", 0.65))
                           + float(ec.get("reg_fees_per_contract", 0.05))) / 100.0
-    fair = _bs_price(spot, strike, t_years, erv, side, r=0.0, q=0.0)
+    fair = _bs_price(spot, strike, f_years, erv, side, r=0.0, q=0.0)
     ev_share = bid - fair - per_contract_costs
-    es_share = _tail_es_short(spot, strike, erv, t_years, side, bid,
+    es_share = _tail_es_short(spot, strike, erv, f_years, side, bid,
                               q=float(ec.get("tail_q", 0.05)))
     iv_row = normalize_iv(row.get("iv"))
     delta = row.get("delta")
     if delta is None and iv_row:
         delta = _bs_delta(spot, strike, t_years, iv_row, side, r=rate)
-    pt = touch_prob(spot, strike, erv, t_years)
-    pi = p_itm(spot, strike, erv, t_years, side)
+    pt = touch_prob(spot, strike, erv, f_years)
+    pi = p_itm(spot, strike, erv, f_years, side)
     intrinsic = max(0.0, (spot - strike) if side == "call" else (strike - spot))
     extrinsic = max(0.0, mid - intrinsic)
     coll = strike * 100.0 if side == "put" else spot * 100.0
     dte_cal = t_years * 365.0
     prem_pct_coll = bid * 100.0 / coll * 100.0 if coll > 0 else None
     ann = (prem_pct_coll * 365.0 / dte_cal) if (prem_pct_coll and dte_cal >= 1) else None
-    em_dist = (abs(math.log(strike / spot)) / (erv * math.sqrt(t_years))) if erv > 0 else None
+    em_dist = (abs(math.log(strike / spot)) / (erv * math.sqrt(f_years))) if erv > 0 else None
     out = {
         "strike": strike, "side": side,
         "bid": round(bid, 2), "ask": round(ask, 2), "mid": round(mid, 2),
@@ -673,7 +681,7 @@ def _pick_expiry(chain: dict, now: date, cfg: dict, term: dict | None) -> str | 
     return best
 
 
-def _scan_side(chain, exp, side, spot, t_years, erv, cfg, rate, delta_band):
+def _scan_side(chain, exp, side, spot, t_years, erv, cfg, rate, delta_band, f_years=None):
     out = []
     for r in _rows_for(chain, exp, side):
         d = r.get("delta")
@@ -685,7 +693,7 @@ def _scan_side(chain, exp, side, spot, t_years, erv, cfg, rate, delta_band):
             continue
         if not (delta_band[0] <= ad <= delta_band[1]):
             continue
-        m = contract_economics(r, spot, side, t_years, erv, cfg, rate)
+        m = contract_economics(r, spot, side, t_years, erv, cfg, rate, forecast_years=f_years)
         if m is None:
             continue
         ok, why = liquidity_gate(m, cfg)
@@ -695,7 +703,7 @@ def _scan_side(chain, exp, side, spot, t_years, erv, cfg, rate, delta_band):
     return out
 
 
-def _spread_from(short_m, rows, spot, side, t_years, erv, cfg, rate, width_pref):
+def _spread_from(short_m, rows, spot, side, f_years, erv, cfg, rate, width_pref):
     """Defined-risk vertical: long wing at ~width_pref dollars beyond the
     short strike (snapped to a real quoted strike)."""
     k = short_m["strike"]
@@ -717,7 +725,7 @@ def _spread_from(short_m, rows, spot, side, t_years, erv, cfg, rate, width_pref)
     credit = short_m["credit_exec"] - long_ask
     if credit <= 0.01 or width <= 0:
         return None
-    fair_long = _bs_price(spot, best["strike"], t_years, erv, side, r=0.0, q=0.0)
+    fair_long = _bs_price(spot, best["strike"], f_years, erv, side, r=0.0, q=0.0)
     ev = short_m["ev_per_share"] + (fair_long - long_ask)   # buy wing at ask, worth fair
     max_loss = width - credit
     return {
@@ -788,6 +796,7 @@ def select_structures(chain: dict, now: date, intent: str, erv_pack: dict,
         return None
     dte = _expiry_dte(exp, now)
     t_years = max(dte, 0.5) / 365.0
+    f_years = max(0.25 / 252, market_calendar.session_years(now, date.fromisoformat(exp[:10])))
     band = tuple(st.get("short_delta_band", [0.15, 0.35]))
     width_pref = spot * float(st.get("spread_width_frac", 0.05))
     out = {"expiry": exp[:10], "dte": round(dte, 1), "intent": intent,
@@ -801,27 +810,27 @@ def select_structures(chain: dict, now: date, intent: str, erv_pack: dict,
               r["ev_per_share"] / 10.0)))
 
     if intent == "own_stock":
-        calls = rank(_scan_side(chain, exp, "call", spot, t_years, erv, cfg, rate, band))
+        calls = rank(_scan_side(chain, exp, "call", spot, t_years, erv, cfg, rate, band, f_years))
         for m in calls[:5]:
             m["kind"] = "covered_call"
             out["structures"].append(m)
     elif intent == "want_stock":
-        puts = rank(_scan_side(chain, exp, "put", spot, t_years, erv, cfg, rate, band))
+        puts = rank(_scan_side(chain, exp, "put", spot, t_years, erv, cfg, rate, band, f_years))
         for m in puts[:5]:
             m["kind"] = "cash_secured_put"
             out["structures"].append(m)
     else:  # premium_only — defined risk only
-        put_shorts = rank(_scan_side(chain, exp, "put", spot, t_years, erv, cfg, rate, band))
-        call_shorts = rank(_scan_side(chain, exp, "call", spot, t_years, erv, cfg, rate, band))
+        put_shorts = rank(_scan_side(chain, exp, "put", spot, t_years, erv, cfg, rate, band, f_years))
+        call_shorts = rank(_scan_side(chain, exp, "call", spot, t_years, erv, cfg, rate, band, f_years))
         put_rows = _rows_for(chain, exp, "put")
         call_rows = _rows_for(chain, exp, "call")
         pcs = ccs = None
         if put_shorts:
-            pcs = _spread_from(put_shorts[0], put_rows, spot, "put", t_years, erv, cfg, rate, width_pref)
+            pcs = _spread_from(put_shorts[0], put_rows, spot, "put", f_years, erv, cfg, rate, width_pref)
             if pcs:
                 out["structures"].append(pcs)
         if call_shorts:
-            ccs = _spread_from(call_shorts[0], call_rows, spot, "call", t_years, erv, cfg, rate, width_pref)
+            ccs = _spread_from(call_shorts[0], call_rows, spot, "call", f_years, erv, cfg, rate, width_pref)
             if ccs:
                 out["structures"].append(ccs)
         if pcs and ccs:
@@ -905,9 +914,9 @@ def edge_score(parts: dict, cfg: dict) -> dict:
     breakdown = []
     total = 0.0
 
-    def add(key, frac, note, wkey=None, wdef=10):
+    def add(key, frac, note, wdef=10, weight=None):
         nonlocal total
-        weight = float(w.get(wkey or key, wdef))
+        weight = float(w.get(key, wdef)) if weight is None else weight
         frac = max(0.0, min(1.0, frac))
         pts = frac * weight
         total += pts
@@ -930,7 +939,7 @@ def edge_score(parts: dict, cfg: dict) -> dict:
             (f"IV {ratio:.2f}× expected RV — carrying the Z-score's weight too: "
              f"only {n} days of own-history (needs {hist.get('min_required', 60)})")
             if ratio else "no ratio",
-            wdef=z_weight + ratio_weight)
+            weight=z_weight + ratio_weight)      # the configured weight won before (v5.51)
     pct = hist.get("percentile") if hist.get("status") == "ok" else None
     if pct is not None:
         add("vrp_percentile", pct / 100.0, f"VRP at {pct:.0f}th own-history percentile", wdef=8)

@@ -407,22 +407,18 @@ def metrics(fund, facts, price=None, shares_outstanding=None,
     avg_eq = bm.average_balance(fund, facts, "equity", as_of)
     avg_assets = bm.average_balance(fund, facts, "assets", as_of)
     out["average_equity"] = avg_eq
+    avg_common, avg_tce = bm.average_common(fund, facts, avg_eq, common_equity, tce, as_of)
     out["return_on_equity_pct"] = _pack(
-        bm.return_on(ni.get("value"), avg_eq.get("value")),
-        f"Net income to common over {(avg_eq.get('basis') or '').lower()}",
-        avg_eq.get("reason") or "Net income to common is not available.")
-
-    avg_tce = None
-    if (avg_eq.get("value") is not None and tce.get("value") is not None
-            and common_equity):
-        avg_tce = avg_eq["value"] * (tce["value"] / common_equity)
+        bm.return_on(ni.get("value"), avg_common),
+        f"Net income to common over common equity, {(avg_eq.get('basis') or '').lower()}",
+        ni.get("reason") or avg_eq.get("reason") or tce.get("reason") or bm.NO_COMMON)
     out["return_on_tangible_common_equity_pct"] = _pack(
         bm.return_on(ni.get("value"), avg_tce),
         "Net income to common over average tangible common equity, with the "
         "intangible and preferred deductions carried at their latest "
         "reported share of equity. For an insurer carrying little goodwill "
         "this differs barely at all from the return on equity beside it.",
-        tce.get("reason") or "Average equity is not available.")
+        tce.get("reason") or ni.get("reason") or bm.NO_COMMON)
 
     # ── premiums ────────────────────────────────────────────────────────
     prem = fund.metric(facts, "premiums_earned", as_of)

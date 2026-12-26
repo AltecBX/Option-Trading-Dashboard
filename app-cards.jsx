@@ -221,6 +221,7 @@ function MarketPosture({ apiFetch, onSwitchTicker }) {
   const [mkt, setMkt] = useState(null);       // macro strip (for regime + VIX)
   const [loading, setLoading] = useState(true);
   const [logged, setLogged] = useState(() => new Set());   // journaled this session
+  const [logErr, setLogErr] = useState(null);              // why the last one was not
   const [chainTk, setChainTk] = useState({}); // sym -> chain-validated contract
 
   useEffect(() => {
@@ -433,10 +434,11 @@ function MarketPosture({ apiFetch, onSwitchTicker }) {
       why: tk.why || p.edge_tip || "",
       posture: v.label, score: v.score, regime: v.regime ? v.regime.label : null,
     };
+    setLogErr(null);
     try {
-      await apiFetch("/api/pick_journal", { method: "POST", body: JSON.stringify(snap) });
+      await okJson(await apiFetch("/api/pick_journal", { method: "POST", body: JSON.stringify(snap) }));
       setLogged(s => { const n = new Set(s); n.add(p.symbol); return n; });
-    } catch (_) { /* best-effort */ }
+    } catch (e) { setLogErr(`${p.symbol} not saved: ${e.message}`); }
   };
   return (
     <div className="posture-card">
@@ -508,6 +510,7 @@ function MarketPosture({ apiFetch, onSwitchTicker }) {
           </div>
           );
         }) : <div className="pc-empty">No fresh setups — tape's extended, sit tight.</div>}
+        {logErr && <div className="pc-empty down" role="alert">{logErr}</div>}
       </div>
     </div>
   );
@@ -1281,6 +1284,7 @@ function NewsCard({ apiFetch, ticker, companyName }) {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(null);
   const [src, setSrc] = useState("all");
+  const still = useStillOn(ticker);
 
   const load = async (sym) => {
     if (!sym) return;
@@ -1289,10 +1293,12 @@ function NewsCard({ apiFetch, ticker, companyName }) {
       const nm = companyName ? `&name=${encodeURIComponent(companyName)}` : "";
       const r = await apiFetch(`/api/news?symbol=${encodeURIComponent(sym)}${nm}`);
       const d = await r.json();
+      if (!still()) return;
       if (d.error && !(d.items || []).length) setErr(d.error); else setData(d);
-    } catch (e) { setErr(String(e)); }
-    setLoading(false);
+    } catch (e) { if (still()) setErr(String(e)); }
+    if (still()) setLoading(false);
   };
+  useEffect(() => { setData(null); }, [ticker]);
   useEffect(() => { setSrc("all"); load(ticker); /* eslint-disable-next-line */ }, [ticker, companyName]);
 
   const items = (data && data.items) || [];
@@ -1978,6 +1984,7 @@ function SwingWhatIf({ apiFetch, ticker, sens, reversal, onResult }) {
   const [tgt, setTgt] = useState("");
   const [stp, setStp] = useState("");
   const [busy, setBusy] = useState(false);
+  const still = useStillOn(ticker, sens);
   // The SETUP identity (v4.51). Prefills used to be filled only when the
   // field was empty, so a target computed for one ticker survived into the
   // next one and silently raced the wrong number. Anything that changes what
@@ -2000,7 +2007,7 @@ function SwingWhatIf({ apiFetch, ticker, sens, reversal, onResult }) {
       const r = await apiFetch(`/api/swings?symbol=${encodeURIComponent(ticker)}&sens=${sens}&period=10y&wt=${t}&ws=${s}`);
       const d = await r.json();
       // Only publish if the setup is still the one that was raced.
-      if (!d.error && d.symbol === ticker) onResult(d);
+      if (still() && !d.error && d.symbol === ticker) onResult(d);
     } catch (e) { /* leave the previous payload */ }
     setBusy(false);
   };
@@ -3153,18 +3160,25 @@ function WatchlistTableCard({ apiFetch, onSwitchTicker, market, onRemoveSymbol, 
     return () => { stop = true; clearInterval(t); };
   }, []);
 
-  const load = async () => {
-    try { const d = await sharedJson(apiFetch, "/api/watchlist_table", 20000); setBoard(d); setErr(null); return d; }
-    catch (e) { setErr(String(e)); return null; }
+  // `fresh` goes past the shared copy (v5.51): while a scan runs, that copy is
+  // the board from before it, whose "not scanning" ended the wait at once.
+  const load = async (fresh) => {
+    try {
+      const d = fresh ? await okJson(await apiFetch("/api/watchlist_table", { noCache: true }))
+                      : await sharedJson(apiFetch, "/api/watchlist_table", 20000);
+      setBoard(d); setErr(null); return d;
+    }
+    catch (e) { setErr(e.message || String(e)); return null; }
   };
   useEffect(() => { load(); return () => { if (pollRef.current) clearInterval(pollRef.current); }; }, []);
   const startScan = async () => {
     setErr(null);
-    try { await apiFetch("/api/watchlist_table/scan?force=1"); } catch (e) { setErr(String(e)); return; }
-    await load();
+    try { await okJson(await apiFetch("/api/watchlist_table/scan?force=1", { noCache: true })); }
+    catch (e) { setErr(e.message || String(e)); return; }
+    await load(true);
     if (pollRef.current) clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
-      const d = await load();
+      const d = await load(true);
       if (!d || !d.status || !d.status.scanning) { clearInterval(pollRef.current); pollRef.current = null; }
     }, 4000);
   };
@@ -4090,8 +4104,8 @@ function WatchlistTableCard({ apiFetch, onSwitchTicker, market, onRemoveSymbol, 
                     </span>
                     <span className="wl-card-co">{r.company || "—"}</span>
                     <span className="wl-card-px">{fmtUsd(liveLast(r), 2)}</span>
-                    <span className={`wl-card-chg ${(r.change || 0) >= 0 ? "up" : "down"}`}>
-                      {r.change == null ? "—" : `${r.change >= 0 ? "+" : ""}${Number(r.change).toFixed(2)}%`}
+                    <span className={`wl-card-chg ${(chgVal(r) || 0) >= 0 ? "up" : "down"}`}>
+                      {chgVal(r) == null ? "—" : `${chgVal(r) >= 0 ? "+" : ""}${Number(chgVal(r)).toFixed(2)}%`}
                     </span>
                   </button>
                   <div className="wl-card-meta">
@@ -5388,7 +5402,7 @@ function TabBar({ active, onChange, ticker, earnDate, earnDays, tabs, onReorder,
   );
 }
 
-function TabPanel({ tab, active, children, pending, pendingLabel }) {
+function TabPanel({ tab, active, children, pending, pendingLabel, pendingError }) {
   // Lazy-mount: render children only after the tab is first activated, then
   // keep them mounted (hidden) so they stay live. Avoids paying the mount /
   // fetch cost for sections you never open — faster initial load on mobile.
@@ -5400,7 +5414,15 @@ function TabPanel({ tab, active, children, pending, pendingLabel }) {
   // symbol's name, which is what used to happen. One gate here covers every
   // card inside instead of auditing each one for a null it cannot survive.
   if (pending && active === tab) {
-    return (
+    return pendingError ? (
+      <div className="tab-panel tp-in" role="tabpanel" data-tab={tab}>
+        <div className="card sym-pending sym-pending-failed"
+             title={`This card reads ${pendingLabel}'s own quote and option chain, and those did not load.`}>
+          <div className="kicker">No data for {pendingLabel}</div>
+          <div className="sym-pending-msg">{pendingError}</div>
+        </div>
+      </div>
+    ) : (
       <div className={`tab-panel tp-in tp-pending`} role="tabpanel" data-tab={tab}
            aria-busy="true">
         <div className="card lz-loading"
@@ -5506,9 +5528,10 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
   // front-weekly chain passed in props if the fetch fails or is empty.
   const [weekChains, setWeekChains] = useState(null);  // {expirations:[{date,dte}], chains:{date:{calls,puts}}}
   const [expDate, setExpDate] = useState(null);        // selected expiration ISO
-  const expISOprop = activeExpDate ? activeExpDate.toISOString().slice(0, 10) : undefined;
+  const expISOprop = activeExpDate ? isoDay(activeExpDate) : undefined;
   useEffect(() => {
     let alive = true;
+    setWeekChains(null); setExpDate(null);   // the last symbol's strikes and quotes (v5.51)
     if (!ticker || !apiFetch) return;
     (async () => {
       try {
@@ -5589,7 +5612,8 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
 
   const leg = React.useMemo(
     () => legs.find(l => l.strike === Number(strike)) || null, [legs, strike]);
-  const legMid = leg ? ((leg.bid > 0 && leg.ask > 0) ? (leg.bid + leg.ask) / 2 : (leg.last || 0)) : 0;
+  // No bid under a live ask is half the ask, never the last trade (v5.51).
+  const legMid = leg ? (leg.ask > 0 ? ((leg.bid || 0) + leg.ask) / 2 : (leg.last || 0)) : 0;
 
   // Days to exp derived from the SELECTED expiration, not a manual field.
   const selExpMeta = expList.find(e => e.date === selExp);
@@ -5670,6 +5694,11 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  // A result belongs to the contract it was worked out for (v5.51).
+  const still = useStillOn(ticker, kind, selExp);
+  useEffect(() => {
+    setOut(null); setFade(null); setErr(null); setBusy(false); setSaved(false);
+  }, [ticker, kind, selExp]);
 
   const fmt = (n, d = 2) => (n == null || isNaN(n)) ? "—" : Number(n).toFixed(d);
   const base = () => ({
@@ -5698,6 +5727,7 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
         body: JSON.stringify({ ...base(), spot_now: sNow, levels }),
       });
       const d = await r.json();
+      if (!still()) return;
       if (!r.ok || d.error) throw new Error(d.error || "reprice failed");
       const rows = {}; d.levels.forEach(x => { rows[x.label] = x; });
       const q = d.current_price_used != null ? d.current_price_used : legMid;
@@ -5714,7 +5744,7 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
         ],
         tgt, sNow,
       });
-    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+    } catch (e) { if (still()) setErr(e.message); } finally { if (still()) setBusy(false); }
   };
 
   const runFade = async () => {
@@ -5731,10 +5761,11 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
           stop_spot: stopS, hours_held: parseFloat(hoursHeld) || 0, contracts: parseInt(contracts, 10) || 1 }),
       });
       const d = await r.json();
+      if (!still()) return;
       if (!r.ok || d.error) throw new Error(d.error || "fade failed");
       d._sellS = sellS; d._coverS = coverS; d._stopS = stopS;
       setFade(d);
-    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+    } catch (e) { if (still()) setErr(e.message); } finally { if (still()) setBusy(false); }
   };
 
   const saveFade = async () => {
@@ -5745,8 +5776,9 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
           sell_spot: fade._sellS, cover_spot: fade._coverS, stop_spot: fade._stopS,
           contracts: parseInt(contracts, 10) || 1, fade }),
       });
-      if (r.ok) setSaved(true);
-    } catch (e) { /* non-fatal */ }
+      await okJson(r);
+      if (still()) setSaved(true);
+    } catch (e) { setErr(`${ticker} fade not saved: ${e.message}`); }
   };
 
   const live = livePrice ?? currentPrice;
@@ -5972,9 +6004,8 @@ function WinRateCard({ apiFetch }) {
     setLoading(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/trade_journal");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      // Fresh (v5.51): right after a close, the cached answer lacks it.
+      const j = await okJson(await apiFetch("/api/trade_journal", { noCache: true }));
       setTrades(Array.isArray(j.trades) ? j.trades : []);
     } catch (e) {
       setError(String(e.message || e));
@@ -6182,6 +6213,7 @@ function WinRateCard({ apiFetch }) {
 }
 
 function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
+  const again = useRef(null);
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -6191,10 +6223,13 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
     setLoading(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/earnings_iv_crush?horizon=14&events=6");
+      const r = await apiFetch("/api/earnings_iv_crush?horizon=14");
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       setRows(Array.isArray(j.rows) ? j.rows : []);
+      // v5.51: the server works it out in the background; look again soon.
+      clearTimeout(again.current);
+      if (j.building) again.current = setTimeout(fetchCrush, 20 * 1000);
     } catch (e) {
       setError(String(e.message || e));
     } finally {
@@ -6206,11 +6241,11 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
     fetchCrush();
     // Re-fetch every hour. Earnings dates do not change often.
     const id = setInterval(skipWhenHidden(fetchCrush), 60 * 60 * 1000);
-    return () => clearInterval(id);
+    return () => { clearInterval(id); clearTimeout(again.current); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  if (rows.length === 0 && !loading && !error) return null;
+  if (rows.length === 0 && !error) return null;
 
   return (
     <div className="card earnings-crush-card"
@@ -6218,8 +6253,8 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
       <div className="card-head">
         <div>
           <div className="kicker"
-               title="Watchlist tickers with earnings inside 14 days, ranked by proximity. The crush figure is HEURISTIC: it uses pre vs post realized vol around past earnings as a proxy for implied vol crush since historical IV is paid data. Treat as directional not exact.">
-            Watchlist · next 14 days · heuristic
+               title="Watchlist tickers reporting in the next 14 days, soonest first. Worked out from today's option prices: the first expiry after the report against a later one. The difference is how much volatility is there only for the report. An estimate by the market, not a promise.">
+            Watchlist · next 14 days · from option prices
           </div>
           <div className="card-title">Earnings vol crush</div>
         </div>
@@ -6232,7 +6267,7 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
         <button className="ec-refresh-btn"
                 disabled={loading}
                 onClick={fetchCrush}
-                title="Re-fetch earnings dates and recompute crush samples. Slower than the rest of the dashboard since it pulls daily history per ticker.">
+                title="Ask again. Option prices are read every two hours.">
           {loading ? "Loading…" : "Refresh"}
         </button>
       </div>
@@ -6243,22 +6278,22 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
             <span title="Ticker symbol. Click any row to load it on the dashboard.">Ticker</span>
             <span title="Next earnings date.">Earnings</span>
             <span title="Days until the next earnings event.">In</span>
-            <span title="Median post-earnings IV crush across past prints. Calculated as 1 minus the ratio of post-earnings 5-day realized vol over pre-earnings 5-day realized vol. Higher = more typical crush, which means short premium going into earnings tends to work but you are giving back vega the day after.">Median crush</span>
-            <span title="Average post-earnings crush across past prints. Compared to median this shows whether one outlier earnings move skewed the average.">Avg crush</span>
-            <span title="Number of past earnings events sampled for the crush calculation. More = more reliable.">Samples</span>
+            <span title="Implied volatility today on the first expiry after the report.">IV now</span>
+            <span title="Where that volatility should settle once the report is out, if option prices are right.">After</span>
+            <span title="How much of today's implied volatility should vanish overnight. Short premium gains from it, long options lose it even when the direction is right.">Crush</span>
+            <span title="The average move, up or down, that option prices allow for the report itself.">Priced move</span>
           </div>
           {rows.map(r => (
             <div key={r.symbol} className="ec-row"
                  onClick={() => onSwitchTicker && onSwitchTicker(r.symbol)}
-                 title={`Click to switch the dashboard to ${r.symbol}. Past samples: ${r.samples.map(s => s.toFixed(0) + "%").join(", ")}`}>
+                 title={`Click to switch the dashboard to ${r.symbol}. Read from the ${fmtUSDate(r.expiry)} expiry.`}>
               <span className="ec-sym">{r.symbol}</span>
               <span>{fmtUSDate(r.next_earnings)}</span>
               <span className={r.days_to_earnings <= 3 ? "warn" : ""}>{r.days_to_earnings}d</span>
-              <span className={r.median_crush_pct >= 30 ? "up" : r.median_crush_pct < 10 ? "warn" : ""}>
-                {r.median_crush_pct >= 0 ? "" : "+"}{r.median_crush_pct.toFixed(1)}%
-              </span>
-              <span>{r.avg_crush_pct.toFixed(1)}%</span>
-              <span className="muted">{r.sample_count}</span>
+              <span>{r.iv_now_pct.toFixed(0)}%</span>
+              <span>{r.iv_after_pct.toFixed(0)}%</span>
+              <span className={r.crush_pct >= 30 ? "up" : ""}>{r.crush_pct.toFixed(0)}%</span>
+              <span>±{r.priced_move_pct.toFixed(1)}%</span>
             </div>
           ))}
         </div>
@@ -6296,7 +6331,7 @@ function PushSettingsCard({ apiFetch }) {
       const r = await apiFetch("/api/push/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: "Test push from your dashboard. If you see this, Pushover is wired correctly." }),
+        body: JSON.stringify({ message: "Test push from your dashboard. If you see this, phone alerts work." }),
       });
       const j = await r.json();
       setTestResult(j);
@@ -6309,6 +6344,19 @@ function PushSettingsCard({ apiFetch }) {
 
   if (!status) return null;
   const configured = status.configured;
+  // v5.51: the card named Pushover whichever service was set up.
+  const viaNtfy = status.provider === "ntfy";
+  const service = viaNtfy ? "ntfy" : "Pushover";
+  // Is anything watching whether the site can be reached? It was off from
+  // September to December and nothing said so, so it is said here.
+  const alarm = status.site_alarm || {};
+  const alarmText = {
+    on: "Site alarm: on. The app checks its own address every 10 minutes and pushes to your phone if it can't be reached.",
+    needs_setup: "Site alarm: half on. It can tell if the login disappears, but not if the site goes down. One Cloudflare step switches it on: OPERATIONS.md, “Switching the alarm on”.",
+    no_push: "Site alarm: it is watching, but has no way to reach your phone. Set up push notifications below.",
+    problem: `Site alarm: ${alarm.message || "the site can't be reached from outside."}`,
+    starting: "Site alarm: starting.",
+  }[alarm.state];
 
   return (
     <div className="card push-settings-card"
@@ -6316,8 +6364,8 @@ function PushSettingsCard({ apiFetch }) {
       <div className="card-head">
         <div>
           <div className="kicker"
-               title={configured ? "Pushover env vars detected. Roll flag alerts will fire to your phone with 12-hour dedupe per position." : "Pushover env vars missing. Configure PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY via 'jerry env set' to enable phone alerts."}>
-            Phone alerts · Pushover · {configured ? "configured" : "not configured"}
+               title={configured ? `${service} is set up. Roll flag alerts will fire to your phone with 12-hour dedupe per position.` : "No push service is set up yet. Open Details for the two ways to do it."}>
+            Phone alerts · {configured ? `${service} · configured` : "not configured"}
           </div>
           <div className="card-title">Push notifications</div>
         </div>
@@ -6327,10 +6375,21 @@ function PushSettingsCard({ apiFetch }) {
           {collapsed ? "Details" : "Hide"}
         </button>
       </div>
+      {alarmText && (
+        <div className={`ps-alarm ${alarm.state === "problem" ? "ps-err" : alarm.state === "on" ? "" : "ps-warn"}`}>{alarmText}</div>
+      )}
       {!collapsed && (
         <div className="ps-body">
           {configured ? (
             <>
+              {viaNtfy ? (
+              <div className="ps-row">
+                <span className="ps-row-lbl" title="The private ntfy topic your phone subscribes to. Set as NTFY_TOPIC on Railway.">
+                  ntfy topic
+                </span>
+                <span className="ps-row-val ps-ok">set</span>
+              </div>
+              ) : (<>
               <div className="ps-row">
                 <span className="ps-row-lbl"
                       title="Pushover application token. Set via 'jerry env set PUSHOVER_APP_TOKEN xxx'.">
@@ -6345,16 +6404,17 @@ function PushSettingsCard({ apiFetch }) {
                 </span>
                 <span className="ps-row-val ps-ok">set</span>
               </div>
+              </>)}
               <div className="ps-actions">
                 <button className="ps-test-btn"
                         disabled={testing}
                         onClick={sendTest}
-                        title="Send a test push to your phone right now to confirm Pushover is wired correctly.">
+                        title="Send a test push to your phone right now to confirm phone alerts work.">
                   {testing ? "Sending…" : "Send test push"}
                 </button>
                 {testResult && (
                   <span className={`ps-test-result ${testResult.ok ? "ps-ok" : "ps-err"}`}
-                        title={testResult.ok ? "Pushover accepted the request. Check your phone." : `Pushover rejected: ${testResult.error || testResult.response}`}>
+                        title={testResult.ok ? "The push was accepted. Check your phone." : `The push was refused: ${testResult.error || testResult.response}`}>
                     {testResult.ok ? "✓ sent · check phone" : `✕ ${testResult.error || "failed"}`}
                   </span>
                 )}
@@ -6366,13 +6426,13 @@ function PushSettingsCard({ apiFetch }) {
           ) : (
             <>
               <div className="ps-help">
-                To enable phone alerts on roll-flag triggers, install the Pushover app, then set the two env vars from terminal.
+                Free way: install the ntfy app, subscribe to a long private topic name, then add that
+                name on Railway (web → Variables) as:
               </div>
-              <pre className="ps-code">{`jerry env set PUSHOVER_APP_TOKEN <token-from-pushover-dashboard>
-jerry env set PUSHOVER_USER_KEY <user-key-from-pushover-account>
-jerry restart`}</pre>
+              <pre className="ps-code">NTFY_TOPIC = &lt;your private topic name&gt;</pre>
               <div className="ps-help">
-                Pushover app is a one-time $5 purchase. Once configured, this card flips to show a "Send test push" button.
+                Or Pushover (one-time $5 app): add PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY the same
+                way. Once either is set, this card shows a "Send test push" button.
               </div>
             </>
           )}
@@ -6397,9 +6457,7 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
     setLoadingAccounts(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/broker/accounts");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      const j = await okJson(await apiFetch("/api/broker/accounts"));
       setAccountsState(j);
       // Auto-select the first account when only one exists.
       if (j.accounts && j.accounts.length === 1) {
@@ -6412,20 +6470,21 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
     }
   };
 
+  const still = useStillOn(selectedHash);
   const fetchPositions = async (hash) => {
     if (!apiFetch || !hash) return;
     setLoadingPositions(true);
     setError(null);
     try {
-      const r = await apiFetch(`/api/broker/positions?account_hash=${encodeURIComponent(hash)}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      const j = await okJson(await apiFetch(`/api/broker/positions?account_hash=${encodeURIComponent(hash)}`));
+      if (!still()) return;
+      if (j.configured === false) throw new Error(j.reason || "Schwab is not signed in");
       setBrokerPositions(Array.isArray(j.positions) ? j.positions : []);
       setLastFetched(new Date());
     } catch (e) {
-      setError(String(e.message || e));
+      if (still()) setError(String(e.message || e));
     } finally {
-      setLoadingPositions(false);
+      if (still()) setLoadingPositions(false);
     }
   };
 
@@ -6435,6 +6494,7 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
   }, []);
 
   useEffect(() => {
+    setBrokerPositions([]); setLastFetched(null);   // the last account's, if any
     if (selectedHash) fetchPositions(selectedHash);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedHash]);
@@ -6455,7 +6515,8 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
 
   const importPosition = (bp) => {
     const id = "schwab_" + (bp.schwab_id || Date.now().toString(36));
-    const local = {
+    // Schwab counts contracts; readPosition stores shares (v5.51).
+    const local = window.JournalUtil.readPosition({
       id,
       ticker: bp.ticker,
       type: bp.type,
@@ -6472,7 +6533,7 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
       source: "schwab",
       schwab_id: bp.schwab_id,
       notes: "Imported from Schwab",
-    };
+    });
     setPositions(prev => {
       // Defensive: skip if already in the list (race condition on
       // double-click).
@@ -6520,9 +6581,16 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
       </div>
       {!collapsed && (
         <div className="bi-body">
-          {accountsState === null && (
-            <div className="muted" style={{fontSize: 12, padding: "8px 0"}}>
-              {loadingAccounts ? "Loading accounts…" : "Initializing…"}
+          {accountsState === null && !error && (
+            <div className="muted" style={{fontSize: 12, padding: "8px 0"}}>Loading accounts…</div>
+          )}
+          {accountsState === null && error && (
+            <div className="bi-help">
+              <div className="bi-error" role="alert">{error}</div>
+              <button className="bi-refresh-btn" style={{marginTop: 8}} disabled={loadingAccounts}
+                      onClick={fetchAccounts} title="Ask Schwab for the account list again.">
+                Refresh
+              </button>
             </div>
           )}
           {accountsState && !configured && (
@@ -6611,7 +6679,7 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
                         <span>{bp.strike != null ? "$" + bp.strike.toFixed(2) : "—"}</span>
                         <span>{bp.expiration || "—"}</span>
                         <span className={bp.qty < 0 ? "down" : "up"}>{bp.qty}</span>
-                        <span>${(bp.entryPrice || 0).toFixed(2)}</span>
+                        <span>{bp.entryPrice != null ? "$" + bp.entryPrice.toFixed(2) : "—"}</span>
                         <span>
                           {tracked ? (
                             <span className="bi-status-tracked">tracked</span>
@@ -7662,16 +7730,15 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
     return () => { cancelled = true; clearInterval(id); };
   }, [ticker, uwHealth?.connected]);
 
-  // Active short calls on the displayed ticker
+  // Active short calls on the displayed ticker, from every screen that saves
+  // one (v5.51). Quantities are in shares, so dollars are price times shares.
   const shortCalls = (positions || [])
     .filter(p => p.status === "open" && p.ticker === ticker)
-    .flatMap(p => (p.legs || [])
-      .filter(l => l.type === "call" && l.qty < 0)
-      .map(l => ({
-        ...l,
-        positionId: p.id,
-        entryDate: p.entryDate || p.openedAt || null,
-      })));
+    .flatMap(p => window.JournalUtil.positionLegs(p)
+      .filter(l => l.type === "call" && l.qty < 0 && l.expiration)
+      .map(l => ({ ...l, positionId: p.id, shares: -l.qty })));
+  // "+$12", "−$12"
+  const money = (v) => `${v < 0 ? "−" : "+"}$${Math.abs(v).toFixed(0)}`;
 
   // Fetch current quote for each short call + roll candidates.
   useEffect(() => {
@@ -7680,41 +7747,24 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
     (async () => {
       setLoading(true);
       const next = {};
+      // v5.51: the body is read now. This used to look for `found` on the
+      // Response itself, so no quote ever arrived.
+      const quote = async (exp, strike) => {
+        const k = `${exp}|${strike}`;
+        if (next[k] || cancelled) return;
+        try {
+          const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${exp}&strike=${strike}&type=call`);
+          const q = r.ok ? await r.json() : null;
+          if (q && q.found && q.mid > 0) next[k] = q;
+        } catch {}
+      };
       for (const sc of shortCalls) {
         // Current short call value
-        const k = `${sc.expiration}|${sc.strike}`;
-        try {
-          const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${sc.expiration}&strike=${sc.strike}&type=call`);
-          if (r?.found) next[k] = r;
-        } catch {}
-        // Roll candidates: compute next-week date and fetch a few strikes
-        const nextWeek = (() => {
-          const d = new Date(sc.expiration + "T12:00:00");
-          d.setDate(d.getDate() + 7);
-          return d.toISOString().slice(0, 10);
-        })();
+        await quote(sc.expiration, sc.strike);
         // Same strike +1wk, $5 higher +1wk, $10 higher +1wk
-        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) {
-          const k2 = `${nextWeek}|${sk}`;
-          if (next[k2]) continue;
-          try {
-            const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${nextWeek}&strike=${sk}&type=call`);
-            if (r?.found) next[k2] = r;
-          } catch {}
-        }
+        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) await quote(weeklyExpiryAfter(sc.expiration, 1), sk);
         // v1.16: 4-week roll-out at same strike for the P/L modeling card.
-        const fourWeek = (() => {
-          const d = new Date(sc.expiration + "T12:00:00");
-          d.setDate(d.getDate() + 28);
-          return d.toISOString().slice(0, 10);
-        })();
-        const k4 = `${fourWeek}|${sc.strike}`;
-        if (!next[k4]) {
-          try {
-            const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${fourWeek}&strike=${sc.strike}&type=call`);
-            if (r?.found) next[k4] = r;
-          } catch {}
-        }
+        await quote(weeklyExpiryAfter(sc.expiration, 4), sc.strike);
       }
       if (!cancelled) {
         setQuotes(next);
@@ -7775,24 +7825,15 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
           const k = `${sc.expiration}|${sc.strike}`;
           const q = quotes[k];
           const currentMid = q?.mid ?? null;
-          const entryCredit = sc.premium || 0;
-          const currentPL = currentMid != null ? (entryCredit - currentMid) * Math.abs(sc.qty) * 100 : null;
+          const entryCredit = sc.premium;   // null when none was saved
+          const currentPL = currentMid != null && entryCredit != null ? (entryCredit - currentMid) * sc.shares : null;
           const intrinsic = live > sc.strike ? Math.max(0, live - sc.strike) : 0;
           const extrinsic = currentMid != null ? Math.max(0, currentMid - intrinsic) : null;
-          const dte = (() => {
-            try {
-              const d = new Date(sc.expiration + "T16:00:00");
-              return Math.max(0, Math.ceil((d - new Date()) / 86400000));
-            } catch { return null; }
-          })();
+          const dte = Math.max(0, daysUntil(sc.expiration));
           const itm = live > sc.strike;
 
           // Roll choices
-          const nextWeek = (() => {
-            const d = new Date(sc.expiration + "T12:00:00");
-            d.setDate(d.getDate() + 7);
-            return d.toISOString().slice(0, 10);
-          })();
+          const nextWeek = weeklyExpiryAfter(sc.expiration, 1);
           const nextWeekLabel = (() => {
             try {
               const d = new Date(nextWeek + "T12:00:00");
@@ -7812,7 +7853,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
               label,
               strike,
               exp: nextWeekLabel,
-              netCredit: netCredit * Math.abs(sc.qty) * 100,
+              netCredit: netCredit * sc.shares,
               netCreditPerShare: netCredit,
               newDelta: r.delta,
               available: true,
@@ -7823,13 +7864,13 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
             buildChoice("+$5 strike", sc.strike + 5),
             buildChoice("+$10 strike", sc.strike + 10),
           ];
-          const buyback = currentMid != null ? -currentMid * Math.abs(sc.qty) * 100 : null;
+          const buyback = currentMid != null ? -currentMid * sc.shares : null;
 
           return (
             <div className="roll-item" key={`${sc.positionId}-${i}`}>
               <div className="roll-head">
                 <div className="roll-strike">
-                  <span className="roll-qty">{Math.abs(sc.qty)}x</span>
+                  <span className="roll-qty">{sc.shares / 100}x</span>
                   <span className={itm ? "roll-strike-itm" : ""}>${sc.strike.toFixed(2)} call</span>
                   <span className="muted"> · {sc.expiration}</span>
                   {dte != null && <span className="roll-dte">{dte}d</span>}
@@ -7837,14 +7878,12 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                 </div>
                 <div className="roll-pl">
                   {currentPL != null && (
-                    <span className={currentPL >= 0 ? "up" : "down"}>
-                      {currentPL >= 0 ? "+" : ""}${currentPL.toFixed(0)}
-                    </span>
+                    <span className={currentPL >= 0 ? "up" : "down"}>{money(currentPL)}</span>
                   )}
                 </div>
               </div>
               <div className="roll-stats">
-                <span><span className="muted">Entry</span> <b>${entryCredit.toFixed(2)}</b></span>
+                <span><span className="muted">Entry</span> <b>{entryCredit != null ? "$" + entryCredit.toFixed(2) : "—"}</b></span>
                 <span><span className="muted">Now</span> <b>{currentMid != null ? "$" + currentMid.toFixed(2) : "—"}</b></span>
                 <span><span className="muted">Intrinsic</span> <b>${intrinsic.toFixed(2)}</b></span>
                 <span><span className="muted">Extrinsic</span> <b>{extrinsic != null ? "$" + extrinsic.toFixed(2) : "—"}</b></span>
@@ -7857,9 +7896,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                     <div className="roll-choice-strike">${c.strike.toFixed(2)}</div>
                     {c.available ? (
                       <>
-                        <div className={`roll-choice-credit ${c.netCredit >= 0 ? "up" : "down"}`}>
-                          {c.netCredit >= 0 ? "+" : ""}${c.netCredit.toFixed(0)}
-                        </div>
+                        <div className={`roll-choice-credit ${c.netCredit >= 0 ? "up" : "down"}`}>{money(c.netCredit)}</div>
                         <div className="muted" style={{fontSize: 10.5}}>
                           {c.netCredit >= 0 ? "credit" : "debit"} · Δ {c.newDelta != null ? c.newDelta.toFixed(2) : "—"}
                         </div>
@@ -7874,10 +7911,8 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   <div className="roll-choice-strike">—</div>
                   {buyback != null ? (
                     <>
-                      <div className={`roll-choice-credit ${buyback >= 0 ? "up" : "down"}`}>
-                        {buyback >= 0 ? "+" : ""}${buyback.toFixed(0)}
-                      </div>
-                      <div className="muted" style={{fontSize: 10.5}}>realize P/L</div>
+                      <div className="roll-choice-credit down">{money(buyback)}</div>
+                      <div className="muted" style={{fontSize: 10.5}}>cost to close</div>
                     </>
                   ) : (
                     <div className="muted" style={{fontSize: 11}}>—</div>
@@ -7891,11 +7926,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   shows the dollar P/L outcome at expiration plus
                   any reasoning notes. */}
               {(() => {
-                const fourWeek = (() => {
-                  const d = new Date(sc.expiration + "T12:00:00");
-                  d.setDate(d.getDate() + 28);
-                  return d.toISOString().slice(0, 10);
-                })();
+                const fourWeek = weeklyExpiryAfter(sc.expiration, 4);
                 const fourWeekLabel = (() => {
                   try {
                     const d = new Date(fourWeek + "T12:00:00");
@@ -7904,11 +7935,10 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                 })();
                 const fwQuote = quotes[`${fourWeek}|${sc.strike}`];
                 const oneWeekRoll = choices[0]; // same strike +1wk
-                const qtyAbs = Math.abs(sc.qty);
                 // Scenario 1: roll out 1 week same strike
                 const sc1 = oneWeekRoll.available ? {
                   label: "Roll +1 week",
-                  detail: `Roll same strike to ${oneWeekRoll.exp}. Buy back current, sell new. Net ${oneWeekRoll.netCredit >= 0 ? "credit" : "debit"} ${oneWeekRoll.netCredit >= 0 ? "+" : ""}$${oneWeekRoll.netCredit.toFixed(0)}.`,
+                  detail: `Roll same strike to ${oneWeekRoll.exp}. Buy back current, sell new. Net ${oneWeekRoll.netCredit >= 0 ? "credit" : "debit"} ${money(oneWeekRoll.netCredit)}.`,
                   pnl: oneWeekRoll.netCredit,
                   positive: oneWeekRoll.netCredit >= 0,
                   available: true,
@@ -7919,10 +7949,10 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                 // Scenario 2: roll out 4 weeks same strike
                 const sc2 = fwQuote && currentMid != null ? (() => {
                   const netCreditPerShare = fwQuote.mid - currentMid;
-                  const netCredit = netCreditPerShare * qtyAbs * 100;
+                  const netCredit = netCreditPerShare * sc.shares;
                   return {
                     label: "Roll +4 weeks",
-                    detail: `Roll same strike to ${fourWeekLabel}. Net ${netCredit >= 0 ? "credit" : "debit"} ${netCredit >= 0 ? "+" : ""}$${netCredit.toFixed(0)}. New delta ${fwQuote.delta != null ? fwQuote.delta.toFixed(2) : "—"}.`,
+                    detail: `Roll same strike to ${fourWeekLabel}. Net ${netCredit >= 0 ? "credit" : "debit"} ${money(netCredit)}. New delta ${fwQuote.delta != null ? fwQuote.delta.toFixed(2) : "—"}.`,
                     pnl: netCredit,
                     positive: netCredit >= 0,
                     available: true,
@@ -7930,19 +7960,14 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   };
                 })() : { label: "Roll +4 weeks", detail: "Quote unavailable", available: false };
                 // Scenario 3: accept assignment at expiration
-                // Per-share P/L if assigned: (strike - current price) * 100 + (entry credit) * 100
-                // For a covered call, assignment means selling 100 shares at strike. The
-                // "P/L" here is on the option itself (entry credit kept since you're called away),
-                // ignoring stock cost basis since the user controls that elsewhere.
-                const assignmentPL = (entryCredit + Math.max(0, sc.strike - live)) * qtyAbs * 100;
-                // Wait: for a SHORT call, if the stock is at $X above strike at expiry,
+                // For a SHORT call, if the stock is at $X above strike at expiry,
                 // you are called away at strike. You keep the entire entry credit. The
                 // "lost upside" is (current price - strike) per share, but that is
                 // your stock leg, not the option. The OPTION P/L on the short is
                 // simply +entry_credit (you sold for entryCredit, expires worthless to you).
-                const optionAssignmentPL = entryCredit * qtyAbs * 100;
-                const lostUpside = itm ? (live - sc.strike) * qtyAbs * 100 : 0;
-                const sc3 = {
+                const optionAssignmentPL = (entryCredit || 0) * sc.shares;
+                const lostUpside = itm ? (live - sc.strike) * sc.shares : 0;
+                const sc3 = entryCredit == null ? { label: "Accept assignment", detail: "No entry price saved", available: false } : {
                   label: "Accept assignment",
                   detail: itm
                     ? `Stock called away at $${sc.strike.toFixed(2)} on ${sc.expiration}. Option P/L: +$${optionAssignmentPL.toFixed(0)} (full credit kept). Lost upside on shares: $${lostUpside.toFixed(0)} vs current price.`
@@ -7954,14 +7979,15 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                     ? "Acceptable if you wanted to exit the stock at this price anyway. Otherwise the lost upside cost may make rolling more attractive."
                     : "Often the best outcome for OTM short calls. No additional action required.",
                 };
-                // Scenario 4: close at current debit (buyback realized P/L)
-                const sc4 = currentMid != null ? {
+                // Scenario 4: close at the current mid. The P/L is what came in
+                // at entry less what it costs now, not the cost by itself.
+                const sc4 = currentPL != null ? {
                   label: "Close now",
-                  detail: `Buy back at $${currentMid.toFixed(2)} mid. Realized P/L $${buyback >= 0 ? "+" : ""}${buyback.toFixed(0)}.`,
-                  pnl: buyback,
-                  positive: buyback >= 0,
+                  detail: `Buy back at $${currentMid.toFixed(2)} mid. Realized P/L ${money(currentPL)}.`,
+                  pnl: currentPL,
+                  positive: currentPL >= 0,
                   available: true,
-                  reasoning: buyback >= 0
+                  reasoning: currentPL >= 0
                     ? "Locks in profit. Frees the short for a fresh setup at a different strike or expiration."
                     : "Locks in a loss. Only worth it when the trade thesis has clearly broken and rolling would compound the risk.",
                 } : { label: "Close now", detail: "Quote unavailable", available: false };
@@ -7970,7 +7996,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   <div className="roll-pl-section"
                        title="Side-by-side P/L modeling for four scenarios. Helps choose between roll, assignment, and close. P/L figures are per the underlying short call only — your stock leg P/L is separate.">
                     <div className="roll-pl-head">
-                      <span className="roll-pl-kicker">Decision support · per contract option P/L</span>
+                      <span className="roll-pl-kicker">Decision support · option P/L, all {sc.shares / 100} contract{sc.shares === 100 ? "" : "s"}</span>
                     </div>
                     <div className="roll-pl-grid">
                       {scenarios.map((s, idx) => (
@@ -7981,7 +8007,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                           {s.available ? (
                             <>
                               <div className={`roll-pl-pnl ${s.positive ? "up" : "down"}`}>
-                                {s.pnl >= 0 ? "+" : ""}${s.pnl.toFixed(0)}
+                                {money(s.pnl)}
                               </div>
                               <div className="roll-pl-detail">{s.detail}</div>
                             </>
@@ -8010,6 +8036,20 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
   const [showFlow, setShowFlow] = useState(false);
   const [flowTrades, setFlowTrades] = useState(null);
   const [flowTradesLoading, setFlowTradesLoading] = useState(false);
+  const [flowTradesError, setFlowTradesError] = useState(null);
+  const still = useStillOn(ticker);
+  const loadFlowTrades = async () => {
+    setFlowTradesLoading(true);
+    setFlowTradesError(null);
+    try {
+      const j = await okJson(await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`));
+      if (still()) setFlowTrades(j.data || []);
+    } catch (e) {
+      if (still()) setFlowTradesError(e.message);   // not an empty list (v5.51)
+    } finally {
+      if (still()) setFlowTradesLoading(false);
+    }
+  };
 
   // Market-hours check — same logic the rest of the app uses informally.
   // 9:30am-4:00pm ET, Mon-Fri.
@@ -8040,9 +8080,7 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
         setLoading(true);
         const url = `/api/uw/flow_score?symbol=${encodeURIComponent(ticker)}`
                   + (scorePriceRef.current ? `&price=${scorePriceRef.current}` : "");
-        const r = await apiFetch(url);
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const j = await r.json();
+        const j = await okJson(await apiFetch(url));
         if (cancelled) return;
         if (j.error) {
           setError(j.error);
@@ -8051,7 +8089,7 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
           setError(null);
         }
       } catch (e) {
-        if (!cancelled) setError(String(e));
+        if (!cancelled) setError(e.message);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -8069,6 +8107,8 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
   useEffect(() => {
     setScore(null);
     setFlowTrades(null);
+    setFlowTradesLoading(false);
+    setFlowTradesError(null);
     setShowFlow(false);
     setError(null);
   }, [ticker]);
@@ -8103,7 +8143,22 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
       </div>
     );
   }
+  if (!score && error) {
+    return (
+      <div className="card flow-score-card">
+        <div className="card-head">
+          <div>
+            <div className="kicker">Unusual Whales · real-time options flow</div>
+            <div className="card-title">Flow Score · {ticker}</div>
+          </div>
+        </div>
+        <CardNote kind="error">The flow of {ticker} did not load: {error}</CardNote>
+      </div>
+    );
+  }
   if (!score) return null;
+  // Before the open, "today's" flow is the last session's: name the day.
+  const flowDay = score.session && score.session !== etTodayISO() ? `on ${fmtUSDate(score.session)}` : "today";
   if (!score.data_available) {
     return (
       <div className="card flow-score-card">
@@ -8148,10 +8203,11 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
           <div className="kicker">Unusual Whales · real-time options flow</div>
           <div className="card-title">Flow Score · {ticker}</div>
         </div>
-        <div className="kicker" title={`${score.stats.alert_count} unusual flow alerts in today's session`}>
-          {score.stats.alert_count} alerts today
+        <div className="kicker" title={`${score.stats.alert_count} unusual flow alerts in the session shown`}>
+          {score.stats.alert_count} alerts {flowDay}
         </div>
       </div>
+      {error && <CardNote kind="error">The last refresh failed, so this is an earlier read: {error}</CardNote>}
 
       {/* Verdict block — overrides the standard CC verdict when flow signal is strong */}
       <div className={`flow-verdict ${score.verdict_class}`}>
@@ -8169,11 +8225,11 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
           <div className="flow-overall-cap">OVERALL</div>
         </div>
         <div className="flow-overall-stats">
-          <div className="flow-stat-row" title="Total call premium traded today across all unusual flow alerts">
+          <div className="flow-stat-row" title={`Total call premium traded ${flowDay} across all unusual flow alerts`}>
             <span className="flow-stat-lbl">Call premium</span>
             <span className="flow-stat-val up">{fmt$M(score.stats.total_call_premium)}</span>
           </div>
-          <div className="flow-stat-row" title="Total put premium traded today across all unusual flow alerts">
+          <div className="flow-stat-row" title={`Total put premium traded ${flowDay} across all unusual flow alerts`}>
             <span className="flow-stat-lbl">Put premium</span>
             <span className="flow-stat-val down">{fmt$M(score.stats.total_put_premium)}</span>
           </div>
@@ -8208,24 +8264,11 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
       {/* Trade-by-trade flow feed — collapsible to keep card compact. */}
       <div className="flow-trades-section">
         <button className="flow-trades-toggle"
-                onClick={async () => {
-                  const next = !showFlow;
-                  setShowFlow(next);
-                  if (next && !flowTrades) {
-                    try {
-                      setFlowTradesLoading(true);
-                      const r = await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`);
-                      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-                      const j = await r.json();
-                      setFlowTrades(j.data || []);
-                    } catch (_) {
-                      setFlowTrades([]);
-                    } finally {
-                      setFlowTradesLoading(false);
-                    }
-                  }
+                onClick={() => {
+                  if (!showFlow && !flowTrades) loadFlowTrades();
+                  setShowFlow(!showFlow);
                 }}
-                title="Show or hide the trade-by-trade flow list. Each row is one unusual options trade detected by Unusual Whales today.">
+                title="Show or hide the trade-by-trade flow list. Each row is one unusual options trade detected by Unusual Whales in the session shown.">
           {showFlow ? "▾" : "▸"} {showFlow ? "Hide" : "Show"} flow trades ({score.stats.alert_count})
         </button>
         {showFlow && (
@@ -8234,11 +8277,14 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
               <div className="muted" style={{padding: "10px 0"}}>Loading trades.</div>
             )}
             {flowTrades && flowTrades.length === 0 && !flowTradesLoading && (
-              <div className="muted" style={{padding: "10px 0"}}>No trades returned.</div>
+              <div className="muted" style={{padding: "10px 0"}}>No unusual trades {flowDay}.</div>
+            )}
+            {flowTradesError && !flowTradesLoading && (
+              <CardNote kind="error" onRetry={loadFlowTrades}>The trades did not load: {flowTradesError}</CardNote>
             )}
             {flowTrades && flowTrades.length > 0 && (
               <>
-                <div className="flow-trades-head" title="Each row is one unusual options trade today. Sort is most-recent-first (UW default).">
+                <div className="flow-trades-head" title={`Each row is one unusual options trade ${flowDay}. Sort is most-recent-first (UW default).`}>
                   <span title="Time of execution">Time</span>
                   <span title="Call or put">Side</span>
                   <span title="Strike price">Strike</span>
@@ -8320,6 +8366,7 @@ function PullbackBacktest({ ticker, direction, defaultTarget, apiFetch }) {
     } catch {}
   }, [targetStr, minGapStr, days]);
 
+  const still = useStillOn(ticker, direction);
   const runBacktest = async () => {
     const tgt = parseFloat(targetStr);
     if (!isFinite(tgt) || tgt <= 0) {
@@ -8335,6 +8382,7 @@ function PullbackBacktest({ ticker, direction, defaultTarget, apiFetch }) {
       const r = await apiFetch(url);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
+      if (!still()) return;
       if (j.error) {
         setError(j.error);
         setResult(null);
@@ -8343,16 +8391,17 @@ function PullbackBacktest({ ticker, direction, defaultTarget, apiFetch }) {
         setError(null);
       }
     } catch (e) {
+      if (!still()) return;
       setError(String(e));
       setResult(null);
     } finally {
-      setLoading(false);
+      if (still()) setLoading(false);
     }
   };
 
   // Re-run when direction changes — different math, different sample
   useEffect(() => {
-    setResult(null);
+    setResult(null); setError(null); setLoading(false);
   }, [direction, ticker]);
 
   const hitRateColor = result?.hit_rate != null
@@ -8551,8 +8600,10 @@ function TradeBuilderCard({
   useEffect(() => {
     setMultiExp(null);
     setMultiExpError(null);
+    setMultiExpLoading(false);
     setMultiExpExpanded(false);
   }, [ticker]);
+  const still = useStillOn(ticker);
 
   const fetchMultiExp = async () => {
     if (!apiFetch || multiExpLoading) return;
@@ -8562,6 +8613,7 @@ function TradeBuilderCard({
       const r = await apiFetch(`/api/trade_builder/multi_exp?symbol=${encodeURIComponent(ticker)}&max_weeks=8`);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
+      if (!still()) return;
       if (j.error) {
         setMultiExpError(j.error);
         setMultiExp(null);
@@ -8569,9 +8621,9 @@ function TradeBuilderCard({
         setMultiExp(j);
       }
     } catch (e) {
-      setMultiExpError(String(e));
+      if (still()) setMultiExpError(String(e));
     } finally {
-      setMultiExpLoading(false);
+      if (still()) setMultiExpLoading(false);
     }
   };
   // Mid prices — same logic as the rest of the dashboard
@@ -8581,14 +8633,15 @@ function TradeBuilderCard({
 
   // Math for the call-side trade (selling covered calls)
   const callStrike = callAtSug?.strike || 0;
-  const callDelta = Math.abs(callAtSug?.delta ?? 0.20);
+  // No delta quoted, no odds (v5.51): it stood in as 0.20, an invented 80%.
+  const callDelta = callAtSug?.delta ? Math.abs(callAtSug.delta) : null;
   const callBreakeven = callStrike + callMid; // assignment-adjusted breakeven
   const callPctOfStock = currentPrice > 0 ? (callMid / currentPrice) * 100 : 0;
   const callAnnualizedPct = FRONT_DTE > 0 && currentPrice > 0
     ? (callMid / currentPrice) * (365 / FRONT_DTE) * 100 : 0;
   // Probability of profit: stock stays below strike at expiration.
   // Approximation: 1 - delta. (Standard short-options PoP heuristic.)
-  const callPoP = (1 - callDelta) * 100;
+  const callPoP = callDelta != null ? (1 - callDelta) * 100 : null;
   // Max profit if stock stays below strike: just the premium collected
   const callMaxProfit = callMid * 100; // per contract
   // Max upside if assigned: gain to strike + premium
@@ -8596,12 +8649,13 @@ function TradeBuilderCard({
 
   // Math for the put-side trade (selling cash-secured puts)
   const putStrike = putAtSug?.strike || 0;
-  const putDelta = Math.abs(putAtSug?.delta ?? 0.20);
+  const putDelta = putAtSug?.delta ? Math.abs(putAtSug.delta) : null;
   const putBreakeven = putStrike - putMid; // effective cost basis if assigned
   const putPctOfStock = currentPrice > 0 ? (putMid / currentPrice) * 100 : 0;
   const putAnnualizedPct = FRONT_DTE > 0 && putStrike > 0
     ? (putMid / putStrike) * (365 / FRONT_DTE) * 100 : 0;
-  const putPoP = (1 - putDelta) * 100;
+  const putPoP = putDelta != null ? (1 - putDelta) * 100 : null;
+  const oddsText = (d, pop) => d != null ? `delta ${d.toFixed(2)}, PoP ${pop.toFixed(0)}%` : "no delta quoted";
   const putMaxProfit = putMid * 100;
   const putCapitalRequired = putStrike * 100; // 1 contract = 100 shares
   const putBreakevenDiscount = currentPrice > 0
@@ -8654,13 +8708,13 @@ function TradeBuilderCard({
     frontRunner = {
       side: "call", score: callScore, reasons: callReasons,
       label: "Sell the covered call",
-      detail: `Sell the $${callStrike.toFixed(2)} call expiring ${activeExpDate.toLocaleDateString("en-US", {month: "short", day: "numeric"})} for $${callMid.toFixed(2)} (delta ${callDelta.toFixed(2)}, PoP ${callPoP.toFixed(0)}%, $${callMaxProfit.toFixed(0)} per contract).`,
+      detail: `Sell the $${callStrike.toFixed(2)} call expiring ${activeExpDate.toLocaleDateString("en-US", {month: "short", day: "numeric"})} for $${callMid.toFixed(2)} (${oddsText(callDelta, callPoP)}, $${callMaxProfit.toFixed(0)} per contract).`,
     };
   } else if (_cspEligible && putScore >= 30 && (!_ccEligible || putScore > callScore)) {
     frontRunner = {
       side: "put", score: putScore, reasons: putReasons,
       label: "Sell the cash-secured put",
-      detail: `Sell the $${putStrike.toFixed(2)} put expiring ${activeExpDate.toLocaleDateString("en-US", {month: "short", day: "numeric"})} for $${putMid.toFixed(2)} (delta ${putDelta.toFixed(2)}, PoP ${putPoP.toFixed(0)}%, $${putMaxProfit.toFixed(0)} per contract). Effective cost basis if assigned: $${putBreakeven.toFixed(2)}.`,
+      detail: `Sell the $${putStrike.toFixed(2)} put expiring ${activeExpDate.toLocaleDateString("en-US", {month: "short", day: "numeric"})} for $${putMid.toFixed(2)} (${oddsText(putDelta, putPoP)}, $${putMaxProfit.toFixed(0)} per contract). Effective cost basis if assigned: $${putBreakeven.toFixed(2)}.`,
     };
   } else if (_ccEligible && _cspEligible && callScore >= 30 && putScore >= 30) {
     // Both pass threshold and tied on score — pick whichever has higher annualized.
@@ -8748,7 +8802,7 @@ function TradeBuilderCard({
             </div>
           </div>
           <div className="trade-side-strike" title="Strike picked by the dashboard's 0.20-delta target. The call you'd sell.">
-            ${callStrike.toFixed(2)} <span className="trade-side-strike-meta">{((callStrike / currentPrice - 1) * 100).toFixed(1)}% OTM · {callDelta.toFixed(2)}Δ</span>
+            ${callStrike.toFixed(2)} <span className="trade-side-strike-meta">{((callStrike / currentPrice - 1) * 100).toFixed(1)}% OTM · {callDelta != null ? callDelta.toFixed(2) : "—"}Δ</span>
           </div>
           <div className="trade-side-rows">
             <div className="trade-row" title="Premium you collect per share. Multiply by 100 for per-contract dollar amount.">
@@ -8765,7 +8819,7 @@ function TradeBuilderCard({
             </div>
             <div className="trade-row" title="Probability the option expires worthless (you keep all premium). Approximation: 1 - |delta|. Real-world PoP also depends on IV and time decay.">
               <span className="trade-lbl">PoP</span>
-              <span className={`trade-val ${callPoP > 70 ? "up" : ""}`}>{callPoP.toFixed(0)}%</span>
+              <span className={`trade-val ${callPoP > 70 ? "up" : ""}`}>{callPoP != null ? callPoP.toFixed(0) + "%" : "—"}</span>
             </div>
             <div className="trade-row" title="Stock price at which the trade breaks even on assignment. = strike + premium collected. Above this, you start losing on the underlying.">
               <span className="trade-lbl">Breakeven</span>
@@ -8793,7 +8847,7 @@ function TradeBuilderCard({
             </div>
           </div>
           <div className="trade-side-strike" title="Strike picked by the dashboard's 0.20-delta target. The put you'd sell.">
-            ${putStrike.toFixed(2)} <span className="trade-side-strike-meta">{((1 - putStrike / currentPrice) * 100).toFixed(1)}% OTM · {putDelta.toFixed(2)}Δ</span>
+            ${putStrike.toFixed(2)} <span className="trade-side-strike-meta">{((1 - putStrike / currentPrice) * 100).toFixed(1)}% OTM · {putDelta != null ? putDelta.toFixed(2) : "—"}Δ</span>
           </div>
           <div className="trade-side-rows">
             <div className="trade-row" title="Premium you collect per share. Multiply by 100 for per-contract dollar amount.">
@@ -8810,7 +8864,7 @@ function TradeBuilderCard({
             </div>
             <div className="trade-row" title="Probability the option expires worthless (you keep all premium and don't get assigned the stock). Approximation: 1 - |delta|.">
               <span className="trade-lbl">PoP</span>
-              <span className={`trade-val ${putPoP > 70 ? "up" : ""}`}>{putPoP.toFixed(0)}%</span>
+              <span className={`trade-val ${putPoP > 70 ? "up" : ""}`}>{putPoP != null ? putPoP.toFixed(0) + "%" : "—"}</span>
             </div>
             <div className="trade-row" title="Effective cost basis if assigned: strike - premium. The price per share you'd own the stock at if put to you.">
               <span className="trade-lbl">If assigned at</span>
@@ -9302,6 +9356,8 @@ function PullbackProfileCard({ ticker, currentPrice, livePrice, apiFetch }) {
   // Historical pullback profile — fetch once per ticker
   useEffect(() => {
     let cancelled = false;
+    // The last symbol's statistics and session go at once (v5.51).
+    setData(null); setBasingData(null); setError(null);
     (async () => {
       setLoading(true);
       try {
@@ -9744,6 +9800,7 @@ function BasingCard({ ticker, weeks, apiFetch, livePrice }) {
 
   useEffect(() => {
     let cancelled = false;
+    setData(null); setError(null);   // the last symbol's levels go at once (v5.51)
     const tick = async () => {
       // Outside market hours: still fetch once on mount so we can show
       // a snapshot, but don't keep polling.
@@ -10216,16 +10273,13 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
   // pnlPct, dte, status }. Status is "live" if we can value via chain,
   // "estimate" if we used Black-Scholes, "stale" if we have no data.
   function valuate(p) {
+    // A P/L needs both ends (v5.51): with either price missing it is null.
     if (p.closed) {
-      const pnl = p.qty * ((p.closedPremium ?? 0) - (p.entryPremium ?? 0));
-      return { currentPremium: p.closedPremium, pnl, pnlPct: pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100, dte: 0, status: "closed" };
+      const known = p.closedPremium != null && p.entryPremium != null;
+      const pnl = known ? p.qty * (p.closedPremium - p.entryPremium) : null;
+      return { currentPremium: p.closedPremium, pnl, pnlPct: known ? pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100 : null, dte: 0, status: "closed" };
     }
-    const today = new Date();
-    let dte = 0;
-    if (p.expiration) {
-      const exp = new Date(p.expiration + "T16:00:00");
-      dte = Math.max(0, Math.round((exp - today) / 86400000));
-    }
+    const dte = Math.max(0, daysUntil(p.expiration) || 0);
     const onActiveTicker = (p.ticker || "").toUpperCase() === ticker.toUpperCase();
     let currentPremium = null;
     let status = "stale";
@@ -10236,11 +10290,12 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
       }
     } else if (onActiveTicker) {
       // Try chain match first (same expiration)
-      const expMatches = p.expiration === activeExpDate.toISOString().slice(0, 10);
+      const expMatches = p.expiration === isoDay(activeExpDate);
       const map = p.type === "call" ? callMap : putMap;
       const row = map[skey(p.strike)];
       if (expMatches && row) {
-        const mid = row.bid > 0 ? (row.bid + row.ask) / 2 : (row.last || row.ask || 0);
+        // No bid under a live ask is half the ask, never the last trade (v5.51).
+        const mid = row.ask > 0 ? ((row.bid || 0) + row.ask) / 2 : (row.bid || row.last || 0);
         currentPremium = mid;
         status = "live";
       } else if (bsPrice && p.iv && dte > 0) {
@@ -10249,10 +10304,10 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
         status = "estimate";
       }
     }
-    let pnl = 0, pnlPct = 0;
-    if (currentPremium != null) {
-      pnl = p.qty * (currentPremium - (p.entryPremium ?? 0));
-      const cost = Math.abs(p.qty * (p.entryPremium ?? 0));
+    let pnl = null, pnlPct = null;
+    if (currentPremium != null && p.entryPremium != null) {
+      pnl = p.qty * (currentPremium - p.entryPremium);
+      const cost = Math.abs(p.qty * p.entryPremium);
       pnlPct = cost > 0 ? (pnl / cost) * 100 : 0;
     }
     // Pull live delta from chain row when available — used for roll
@@ -10325,13 +10380,13 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
   const aggPnl = visible.reduce((acc, p) => {
     if (p.closed) return acc;
     const v = valuate(p);
-    if (v.status === "live" || v.status === "estimate") acc.total += v.pnl;
+    if (v.pnl != null) acc.total += v.pnl;
     return acc;
   }, { total: 0 });
 
   function addPosition(p) {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    setPositions(list => [...list, { ...p, id, closed: false, entryDate: p.entryDate || new Date().toISOString().slice(0, 10) }]);
+    setPositions(list => [...list, window.JournalUtil.readPosition({ ...p, id, closed: false, entryDate: p.entryDate || new Date().toISOString().slice(0, 10) })]);
     setShowAdd(false);
   }
   function deletePosition(id) {
@@ -10339,6 +10394,7 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
     setPositions(list => list.filter(p => p.id !== id));
   }
   function closePosition(p) {
+    if (sending.current.has(p.id)) return;   // the second click of a double click
     const v = valuate(p);
     const suggested = v.currentPremium != null ? v.currentPremium.toFixed(2) : "";
     const promptMsg = `Closing ${p.ticker} ${p.type} ${p.strike ? "$" + p.strike : ""}\n\nClose price ($/share or $/contract):`;
@@ -10346,9 +10402,30 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
     if (px == null) return;
     const closedPremium = parseFloat(px);
     if (isNaN(closedPremium)) { alert("Invalid number."); return; }
-    setPositions(list => list.map(x => x.id === p.id ? {
-      ...x, closed: true, closedPremium, closedDate: new Date().toISOString().slice(0, 10)
-    } : x));
+    const done = { ...p, closed: true, status: "closed", closedPremium, closedDate: mcEtToday(),
+                   closedAt: new Date().toISOString(), journaled: p.type === "stock" ? undefined : false };
+    setPositions(list => list.map(x => x.id === p.id ? done : x));
+    journal(done);
+  }
+
+  // Writes a closed option to the trade journal, which is what the win rate
+  // counts (v5.51: nothing ever did). The row says it is missing there, and
+  // why, until the server has it. A second click finds the first one here;
+  // sending it again later is the same trade to the server.
+  const sending = React.useRef(new Set());
+  async function journal(p) {
+    const trade = window.JournalUtil.closedTrade(p);
+    if (!trade || sending.current.has(p.id)) return;
+    sending.current.add(p.id);
+    let why = null;
+    try {
+      await okJson(await apiFetch("/api/trade_journal", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(trade),
+      }));
+      window.dispatchEvent(new CustomEvent("jerry:position-closed", { detail: trade }));
+    } catch (e) { why = String(e.message || e); }
+    sending.current.delete(p.id);
+    setPositions(list => list.map(x => x.id === p.id ? { ...x, journaled: !why, journalError: why } : x));
   }
 
   return (
@@ -10422,7 +10499,7 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
                     <span className="pos-qty">{Math.abs(p.qty / (p.type === "stock" ? 1 : 100))}× {p.type === "stock" ? "shares" : "ctr"}</span>
                   </div>
                   <div className="pos-line2">
-                    <span>Entry <b>${(p.entryPremium ?? 0).toFixed(2)}</b></span>
+                    <span>Entry <b>{p.entryPremium != null ? `$${p.entryPremium.toFixed(2)}` : "—"}</b></span>
                     {v.currentPremium != null && (
                       <span>Now <b>${v.currentPremium.toFixed(2)}</b></span>
                     )}
@@ -10438,9 +10515,16 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
                       ⚠ {v.rollFlag}
                     </div>
                   )}
+                  {p.closed && p.journaled === false && !sending.current.has(p.id) && (
+                    <div className="pos-roll-flag" title="The win rate, the P/L chart and the CSV export count only what is in the trade journal.">
+                      Not saved to the trade journal: {window.JournalUtil.closedTrade(p)
+                        ? <>{p.journalError || "the page was closed first"} <button className="pos-action" onClick={() => journal(p)}>Save again</button></>
+                        : "its entry price is missing"}
+                    </div>
+                  )}
                 </div>
                 <div className="pos-row-pnl">
-                  {v.currentPremium != null ? (
+                  {v.pnl != null ? (
                     <>
                       <div className={`pos-pnl ${v.pnl >= 0 ? "up" : "down"}`}>
                         {v.pnl >= 0 ? "+" : ""}${v.pnl.toFixed(2)}
@@ -10473,10 +10557,10 @@ function AddPositionForm({ ticker, activeExpDate, sugCall, sugPut, callAtSug, pu
     ticker: ticker,
     type: "call",
     side: "short",   // long | short
-    qty: 1,          // number of contracts (or 100-share blocks for stock)
+    qty: 1,          // number of contracts (or shares of stock)
     strike: "",
     entryPremium: "",
-    expiration: activeExpDate.toISOString().slice(0, 10),
+    expiration: isoDay(activeExpDate),
     iv: "",
   });
 
@@ -10488,7 +10572,7 @@ function AddPositionForm({ ticker, activeExpDate, sugCall, sugPut, callAtSug, pu
         ...f, type: "call", side: "short", qty: 1,
         strike: sugCall.toFixed(2),
         entryPremium: ((callAtSug.bid + callAtSug.ask) / 2 || callAtSug.last || 0).toFixed(2),
-        expiration: activeExpDate.toISOString().slice(0, 10),
+        expiration: isoDay(activeExpDate),
         iv: callAtSug.iv ? callAtSug.iv.toFixed(3) : "",
       }));
     } else {
@@ -10496,7 +10580,7 @@ function AddPositionForm({ ticker, activeExpDate, sugCall, sugPut, callAtSug, pu
         ...f, type: "put", side: "short", qty: 1,
         strike: sugPut.toFixed(2),
         entryPremium: ((putAtSug.bid + putAtSug.ask) / 2 || putAtSug.last || 0).toFixed(2),
-        expiration: activeExpDate.toISOString().slice(0, 10),
+        expiration: isoDay(activeExpDate),
         iv: putAtSug.iv ? putAtSug.iv.toFixed(3) : "",
       }));
     }
@@ -10552,7 +10636,7 @@ function AddPositionForm({ ticker, activeExpDate, sugCall, sugPut, callAtSug, pu
           </select>
         </label>
         <label>
-          <span>Qty ({form.type === "stock" ? "shares × 100" : "contracts"})</span>
+          <span>Qty ({form.type === "stock" ? "shares" : "contracts"})</span>
           <input type="number" min="1" step="1" value={form.qty} onChange={e => setField("qty", e.target.value)} />
         </label>
         {form.type !== "stock" && (
@@ -10694,7 +10778,7 @@ function MarketEarningsCard({ e, expanded, extra, live, compact, onToggle, onSwi
           </div>
           <div className="mc-stat-grid mc-stat-extra">
             <div className="mc-stat"><span className="mc-stat-k">Implied move</span><span className="mc-stat-v accent">{extra ? (extra.implied_move_pct == null ? "—" : `±${extra.implied_move_pct}%`) : "…"}</span></div>
-            <div className="mc-stat"><span className="mc-stat-k">Avg post-ER</span><span className="mc-stat-v">{extra ? (extra.avg_post_earnings_move_pct == null ? "—" : `${extra.avg_post_earnings_move_pct}%`) : "…"}</span></div>
+            <div className="mc-stat" title="Average move on the recent reports (up to 8), up or down: from the close before each one to the close after it."><span className="mc-stat-k">Avg post-ER</span><span className="mc-stat-v">{extra ? (extra.avg_post_earnings_move_pct == null ? "—" : `${extra.avg_post_earnings_move_pct}%`) : "…"}</span></div>
             <div className="mc-stat"><span className="mc-stat-k">Options vol</span><span className="mc-stat-v">{extra ? mcInt(extra.options_volume) : "…"}</span></div>
           </div>
         </div>
@@ -10710,6 +10794,7 @@ function MarketCalendarCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
   const [loadingE, setLoadingE] = useState(false);
   const [loadingM, setLoadingM] = useState(false);
   const [err, setErr] = useState(null);
+  const [econErr, setEconErr] = useState(null);
   const [extras, setExtras] = useState({});      // symbol -> {implied_move_pct, ...}
   const [liveQ, setLiveQ] = useState({});        // symbol -> {last, open, chg}
   const [expanded, setExpanded] = useState({});  // symbol -> bool
@@ -10727,17 +10812,17 @@ function MarketCalendarCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
   const loadEarn = () => {
     setLoadingE(true); setErr(null);
     apiFetch("/api/market_calendar/earnings?days=35")
-      .then(r => r.json())
-      .then(d => { setEarn(d); })
-      .catch(e => setErr(String(e)))
+      .then(okJson)
+      .then(d => { setEarn(d); setErr(d.error || null); })
+      .catch(e => setErr(e.message || String(e)))
       .finally(() => setLoadingE(false));
   };
   const loadEcon = () => {
-    setLoadingM(true);
+    setLoadingM(true); setEconErr(null);
     apiFetch("/api/market_calendar/economic?days=28")
-      .then(r => r.json())
-      .then(d => { setEcon(d); })
-      .catch(() => {})
+      .then(okJson)
+      .then(d => { setEcon(d); setEconErr(d.error || null); })
+      .catch(e => setEconErr(e.message || String(e)))
       .finally(() => setLoadingM(false));
   };
   useEffect(() => { loadEarn(); loadEcon(); }, []);
@@ -10992,7 +11077,7 @@ function MarketCalendarCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
             );
           })}
         </div>
-        {!loadingE && entries.length === 0 ? (
+        {!loadingE && !err && entries.length === 0 ? (
           <div className="mc-empty-all">No watchlist earnings found in the next 4 weeks.</div>
         ) : null}
       </div>
@@ -11013,8 +11098,8 @@ function MarketCalendarCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
             <button className="mc-refresh" onClick={loadEcon} disabled={loadingM} title="Reload events">{loadingM ? "…" : "↻"}</button>
           </div>
         </div>
-        {econ && econ.error ? <div className="mc-error">Economic data unavailable: {econ.error}</div> : null}
-        {econByDate.length === 0 && !loadingM ? <div className="mc-empty-all">No events at this importance level.</div> : null}
+        {econErr ? <div className="mc-error">Economic data unavailable: {econErr}</div> : null}
+        {econByDate.length === 0 && !loadingM && !econErr ? <div className="mc-empty-all">No events at this importance level.</div> : null}
         <div className="mc-econ-list">
           {econByDate.map(([date, evs]) => (
             <div key={date} className={`mc-econ-day ${date === today ? "mc-econ-today" : ""}`}>
@@ -12021,6 +12106,7 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
   // a loading rail empty would collapse it on every page load and snap the
   // frame open again a second later.
   const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
   const vpRef = useRef(null);
 
   // Data source. Scan kinds: candidate set from the shared watchlist board,
@@ -12034,11 +12120,10 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
           const d = await sharedJson(apiFetch, "/api/watchlist_table", 30000);
           if (!stop) { setScanRows(cfg.scanPick((d && d.rows) || [])); if (d) setLoaded(true); }
         } else {
-          const r = await apiFetch(cfg.source);
-          const d = await r.json();
+          const d = await okJson(await apiFetch(cfg.source));
           if (!stop) { setSrvRows((d && d.rows) || []); if (d && Array.isArray(d.rows)) setLoaded(true); }
         }
-      } catch (_) {}
+      } catch (_) { if (!stop) setFailed(true); }   // the rows already here stay
       if (!stop) t = setTimeout(load, isScan ? 60000 : 30000);
     };
     load();
@@ -12150,6 +12235,8 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
   }, [kind, railEmpty]);
 
   if (!rows.length) {
+    const note = loaded ? cfg.emptyNote || "No names on this list right now."
+      : failed ? "This list did not load. Trying again shortly." : "Loading this list…";
     // Daily rails keep their frame with a note (pre-open nothing qualifies —
     // vanishing read as a missing feature); 52W rails simply hide. In panel
     // form nothing may vanish: the tab you picked must answer, even if the
@@ -12157,7 +12244,7 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
     if (asPanel) {
       return (
         <div className="hlc-list hlc-empty" title={cfg.emptyTip || cfg.headTip}>
-          {cfg.emptyNote || "No names on this list right now."}
+          {note}
         </div>
       );
     }
@@ -12165,7 +12252,7 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
     return (
       <div className={`${cfg.wrapCls}${railEmpty ? " lrail--empty" : ""}`} aria-label={cfg.aria}>
         <div className={cfg.titleCls} title={`${cfg.emptyTip} ${cfg.headTip}.`}>{cfg.heading}</div>
-        <div className="lrail-empty" title={cfg.emptyTip}>{cfg.emptyNote}</div>
+        <div className="lrail-empty" title={cfg.emptyTip}>{note}</div>
       </div>
     );
   }
@@ -12278,7 +12365,7 @@ function HighLowCard({ apiFetch, onSwitchTicker }) {
         ))}
       </div>
       <div className="hlc-body" title={cur.tip}>
-        <ExtremeRail kind={kind} variant="panel" apiFetch={apiFetch}
+        <ExtremeRail key={kind} kind={kind} variant="panel" apiFetch={apiFetch}
                      onSwitchTicker={onSwitchTicker} />
       </div>
     </div>
@@ -12619,11 +12706,13 @@ function MarketBreadthCard({ apiFetch, onLoadTicker }) {
 // always-on strip so you never trade blind into a Fed day or an earnings gap.
 function MarketContextBar({ apiFetch, onSwitchTicker, onOpenBreadth }) {
   const [ctx, setCtx] = useState(null);
+  const [ctxFailed, setCtxFailed] = useState(false);
   const [board, setBoard] = useState(null);
   useEffect(() => {
     let stop = false, t1 = null, t2 = null;
     const grab = async (u, set, ms, ref) => {
-      try { const d = await sharedJson(apiFetch, u, Math.min(ms / 2, 30000)); if (!stop) set(d); } catch (_) {}
+      try { const d = await sharedJson(apiFetch, u, Math.min(ms / 2, 30000)); if (!stop) set(d); }
+      catch (_) { if (!stop && set === setCtx) setCtxFailed(true); }
       if (!stop) ref.id = setTimeout(() => grab(u, set, ms, ref), document.hidden ? ms * 3 : ms);
     };
     const r1 = {}, r2 = {};
@@ -12647,7 +12736,9 @@ function MarketContextBar({ apiFetch, onSwitchTicker, onOpenBreadth }) {
   const gamma = ctx && ctx.gamma;
   const macro = (ctx && ctx.macro) || [];
   const earn = (ctx && ctx.earnings_soon) || [];
-  const quiet = !macro.length && !earn.length;
+  // "Nothing today" is only said by an answer that looked (v5.51).
+  const looked = !!ctx && !ctx.error && Array.isArray(ctx.macro);
+  const quiet = looked && !macro.length && !earn.length;
   const maxNet = Math.max(1, ...rotation.map(r => Math.abs(r.net)));
   return (
     <div className="mctx">
@@ -12662,6 +12753,8 @@ function MarketContextBar({ apiFetch, onSwitchTicker, onOpenBreadth }) {
           : <span className="mctx-gamma mctx-g-na" title="SPY gamma read unavailable (needs the option chain).">GAMMA <b>—</b></span>}
         <span className="mctx-events">
           {quiet && <span className="mctx-quiet">No major catalysts today</span>}
+          {!looked && <span className="mctx-quiet" title="Macro events and watchlist earnings could not be read. It is asked for again every two minutes.">
+            {ctx || ctxFailed ? "Today's catalysts did not load" : "Reading today's catalysts…"}</span>}
           {macro.map((e, i) => (
             <span key={i} className="mctx-ev" title={`${e.event} — ${e.today ? "today " + (e.time || "") : "tomorrow"}. High-impact macro; expect a volatility spike.`}>
               <span className="mctx-ev-dot" /><b>{e.event}</b> {e.today ? (e.time || "today") : "tmrw"}
@@ -12827,9 +12920,11 @@ const pj2 = (v) => v != null && v === v ? Number(v).toFixed(2) : "—";
 
 function PicksJournalCard({ apiFetch, onSwitchTicker }) {
   const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
   const load = React.useCallback(async () => {
-    try { const r = await apiFetch("/api/pick_journal"); const d = await r.json(); setData(d); } catch (_) {}
+    try { setData(await okJson(await apiFetch("/api/pick_journal", { noCache: true }))); setErr(null); }
+    catch (e) { setErr("Your picks did not load: " + e.message); }
     setLoading(false);
   }, [apiFetch]);
   useEffect(() => {
@@ -12840,7 +12935,10 @@ function PicksJournalCard({ apiFetch, onSwitchTicker }) {
     document.addEventListener("visibilitychange", onVis);
     return () => { stop = true; if (t) clearTimeout(t); document.removeEventListener("visibilitychange", onVis); };
   }, [load]);
-  const del = async (id) => { try { await apiFetch("/api/pick_journal/delete", { method: "POST", body: JSON.stringify({ id }) }); load(); } catch (_) {} };
+  const del = async (id) => {
+    try { await okJson(await apiFetch("/api/pick_journal/delete", { method: "POST", body: JSON.stringify({ id }) })); load(); }
+    catch (e) { setErr("Not removed: " + e.message); }
+  };
   const picks = (data && data.picks) || [];
   const stats = useMemo(() => {
     const scored = picks.filter(p => p.pct_toward != null);
@@ -12862,29 +12960,35 @@ function PicksJournalCard({ apiFetch, onSwitchTicker }) {
           {stats.avg != null ? <> · avg <b className={stats.avg >= 0 ? "up" : "down"}>{stats.avg > 0 ? "+" : ""}{stats.avg}%</b> toward thesis</> : null}
         </div>
       </div>
+      {err && <CardNote kind="error" onRetry={load}>{err}</CardNote>}
       {!picks.length
-        ? <CardNote kind="empty">No picks logged yet. On the Market Posture card up top, hit the ＋ on an early mover to snapshot it here — price, time, the ticket and the full reasoning.</CardNote>
+        ? !err && <CardNote kind="empty">No picks logged yet. On the Market Posture card up top, hit the ＋ on an early mover to snapshot it here — price, time, the ticket and the full reasoning.</CardNote>
         : (
         <div className="pj-list">
           {picks.map(p => {
             const t = p.pct_toward;
+            // A radar signal has a plan instead of a ticket, and said which
+            // way in `side` alone until v5.51.
+            const radar = p.kind === "radar", dir = p.dir || p.side || "?";
             return (
             <div key={p.id} className="pj-entry">
               <div className="pj-row1">
                 <button className="pj-sym" onClick={() => onSwitchTicker && onSwitchTicker(p.symbol)} title={`Load ${p.symbol}`}>{p.symbol}</button>
                 <span className="pj-when" title="When you logged it">{pjWhen(p.saved_at)}</span>
-                <span className={`pj-tkt ${p.action === "buy" ? "buy" : "sell"}`}>{p.ticket}</span>
+                <span className={`pj-tkt ${p.action === "buy" ? "buy" : "sell"}`}>
+                  {radar ? `Radar ${dir} · stop $${pj2(p.stop)} · T1 $${pj2(p.t1)} · T2 $${pj2(p.t2)}` : p.ticket}</span>
                 {t != null && <span className={`pj-move ${t >= 0 ? "up" : "down"}`} title="Move toward the pick's thesis since you logged it (long → up is good, short → down is good)">{t > 0 ? "+" : ""}{t}%</span>}
                 <button className="pj-del" onClick={() => del(p.id)} title="Remove from journal" aria-label="Delete">✕</button>
               </div>
               <div className="pj-row2">
                 logged @ <b>${pj2(p.price)}</b>{p.now_price != null && <> → now <b>${pj2(p.now_price)}</b></>}
-                {" · "}{p.dir || "?"} · {p.swing_pct != null ? Math.round(p.swing_pct) : "?"}% into a {p.swing_med_pct != null ? Math.round(p.swing_med_pct) : "?"}% move
+                {" · "}{dir} · {radar ? `score ${p.score ?? "?"}`
+                  : <>{p.swing_pct != null ? Math.round(p.swing_pct) : "?"}% into a {p.swing_med_pct != null ? Math.round(p.swing_med_pct) : "?"}% move</>}
                 {p.edge != null && <> · edge {p.edge > 0 ? "+" : ""}{p.edge}</>}
                 {p.posture ? <> · {p.posture}{p.score != null ? ` (${p.score})` : ""}</> : null}
                 {p.regime ? ` · ${p.regime}` : ""}
               </div>
-              {p.why && <div className="pj-why">{p.why}</div>}
+              {(p.why || p.note) && <div className="pj-why">{p.why || p.note}</div>}
             </div>
             );
           })}
@@ -13252,7 +13356,10 @@ function ShortcutsSheet({ open, onClose }) {
   if (!open) return null;
   const rows = [
     ["⌘K  or  /", "Open the command palette (tickers, tabs, actions)"],
+    ["A – Z", "Start typing a ticker"],
     ["[  and  ]", "Previous / next tab"],
+    ["{  and  }", "Previous / next expiration"],
+    ["1 – 9", "Select the strategy of that rank"],
     ["F", "Focus — shrink the top frame to one strip of numbers; press again to restore it"],
     ["?", "This shortcuts sheet"],
     ["esc", "Close any dialog"],
@@ -13546,14 +13653,14 @@ function PfComponentDetail({ k, c, d, asm, setAsm, applyAsm, apiFetch, reload })
           <PfKv items={[
             ["Market cap", pfBig(cur.market_cap)], ["Enterprise value", pfBig(cur.enterprise_value)],
             ["Revenue (TTM)", pfBig(cur.revenue_ttm)],
-            ["Implied revenue CAGR", pfFmt(cur.implied_rev_cagr_pct, 1, "%"),
+            ["Implied revenue CAGR", `${cur.implied_edge || ""}${pfFmt(cur.implied_rev_cagr_pct, 1, "%")}`,
              "Revenue growth the current EV requires under the assumptions below (reverse DCF, bisection-solved)."],
             ["Consensus growth (FY0/FY1 blend)", pfFmt(cur.consensus_rev_growth_pct, 1, "%")],
             ["Delivered 3y CAGR", pfFmt(cur.revenue_cagr_3y_pct, 1, "%")],
             ["Gap vs consensus", pfSign(bm.gap_vs_consensus_pp, 1, "pp"),
              "Positive = the price demands MORE than analysts model."],
             ["Gap vs history", pfSign(bm.gap_vs_history_pp, 1, "pp")],
-            ["Required FCF margin", pfFmt(cur.required_fcf_margin_pct, 1, "%")],
+            ["Required FCF margin", `${cur.required_edge || ""}${pfFmt(cur.required_fcf_margin_pct, 1, "%")}`],
             ["FCF margin now / best-3y", `${pfFmt(cur.fcf_margin_ttm_pct, 1, "%")} / ${pfFmt(cur.fcf_margin_best_pct, 1, "%")}`],
           ]} />
           <div className="pf-asm">
@@ -13593,8 +13700,9 @@ function PfComponentDetail({ k, c, d, asm, setAsm, applyAsm, apiFetch, reload })
           ["Forward P/E", pfFmt(cur.forward_pe, 1, "×")], ["EV/Revenue", pfFmt(cur.ev_to_revenue, 1, "×")],
           ["EV/EBITDA", pfFmt(cur.ev_to_ebitda, 1, "×")], ["PEG", pfFmt(cur.peg, 2)],
           ["Price/FCF", pfFmt(cur.price_to_fcf, 1, "×")], ["FCF yield", pfFmt(cur.fcf_yield_pct, 2, "%")],
-          ["EV/S percentile (own 3y, trailing)", pfFmt(bm.evs_hist_pctile, 0)],
-          ["P/E percentile (own 3y, trailing)", pfFmt(bm.pe_hist_pctile, 0)],
+          [`EV/S percentile (own ${bm.evs_hist_years || 3}y, trailing)`, pfFmt(bm.evs_hist_pctile, 0),
+           "Needs a year of daily multiples from SEC filings; a foreign filer without them shows none."],
+          [`P/E percentile (own ${bm.evs_hist_years || 3}y, trailing)`, pfFmt(bm.pe_hist_pctile, 0)],
           ["vs peers (fwd P/E pctile)", bm.peer_fwd_pe_pctile != null ? `${Math.round(bm.peer_fwd_pe_pctile)} (median ${pfFmt(bm.peer_median_fwd_pe, 1, "×")})` : null],
           ["Multiple expansion 30/90/180d", bm.evs_expansion_pct ?
             `${pfSign(bm.evs_expansion_pct.d30, 0)} / ${pfSign(bm.evs_expansion_pct.d90, 0)} / ${pfSign(bm.evs_expansion_pct.d180, 0)}` : null],
@@ -13755,11 +13863,12 @@ function PerfectionCard({ apiFetch, ticker }) {
     if (bust) u += `&_r=${bust}`;
     return u;
   };
+  const still = useStillOn(ticker);
   const load = (withAsm, bust) => {
     setLoading(true); setErr(null);
     sharedJson(apiFetch, url(withAsm, bust), 10 * 60 * 1000)
-      .then(x => { setD(x); setLoading(false); })
-      .catch(e => { setErr(String(e)); setLoading(false); });
+      .then(x => { if (still()) { setD(x); setLoading(false); } })
+      .catch(e => { if (still()) { setErr(String(e)); setLoading(false); } });
   };
   useEffect(() => { setD(null); setAsm({}); setOpenComp(null); setWhy(false); load(false); }, [ticker]);
   const applyAsm = (reset) => load(!reset);
@@ -14254,7 +14363,7 @@ function ExpectedMoveCard({ apiFetch, ticker, onBand }) {
           </div>
         )}
         {cmp.post_earnings_avg_pct != null && (
-          <div className="emx-cmp-row" title={`Average absolute move the stock ACTUALLY made the day after its recent earnings reports. Earnings in ${cmp.days_to_earnings} day${cmp.days_to_earnings === 1 ? "" : "s"} (${fmtUSDate(cmp.next_earnings)}). If the EM is far below this, the market may be underpricing the event.`}>
+          <div className="emx-cmp-row" title={`Average move the stock ACTUALLY made on its recent earnings reports (up to 8), up or down: from the close before each report to the close after it. Earnings in ${cmp.days_to_earnings} day${cmp.days_to_earnings === 1 ? "" : "s"} (${fmtUSDate(cmp.next_earnings)}). If the EM is far below this, the market may be underpricing the event.`}>
             <span className="emx-cmp-lbl">Avg post-earnings move</span>
             <b>±{Number(cmp.post_earnings_avg_pct).toFixed(2)}%</b>
             <span className="emx-chip earn">earnings in {cmp.days_to_earnings}d</span>
@@ -14331,20 +14440,24 @@ function RRSpark({ points, side }) {
 
 function RRRow({ r, expanded, onToggle, onSwitchTicker, onOpenIntraday, onOpenFinviz, apiFetch }) {
   const [logged, setLogged] = useState(false);
+  const [logErr, setLogErr] = useState(null);
   const scoreCls = r.score >= 80 ? "rr-hot" : r.score >= 70 ? "rr-warm" : "rr-cool";
   const tk = r.ticket || {};
   const logPick = async () => {
+    setLogErr(null);
     try {
-      await apiFetch("/api/pick_journal", {
+      // `dir` is what the server scores by (v5.51): without it a short that
+      // worked was counted as a miss.
+      await okJson(await apiFetch("/api/pick_journal", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          symbol: r.symbol, kind: "radar", side: r.side, score: r.score,
+          symbol: r.symbol, kind: "radar", side: r.side, dir: r.side, score: r.score,
           price: tk.entry, stop: tk.stop, t1: tk.t1, t2: tk.t2,
           note: `Radar ${r.side} ${r.score}: ${(r.reasons || []).join("; ")}`,
         }),
-      });
+      }));
       setLogged(true);
-    } catch (e) { console.warn("radar log failed", e); }
+    } catch (e) { setLogErr("Not saved: " + e.message); }
   };
   return (
     <div className={`rr-row ${expanded ? "rr-open" : ""}`}>
@@ -14399,6 +14512,7 @@ function RRRow({ r, expanded, onToggle, onSwitchTicker, onOpenIntraday, onOpenFi
                     title="Write this signal + plan into the Picks Journal. (Signals scoring 70+ are also auto-logged server-side for the hit-rate report.)">
               {logged ? "Logged ✓" : "Log pick"}
             </button>
+            {logErr && <span className="down" role="alert">{logErr}</span>}
           </div>
         </div>
       )}
@@ -16393,7 +16507,7 @@ function DebtRatesCard({ ticker, apiFetch }) {
 }
 
 const _memo = React.memo;
-Object.assign(window, { TickerLogo, MarketBreadthCard: _memo(MarketBreadthCard),
+Object.assign(window, { TickerLogo, CardNote, MarketBreadthCard: _memo(MarketBreadthCard),
   FridayCard: _memo(FridayCard),
   WeeklySellSetupCard: _memo(WeeklySellSetupCard),
   PremiumJuiceCard: _memo(PremiumJuiceCard),
@@ -16659,8 +16773,11 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
         {p.relaxed && (
           <div className="wos-relaxed" title={S.note || ""}>best available — see note</div>
         )}
-        <Row l="Credit · bid/mid" v={<span className="num">{p.bid != null ? fmt$(p.bid, 2) : "—"} / {fmt$(p.mid, 2)}</span>}
-             tip="Live chain bid and mid for this contract." />
+        {p.quote_est
+          ? <Row l="Last trade · not live" tone="bad" v={<span className="num">{fmt$(p.mid, 2)}</span>}
+                 tip="There is no bid or ask on this strike right now, so this is its last trade. It may be old. Check the live bid before you sell." />
+          : <Row l="Credit · bid/mid" v={<span className="num">{p.bid != null ? fmt$(p.bid, 2) : "—"} / {fmt$(p.mid, 2)}</span>}
+                 tip="Live chain bid and mid for this contract." />}
         <Row hot l="Breakeven" v={<span className="num">{fmt$(p.breakeven, 2)} · {fp(p.cushion_pct)}</span>}
              tip="Strike ∓ the credit, and how far price is from it. The real cushion." />
         <Row hot l="Assigned odds"
@@ -16775,7 +16892,7 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
         </div>
         {dte != null && expiration && (
           <span className="wos-dte" title={`Selected weekly expiration ${expiration} — ${dte} days away${plan ? `, ${plan.sessions} trading session${plan.sessions === 1 ? "" : "s"} of risk` : ""}.`}>
-            EXP FRI {expiration.slice(5).replace("-", "/")} · <b>{dte}d</b>
+            EXP {new Date(expiration + "T12:00:00").toLocaleDateString("en-US", { weekday: "short" }).toUpperCase()} {expiration.slice(5).replace("-", "/")} · <b>{dte}d</b>
           </span>
         )}
         {plan && plan.earnings && plan.earnings.inside && (
@@ -16813,7 +16930,7 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
           const mkt = p.p_otm == null ? null : 100 - p.p_otm;
           return (
             <div className="wos-plain" title="The same numbers as the column on the right, said once in plain words.">
-              Sell the <b>{fmt$(p.strike, p.strike >= 1000 ? 0 : 2)} {lead}</b> for about <b>{fmt$(p.mid, 2)}</b>.
+              Sell the <b>{fmt$(p.strike, p.strike >= 1000 ? 0 : 2)} {lead}</b> for about <b>{fmt$(p.mid, 2)}</b>{p.quote_est ? " (its last trade, not a live quote)" : ""}.
               {" "}Over <b>{p.sample}</b> matching {plan.sessions}-session stretches {ticker} closed {word} it{" "}
               <b>{pct0(p.itm_pct)}</b> of the time{mkt != null ? <React.Fragment>, and the option market puts it at <b>{pct0(mkt)}</b></React.Fragment> : null}.
               {p.ev_ann_pct != null && (
@@ -16826,6 +16943,9 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
             </div>
           );
         })()}
+        {plan && plan.quote_note && (
+          <div className="wos-plan-note" title="The option market is shut, so there is nothing live to price against.">{plan.quote_note}</div>
+        )}
         {plan && !plan.ok && plan.note && (
           <div className="wos-plan-note" title="The engine ran and found nothing it would sell. That is an answer.">{plan.note}</div>
         )}
@@ -16856,14 +16976,17 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
 function LegacySide({ label, c, side, currentPrice, baselinePrice, rows, weeks, dte,
                       emPct, emUp, emDn, emFromBand }) {
   const col = side === "put" ? "var(--up)" : "var(--down)";
-  const chainOK = o => o && o.strike != null && ((o.bid || 0) > 0 || (o.ask || 0) > 0);
-  const midOf = o => (o.bid > 0 && o.ask > 0) ? (o.bid + o.ask) / 2 : (o.bid || o.ask || null);
+  // No bid, no credit: the ask is not what a seller gets (v5.51).
+  const chainOK = o => o && o.strike != null && (o.bid || 0) > 0;
+  const midOf = o => o.ask > 0 ? (o.bid + o.ask) / 2 : o.bid;
   const NA = <span className="wos-na">Data unavailable</span>;
   if (!chainOK(c)) {
     return (
       <div className="wos-side">
         <div className="wos-side-h" style={{ color: col }}>{label}</div>
-        <div className="wos-na" style={{ padding: "8px 0" }}>Data unavailable</div>
+        <div className="wos-na" style={{ padding: "8px 0" }}>
+          {c && c.strike != null && c.ask > 0 ? `No bid on the ${fmt$(c.strike, 2)}, so nothing to sell it for` : "Data unavailable"}
+        </div>
       </div>
     );
   }
@@ -16941,9 +17064,6 @@ function FridayCard({ onOpenTab }) {
 
   const CLOSE = 16 * 60;            // 4:00pm ET
   const OPEN = 9 * 60 + 30;
-  const isFriday = et.wd === "Fri";
-  const afterClose = et.mins >= CLOSE;
-  const zeroDte = isFriday && !afterClose;
   // v5.25 (Codex on #412): WHICH Friday comes from the one shared Eastern
   // definition, the same call the timing card's expiry picker makes. The
   // two sit on this tab together, and a head card that names one Friday
@@ -16951,14 +17071,11 @@ function FridayCard({ onOpenTab }) {
   // Days out is then derived from that date rather than computed a second
   // time, so there is nothing for the two to disagree about.
   const fridayISO = etNextFridayISO(now);
-  const daysOut = (() => {
-    if (!fridayISO) return null;
-    const today = etTodayISO(now);
-    if (!today) return null;
-    return Math.round((Date.parse(fridayISO + "T00:00:00Z")
-                       - Date.parse(today + "T00:00:00Z")) / 86400000);
-  })();
+  const daysOut = daysUntil(fridayISO, now);
   if (daysOut == null) return null;
+  // v5.51: expiry day, not "Friday": a holiday Friday's weeklies die Thursday.
+  const zeroDte = daysOut === 0 && et.mins < CLOSE;
+  const expDay = new Date(fridayISO + "T00:00:00Z").getUTCDay() === 4 ? "Thursday" : "Friday";
   const minsLeft = zeroDte ? Math.max(0, CLOSE - et.mins) : null;
   const preOpen = zeroDte && et.mins < OPEN;
 
@@ -16980,17 +17097,17 @@ function FridayCard({ onOpenTab }) {
           </h3>
           <p className="card-sub">
             The names that have reached their usual weekly high or low, priced
-            for the option that dies at Friday&rsquo;s close.
+            for the option that dies at {expDay}&rsquo;s close.
           </p>
         </div>
       </div>
       <div className="fri-state">
         <div className={`fri-pill ${zeroDte ? "on" : ""}`}>
           <span className="fri-pill-k">Expiry</span>
-          <span className="fri-pill-v">Fri {fridayLabel(fridayISO)}</span>
+          <span className="fri-pill-v">{expDay.slice(0, 3)} {fridayLabel(fridayISO)}</span>
         </div>
         <div className="fri-pill">
-          <span className="fri-pill-k">{zeroDte ? "Today" : "Sessions out"}</span>
+          <span className="fri-pill-k">{zeroDte ? "Today" : "Days out"}</span>
           <span className="fri-pill-v">{zeroDte ? (left || "0DTE") : String(daysOut)}</span>
         </div>
         <div className={`fri-pill ${zeroDte ? "on" : ""}`}>
@@ -17007,13 +17124,14 @@ function FridayCard({ onOpenTab }) {
           the day the pairing was for. */}
       <p className={`fri-note ${zeroDte ? "" : "warn"}`}>
         {zeroDte
-          ? "Today is Friday, so the premium board below is reading this same expiry."
+          ? `Today is ${expDay}, so the premium board below is reading this same expiry.`
           : "The premium board below reads the nearest expiry within three days — "
-            + "that is not Friday's until Friday."}
+            + `that is not ${expDay}'s until ${expDay}.`}
       </p>
       <p className="fri-note">
-        A market holiday can move an expiry; this reads the calendar&rsquo;s
-        Friday, not the exchange&rsquo;s. {onOpenTab ? (
+        {expDay === "Thursday"
+          ? "That Friday is a market holiday, so the weeklies expire on Thursday. "
+          : ""}{onOpenTab ? (
           <button className="fri-link" onClick={() => onOpenTab("trade")}>
             The per-symbol strike lives on Trade
           </button>
@@ -17021,20 +17139,6 @@ function FridayCard({ onOpenTab }) {
       </p>
     </div>
   );
-}
-
-// Today, on New York's calendar — the other half of the day count, and the
-// same shape as etNextFridayISO so the two subtract cleanly.
-function etTodayISO(now) {
-  try {
-    const p = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
-    }).formatToParts(now || new Date());
-    const get = (t) => (p.find(x => x.type === t) || {}).value;
-    return `${get("year")}-${get("month")}-${get("day")}`;
-  } catch (_) {
-    return null;
-  }
 }
 
 // "Sep 25" from an ISO date, read as a calendar date rather than an instant

@@ -689,11 +689,14 @@ def parse_13d(raw: bytes) -> dict | None:
                         "shared_voting": _num(_text(rp, "sharedVotingPower")),
                         "type": _text(rp, "typeOfReportingPerson")})
     pcts = [p["percent"] for p in persons if p.get("percent") is not None]
+    # The 13D writes issuerCIK (the tag read before v5.51 was never there);
+    # both spellings are taken, because the 13G is a separate schema.
+    issuer_cik = _text(root, ".//issuerCIK") or _text(root, ".//issuerCik")
     filer = _text(root, ".//filerInfo/filer/filerCredentials/cik") or \
         _text(root, ".//filer/filerCredentials/cik")
     return {"form": _text(root, ".//submissionType"),
             "issuer_name": _text(root, ".//issuerName"),
-            "issuer_cik": _text(root, ".//issuerCik"),
+            "issuer_cik": int(issuer_cik) if issuer_cik and issuer_cik.isdigit() else None,
             "security_title": _text(root, ".//securityTitle") or _text(root, ".//securitiesClassTitle"),
             "event_date": _iso_from_mdy(_text(root, ".//dateOfEvent") or _text(root, ".//date")),
             "purpose": _text(root, ".//transactionPurpose"),
@@ -707,6 +710,13 @@ def parse_13d(raw: bytes) -> dict | None:
 _IDX_ROW = re.compile(r"^(?P<form>\S[^\n]*?)\s{2,}(?P<company>.*?)\s{2,}(?P<cik>\d+)\s+(?P<date>\d{8})\s+(?P<path>edgar/\S+)\s*$")
 WATCHED_FORMS = ("13F-HR", "13F-HR/A", "13F-NT", "13F-NT/A", "SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A",
                  "SCHEDULE 13D", "SCHEDULE 13D/A", "SCHEDULE 13G", "SCHEDULE 13G/A")
+
+
+def short_form(form) -> str:
+    """'SCHEDULE 13D/A' and 'SC 13D/A' are one form: EDGAR changed the name
+    in December 2024. Everything that asks "is this a 13D" asks this first
+    (v5.51), or it looks for a name no filing has carried since."""
+    return str(form or "").upper().strip().replace("SCHEDULE ", "SC ")
 
 
 def parse_daily_index(text: str, forms: tuple = WATCHED_FORMS) -> list[dict]:
@@ -821,12 +831,23 @@ def _doc(cik: int, accession: str, name: str) -> bytes | None:
                 TTL["doc"], "doc")
 
 
+def _13f_whole(parsed: dict) -> bool:
+    """Did both halves of the report arrive? (v5.51) The cover page says how
+    many lines the table holds, so an empty table under a cover that counts
+    some is a download that failed, not a fund that sold everything."""
+    cover = parsed.get("primary") or {}
+    return bool(cover) and (bool(parsed.get("positions")) or not cover.get("entries"))
+
+
 def fetch_13f(cik: int, accession: str) -> dict | None:
-    """Cover page plus every position, parsed once and kept forever."""
+    """Cover page plus every position, parsed once and kept forever. None
+    when either half could not be read: it is asked for again next time."""
     p = _cache_path(f"13f:{cik}:{accession}")
     if p is not None and p.exists():
         try:
-            return json.loads(p.read_text(encoding="utf-8"))["parsed"]
+            kept = json.loads(p.read_text(encoding="utf-8"))["parsed"]
+            if _13f_whole(kept):
+                return kept
         except Exception:  # noqa: BLE001
             pass
     files = _folder(cik, accession)
@@ -839,11 +860,13 @@ def fetch_13f(cik: int, accession: str) -> dict | None:
             table_name = n
             break
     table_raw = _doc(cik, accession, table_name) if table_name else None
-    if primary_raw is None and table_raw is None:
+    if primary_raw is None or (table_name and table_raw is None):
         return None
     parsed = {"accession": accession, "cik": int(cik),
-              "primary": parse_13f_primary(primary_raw) if primary_raw else {},
+              "primary": parse_13f_primary(primary_raw),
               "positions": parse_13f_table(table_raw) if table_raw else []}
+    if not _13f_whole(parsed):
+        return None
     if p is not None:
         try:
             p.write_text(json.dumps({"ts": time.time(), "kind": "13f", "parsed": parsed}),

@@ -22,7 +22,7 @@ import setup_board as SB
 
 def board_row(sym, rvol_rank=50, last=100.0, mcap=5e10, avol=5e6,
               days_to_earnings=None):
-    return {"ticker": sym, "rvol_rank": rvol_rank, "rvol": 24.0, "last": last,
+    return {"symbol": sym, "rvol_rank": rvol_rank, "rvol": 24.0, "last": last,
             "market_cap": mcap, "avg_volume": avol,
             "days_to_earnings": days_to_earnings}
 
@@ -144,7 +144,25 @@ class TestTheGates(unittest.TestCase):
         self.assertTrue(any("liquidity" in r for r in g["reasons"]))
 
     def test_a_dangerous_name_is_refused(self):
-        self.assertFalse(SB.gate(scan_row("AAA", danger="HIGH"))["ok"])
+        """The label comes from the danger model itself (v5.51). This test
+        used to say "HIGH", a word the model never returns, so the gate
+        passed its test and never once fired on the board."""
+        import premium_edge as pe
+        worst = pe.danger_model({"earnings_inside": True, "rv5_over_rv20": 2.0,
+                                 "term_shape": "backwardation", "gap_freq_2pct": 0.3,
+                                 "ret20_pct": 30.0, "vix_percentile": 95.0}, {})
+        self.assertFalse(SB.gate(scan_row("AAA", danger=worst["label"]))["ok"])
+        calm = pe.danger_model({}, {})
+        self.assertTrue(SB.gate(scan_row("AAA", danger=calm["label"]))["ok"])
+
+    def test_the_earnings_buffer_applies_to_the_option_actually_picked(self):
+        """v5.51. A report date drifts: two days past the expiry on the row
+        still counts as inside, three does not. A date already gone never."""
+        row = dict(scan_row("AAA"), best_expiry="2026-09-18", as_of="2026-08-14")
+        for earn, ok in (("2026-09-10", False), ("2026-09-18", False), ("2026-09-20", False),
+                         ("2026-09-21", True), ("2026-08-10", True), (None, True)):
+            g = SB.gate(dict(row, earnings_date=earn))
+            self.assertEqual(ok, g["ok"], (earn, g["codes"]))
 
     def test_missing_data_is_refused_rather_than_assumed_fine(self):
         r = scan_row("AAA"); r["data_ok"] = False
@@ -152,7 +170,7 @@ class TestTheGates(unittest.TestCase):
 
     def test_every_refusal_states_a_reason(self):
         for kw in ({"vrp_ratio": 1.0}, {"ev": -1.0}, {"liquidity_ok": False},
-                   {"danger": "EXTREME"}, {"earnings_inside": True}):
+                   {"danger": "DANGEROUS"}, {"earnings_inside": True}):
             g = SB.gate(scan_row("AAA", **kw))
             self.assertFalse(g["ok"], kw)
             self.assertTrue(g["reasons"] and all(r.strip() for r in g["reasons"]), kw)
@@ -316,7 +334,7 @@ class TestTheRefusalTally(unittest.TestCase):
 
     def test_every_refusal_carries_a_machine_readable_code(self):
         for kw in ({"vrp_ratio": 1.0}, {"ev": -1.0}, {"liquidity_ok": False},
-                   {"danger": "HIGH"}, {"earnings_inside": True}):
+                   {"danger": "DANGEROUS"}, {"earnings_inside": True}):
             g = SB.gate(scan_row("A", **kw))
             self.assertTrue(g["codes"], kw)
 

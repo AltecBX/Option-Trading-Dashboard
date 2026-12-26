@@ -2,8 +2,9 @@
 split out of the options_dashboard monolith: stable data dir, request
 log, IV history, dismissed and sent alert logs, trade journal, fade
 stages, and the watchlist. Pure stdlib. All writes are atomic
-(tmp + replace) and best effort, errors are logged to stderr and never
-raised, because a disk hiccup must never take the dashboard down.
+(tmp + replace); errors are logged to stderr and never raised, because a
+disk hiccup must never take the dashboard down. Every saver returns
+whether it saved, so the caller can say so (v5.51).
 options_dashboard re-imports every name so call sites are unchanged.
 """
 
@@ -14,7 +15,9 @@ import threading
 import urllib.parse  # noqa: F401  (kept for parity with prior scope)
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
+import market_calendar as _mktcal
 from metrics import rank_and_percentile
 
 
@@ -47,6 +50,87 @@ def _stable_data_dir() -> Path:
 
 
 _STABLE_DIR = _stable_data_dir()
+
+
+# ── One way to read and write a saved file (v5.51) ─────────────────
+# Two requests or scan threads used to read the same file, each add their
+# own change, and write through one shared .tmp name: a change was lost, or
+# a half-written file landed, read back as empty, and the next save put one
+# entry where a year had been. So: hold the file's lock from the load to the
+# save, write through a name nobody else uses, and never write over a file
+# that could not be read.
+class StoreError(RuntimeError):
+    """A saved file could not be read or written; nothing was changed."""
+
+
+_FILE_LOCKS: dict = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def _file_lock(path: "Path"):
+    """The one lock for this file. Hold it around load, change and save."""
+    with _FILE_LOCKS_GUARD:
+        return _FILE_LOCKS.setdefault(str(path), threading.RLock())
+
+
+def _load_json(path: "Path", kind: type, label: str, for_update: bool = False):
+    """The file's content, or an empty `kind` when it is missing or damaged.
+    With for_update (the result will be changed and saved back), a disk that
+    does not answer raises StoreError instead: "could not read it just now"
+    must not be saved as "it was empty"."""
+    try:
+        data = json.loads(path.read_bytes())
+        if isinstance(data, kind):
+            return data
+        print(f"[{label}] load failed: not a {kind.__name__}", file=sys.stderr)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"[{label}] load failed: {exc}", file=sys.stderr)
+        if for_update:
+            raise StoreError(f"not saved: {path.name} could not be read") from exc
+    except ValueError as exc:
+        print(f"[{label}] load failed: {exc}", file=sys.stderr)
+    return kind()
+
+
+def _set_aside_if_damaged(path: "Path", kind: type, label: str) -> None:
+    """Move a file that does not parse out of the way, whole, so a person can
+    still get at it. Raises OSError when it can be neither read nor moved."""
+    try:
+        if isinstance(json.loads(path.read_bytes()), kind):
+            return
+    except FileNotFoundError:
+        return
+    except ValueError:
+        pass
+    stem = f"{path.name}.unreadable-{datetime.now():%Y%m%d-%H%M%S}"
+    aside, n = path.with_name(stem), 1
+    while aside.exists():
+        n += 1
+        aside = path.with_name(f"{stem}-{n}")
+    path.rename(aside)
+    print(f"[{label}] {path.name} could not be read; kept as {aside.name}", file=sys.stderr)
+
+
+def _save_json(path: "Path", data, label: str, **dump_kwargs) -> bool:
+    """Atomic write (own temp file, then rename). True only when it is saved."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    with _file_lock(path):
+        try:
+            tmp.write_text(json.dumps(data, **(dump_kwargs or {"separators": (",", ":")})))
+            _set_aside_if_damaged(path, type(data), label)
+            tmp.replace(path)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{label}] write failed ({path.name}): {exc}", file=sys.stderr)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+
 _WATCHLIST_PATH = _STABLE_DIR / "watchlist.json"
 # Safety mirror in the same dir (survives corruption of the main file) and a
 # repo-baked seed (survives a wiped/ephemeral data dir on redeploy). Load order
@@ -120,64 +204,68 @@ def _iv_history_path(symbol: str) -> Path:
     return _IV_HISTORY_DIR / f"{safe}.json"
 
 
-def _iv_history_load(symbol: str) -> list:
+def _et_now() -> datetime:
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
+def _on_a_session(day: str) -> bool:
+    """False only for a date the market was shut on: a reading filed then
+    repeats the session before it (v5.51)."""
+    try:
+        return _mktcal.is_session(date.fromisoformat(day[:10]))
+    except ValueError:
+        return True
+
+
+def _iv_history_load(symbol: str, for_update: bool = False) -> list:
     """Returns the persisted list of {date, iv} entries for symbol,
     sorted oldest-first. Returns [] on any error (missing file, parse
-    failure, permission). Never raises."""
-    p = _iv_history_path(symbol)
-    if not p.exists():
-        return []
-    try:
-        raw = p.read_text()
-        data = json.loads(raw)
-        if not isinstance(data, list):
-            return []
-        cleaned = []
-        for r in data:
-            if not isinstance(r, dict):
-                continue
-            d = r.get("date")
-            iv = r.get("iv")
-            if not isinstance(d, str) or not isinstance(iv, (int, float)):
-                continue
-            if iv <= 0 or iv > 10:
-                # Sanity bounds: IV is a decimal (e.g. 0.45 = 45%). Anything
-                # outside (0, 10] is corrupt and would skew rank.
-                continue
-            cleaned.append({"date": d, "iv": float(iv)})
-        cleaned.sort(key=lambda r: r["date"])
-        return cleaned
-    except Exception as exc:  # noqa: BLE001
-        print(f"[iv_history] load failed for {symbol}: {exc}", file=sys.stderr)
-        return []
+    failure, permission). Never raises, unless for_update (see _load_json)."""
+    cleaned = []
+    for r in _load_json(_iv_history_path(symbol), list, "iv_history", for_update):
+        if not isinstance(r, dict):
+            continue
+        d = r.get("date")
+        iv = r.get("iv")
+        if not isinstance(d, str) or not isinstance(iv, (int, float)):
+            continue
+        if iv <= 0 or iv > 10:
+            # Sanity bounds: IV is a decimal (e.g. 0.45 = 45%). Anything
+            # outside (0, 10] is corrupt and would skew rank.
+            continue
+        if not _on_a_session(d):
+            continue
+        cleaned.append({"date": d, "iv": float(iv)})
+    cleaned.sort(key=lambda r: r["date"])
+    return cleaned
 
 
 def _iv_history_append(symbol: str, iv: float) -> None:
     """Append today's IV snapshot if not already present for this date.
-    Trims to the last _IV_HISTORY_MAX entries. Best-effort."""
-    if iv is None or iv <= 0:
+    Trims to the last _IV_HISTORY_MAX entries. Best-effort. One reading a
+    session, under New York's date (v5.51: the server's UTC one is a day
+    ahead in the evening, and holidays and weekends were filed as well)."""
+    today = _et_now().date().isoformat()
+    if iv is None or iv <= 0 or not _on_a_session(today):
         return
     try:
         _IV_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[iv_history] mkdir failed: {exc}", file=sys.stderr)
         return
-    today = date.today().strftime("%Y-%m-%d")
-    history = _iv_history_load(symbol)
-    # Dedupe on date: replace today's entry if it already exists. This
-    # makes intra-day re-scans converge to the latest snapshot.
-    history = [r for r in history if r["date"] != today]
-    history.append({"date": today, "iv": round(float(iv), 6)})
-    if len(history) > _IV_HISTORY_MAX:
-        history = history[-_IV_HISTORY_MAX:]
     p = _iv_history_path(symbol)
-    try:
-        # Atomic write: tmp + rename. Avoids partial JSON on crash.
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(json.dumps(history, separators=(",", ":")))
-        tmp.replace(p)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[iv_history] write failed for {symbol}: {exc}", file=sys.stderr)
+    # A lost day of IV cannot be fetched again, so a read that failed skips
+    # today's entry and leaves the file alone (v5.51).
+    with _file_lock(p):
+        try:
+            history = _iv_history_load(symbol, for_update=True)
+        except StoreError:
+            return
+        # Dedupe on date: replace today's entry if it already exists. This
+        # makes intra-day re-scans converge to the latest snapshot.
+        history = [r for r in history if r["date"] != today]
+        history.append({"date": today, "iv": round(float(iv), 6)})
+        _save_json(p, history[-_IV_HISTORY_MAX:], "iv_history")
 
 
 def _iv_history_compute_rank(history: list, current_iv: float) -> dict:
@@ -212,53 +300,48 @@ def _safe_parse_date(s: str) -> date:
         return date(1970, 1, 1)
 
 
-def _load_dismissed_alerts() -> dict:
-    if not _DISMISSED_ALERTS_PATH.exists():
-        return {}
-    try:
-        raw = _DISMISSED_ALERTS_PATH.read_text()
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            return {}
-        cutoff = (datetime.now() - timedelta(days=90)).date()
-        return {k: v for k, v in data.items()
-                if isinstance(v, str) and _safe_parse_date(v) >= cutoff}
-    except Exception as exc:  # noqa: BLE001
-        print(f"[dismissed_alerts] load failed: {exc}", file=sys.stderr)
-        return {}
+def _load_dismissed_alerts(for_update: bool = False) -> dict:
+    data = _load_json(_DISMISSED_ALERTS_PATH, dict, "dismissed_alerts", for_update)
+    cutoff = (datetime.now() - timedelta(days=90)).date()
+    return {k: v for k, v in data.items()
+            if isinstance(v, str) and _safe_parse_date(v) >= cutoff}
 
 
-def _save_dismissed_alerts(data: dict) -> None:
-    try:
-        tmp = _DISMISSED_ALERTS_PATH.with_suffix(_DISMISSED_ALERTS_PATH.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, separators=(",", ":")))
-        tmp.replace(_DISMISSED_ALERTS_PATH)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[dismissed_alerts] write failed: {exc}", file=sys.stderr)
+def _save_dismissed_alerts(data: dict) -> bool:
+    return _save_json(_DISMISSED_ALERTS_PATH, data, "dismissed_alerts")
 
 
 _TRADE_JOURNAL_PATH = _STABLE_DIR / "trade_journal.json"
 
 
-def _load_trade_journal() -> list:
-    if not _TRADE_JOURNAL_PATH.exists():
-        return []
-    try:
-        raw = _TRADE_JOURNAL_PATH.read_text()
-        data = json.loads(raw)
-        return data if isinstance(data, list) else []
-    except Exception as exc:  # noqa: BLE001
-        print(f"[trade_journal] load failed: {exc}", file=sys.stderr)
-        return []
+def _load_trade_journal(for_update: bool = False) -> list:
+    return _load_json(_TRADE_JOURNAL_PATH, list, "trade_journal", for_update)
 
 
-def _save_trade_journal(data: list) -> None:
+def _save_trade_journal(data: list) -> bool:
+    return _save_json(_TRADE_JOURNAL_PATH, data, "trade_journal")
+
+
+def _same_closed_trade(a: dict, b: dict) -> bool:
+    """Whether two journal posts are one trade sent twice (a double click)
+    rather than two trades (v5.51). Premiums, size, plan and position count:
+    the plan form sends no strike or expiry, so without them a second put on
+    the same dates replaced the first. The page stamps closed_at at each
+    click, so a few seconds between two otherwise equal posts is one click
+    too many."""
+    same = ("ticker", "type", "strike", "expiration", "opened_at", "qty",
+            "entry_premium", "closed_premium", "plan_id", "position_id")
+    if any(a.get(k) != b.get(k) for k in same):
+        return False
+    ca, cb = a.get("closed_at"), b.get("closed_at")
+    if ca == cb:
+        return True
     try:
-        tmp = _TRADE_JOURNAL_PATH.with_suffix(_TRADE_JOURNAL_PATH.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, separators=(",", ":")))
-        tmp.replace(_TRADE_JOURNAL_PATH)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[trade_journal] write failed: {exc}", file=sys.stderr)
+        gap = (datetime.fromisoformat(str(ca).replace("Z", "+00:00"))
+               - datetime.fromisoformat(str(cb).replace("Z", "+00:00")))
+        return abs(gap.total_seconds()) <= 10
+    except (TypeError, ValueError):
+        return False
 
 
 # ── Pick journal (v3.02) — snapshots of the early-mover suggestions so their
@@ -267,47 +350,23 @@ def _save_trade_journal(data: list) -> None:
 _PICK_JOURNAL_PATH = _STABLE_DIR / "pick_journal.json"
 
 
-def _load_pick_journal() -> list:
-    if not _PICK_JOURNAL_PATH.exists():
-        return []
-    try:
-        data = json.loads(_PICK_JOURNAL_PATH.read_text())
-        return data if isinstance(data, list) else []
-    except Exception as exc:  # noqa: BLE001
-        print(f"[pick_journal] load failed: {exc}", file=sys.stderr)
-        return []
+def _load_pick_journal(for_update: bool = False) -> list:
+    return _load_json(_PICK_JOURNAL_PATH, list, "pick_journal", for_update)
 
 
-def _save_pick_journal(data: list) -> None:
-    try:
-        tmp = _PICK_JOURNAL_PATH.with_suffix(_PICK_JOURNAL_PATH.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, separators=(",", ":")))
-        tmp.replace(_PICK_JOURNAL_PATH)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[pick_journal] write failed: {exc}", file=sys.stderr)
+def _save_pick_journal(data: list) -> bool:
+    return _save_json(_PICK_JOURNAL_PATH, data, "pick_journal")
 
 
 _FADE_STAGES_PATH = _STABLE_DIR / "fade_stages.json"
 
 
-def _load_fade_stages() -> list:
-    if not _FADE_STAGES_PATH.exists():
-        return []
-    try:
-        data = json.loads(_FADE_STAGES_PATH.read_text())
-        return data if isinstance(data, list) else []
-    except Exception as exc:  # noqa: BLE001
-        print(f"[fade_stages] load failed: {exc}", file=sys.stderr)
-        return []
+def _load_fade_stages(for_update: bool = False) -> list:
+    return _load_json(_FADE_STAGES_PATH, list, "fade_stages", for_update)
 
 
-def _save_fade_stages(data: list) -> None:
-    try:
-        tmp = _FADE_STAGES_PATH.with_suffix(_FADE_STAGES_PATH.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, separators=(",", ":")))
-        tmp.replace(_FADE_STAGES_PATH)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[fade_stages] write failed: {exc}", file=sys.stderr)
+def _save_fade_stages(data: list) -> bool:
+    return _save_json(_FADE_STAGES_PATH, data, "fade_stages")
 
 
 # ── Push alerts via Pushover (v1.16) ───────────────────────────────
@@ -326,25 +385,12 @@ _SENT_ALERTS_PATH = _STABLE_DIR / "sent_alerts.json"
 _PUSH_RESEND_HOURS = 12
 
 
-def _load_sent_alerts() -> dict:
-    if not _SENT_ALERTS_PATH.exists():
-        return {}
-    try:
-        raw = _SENT_ALERTS_PATH.read_text()
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception as exc:  # noqa: BLE001
-        print(f"[sent_alerts] load failed: {exc}", file=sys.stderr)
-        return {}
+def _load_sent_alerts(for_update: bool = False) -> dict:
+    return _load_json(_SENT_ALERTS_PATH, dict, "sent_alerts", for_update)
 
 
-def _save_sent_alerts(data: dict) -> None:
-    try:
-        tmp = _SENT_ALERTS_PATH.with_suffix(_SENT_ALERTS_PATH.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, separators=(",", ":")))
-        tmp.replace(_SENT_ALERTS_PATH)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[sent_alerts] write failed: {exc}", file=sys.stderr)
+def _save_sent_alerts(data: dict) -> bool:
+    return _save_json(_SENT_ALERTS_PATH, data, "sent_alerts")
 
 
 # Watchlist reads/writes share one re-entrant lock so an atomic save can't
@@ -388,15 +434,21 @@ def _default_watchlist() -> dict:
     }
 
 
-def _read_watchlist_file(path: "Path") -> dict | None:
-    """Read + structurally validate one watchlist file. None if absent/bad."""
+def _read_watchlist_file(path: "Path", failed: list | None = None) -> dict | None:
+    """Read + structurally validate one watchlist file. None if absent/bad.
+    A disk that did not answer is noted in `failed`: that file may be fine."""
     try:
         if not path.exists():
             return None
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_bytes())
         if not isinstance(data, dict) or not isinstance(data.get("symbols"), list):
             return None
         return data
+    except OSError as exc:
+        print(f"[watchlist] {path.name} could not be read: {exc}", file=sys.stderr)
+        if failed is not None:
+            failed.append(path.name)
+        return None
     except Exception:
         return None
 
@@ -410,21 +462,24 @@ def _load_watchlist() -> dict:
       3. repo seed (watchlist_seed.json)       — data dir wiped on redeploy
       4. built-in 5-symbol default             — first run, nothing else
 
-    Recovered copies (2-4) are written back to the main file. The returned dict
+    Recovered copies (2-4) are written back to the main file, unless a saved
+    file is there and the disk just did not answer (v5.51). The returned dict
     carries a transient `_seeded` flag (True only for cases 3-4, i.e. a fresh
     fallback that is NOT real saved data) so the API/clients can avoid letting a
     fallback clobber a richer list. `_seeded` is never persisted to disk."""
     with _watchlist_lock():
-        data = _read_watchlist_file(_WATCHLIST_PATH)
+        failed: list = []
+        data = _read_watchlist_file(_WATCHLIST_PATH, failed)
         if data is not None:
             _WATCHLIST_LOAD_INFO["branch"] = "main"
             return data
         # 2 — restore from the backup mirror (real data, not a seed)
-        bak = _read_watchlist_file(_WATCHLIST_BAK)
+        bak = _read_watchlist_file(_WATCHLIST_BAK, failed)
         if bak is not None and bak.get("symbols"):
             print("[watchlist] main missing/corrupt — restored from .bak", file=sys.stderr)
             _WATCHLIST_LOAD_INFO["branch"] = "bak"
-            _save_watchlist(bak)
+            if not failed:
+                _save_watchlist(bak)
             return bak
         # 3 — restore from the repo-baked seed (survives an ephemeral data dir).
         # Re-resolve the path each time in case the working dir differs at runtime.
@@ -435,7 +490,8 @@ def _load_watchlist() -> dict:
             print(f"[watchlist] no saved file — seeded {len(seed['symbols'])} "
                   f"symbols from {seed_path}", file=sys.stderr)
             _WATCHLIST_LOAD_INFO["branch"] = "seed"
-            _save_watchlist(seed)
+            if not failed:
+                _save_watchlist(seed)
             out = dict(seed)
             out["_seeded"] = True
             return out
@@ -444,7 +500,8 @@ def _load_watchlist() -> dict:
               "using built-in defaults", file=sys.stderr)
         _WATCHLIST_LOAD_INFO["branch"] = "default"
         wl = _default_watchlist()
-        _save_watchlist(wl)
+        if not failed:
+            _save_watchlist(wl)
         out = dict(wl)
         out["_seeded"] = True
         return out
@@ -484,18 +541,8 @@ def _save_watchlist(data: dict) -> bool:
 
 
 def _atomic_write_json(path: "Path", data: dict) -> bool:
-    """Write to a .tmp then rename. Avoids corruption on crash mid-write."""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    try:
-        tmp.write_text(json.dumps(data, indent=2))
-        tmp.replace(path)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        print(f"[watchlist] write failed ({path.name}): {exc}", file=sys.stderr)
-        try:
-            if tmp.exists(): tmp.unlink()
-        except Exception: pass
-        return False
+    """Write to a temp file then rename. Avoids corruption on crash mid-write."""
+    return _save_json(path, data, "watchlist", indent=2)
 
 
 def _validate_watchlist_payload(data) -> dict | None:
@@ -556,39 +603,24 @@ def _validate_watchlist_payload(data) -> dict | None:
 _PREFS_PATH = _STABLE_DIR / "ui_prefs.json"
 
 
-def _load_prefs() -> dict:
-    if not _PREFS_PATH.exists():
-        return {"version": 1, "tab_order": []}
-    try:
-        data = json.loads(_PREFS_PATH.read_text())
-        return data if isinstance(data, dict) else {"version": 1, "tab_order": []}
-    except Exception as exc:  # noqa: BLE001
-        print(f"[prefs] load failed: {exc}", file=sys.stderr)
-        return {"version": 1, "tab_order": []}
+def _load_prefs(for_update: bool = False) -> dict:
+    return (_load_json(_PREFS_PATH, dict, "prefs", for_update)
+            or {"version": 1, "tab_order": []})
 
 
 def _save_prefs(data: dict) -> bool:
-    try:
-        tmp = _PREFS_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2))
-        tmp.replace(_PREFS_PATH)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        print(f"[prefs] save failed: {exc}", file=sys.stderr)
-        try:
-            if tmp.exists(): tmp.unlink()
-        except Exception: pass
-        return False
+    return _save_json(_PREFS_PATH, data, "prefs", indent=2)
 
 
 def _validate_prefs_payload(data) -> dict | None:
     """Sanitize posted UI prefs. Only known keys are kept. tab_order is a
     short list of slug-like tab ids; presets is a short list of ticker
     symbols (the sidebar quick-access buttons). A partial PUT (only one
-    key) preserves the others so saving tabs never wipes presets, etc."""
+    key) preserves the others so saving tabs never wipes presets, etc.
+    Hold _file_lock(_PREFS_PATH) from here to the save."""
     if not isinstance(data, dict):
         return None
-    cur = _load_prefs() or {}
+    cur = _load_prefs(for_update=True)
     out = {
         "version": 1,
         "tab_order": cur.get("tab_order") if isinstance(cur.get("tab_order"), list) else [],

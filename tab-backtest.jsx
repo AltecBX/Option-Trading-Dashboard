@@ -591,17 +591,9 @@ function BacktestCard({ apiFetch }) {
       .then(r => r.json())
       .then(d => {
         if (d.error || !d.job) { setBusy(false); setErr(d.error || "could not start"); return; }
-        pollRef.current = setInterval(() => {
-          apiFetch(`/api/backtest/status?job=${d.job}`).then(r => r.json()).then(s => {
-            if (s.progress) setProgress(s.progress);
-            if (s.status === "done" || s.status === "error") {
-              clearInterval(pollRef.current); pollRef.current = null;
-              setBusy(false); setProgress(null);
-              if (s.status === "error" || (s.result && s.result.error)) setErr((s.result && s.result.error) || "backtest failed");
-              else setResult(s.result);
-            }
-          }).catch(() => {});
-        }, 1500);
+        pollJob(pollRef, () => apiFetch(`/api/backtest/status?job=${d.job}`), 1500,
+          (error, result) => { setBusy(false); setProgress(null); if (error) setErr(error); else setResult(result); },
+          setProgress);
       })
       .catch(e => { setBusy(false); setErr(String(e)); });
   };

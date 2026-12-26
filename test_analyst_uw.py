@@ -17,6 +17,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 import analyst_client as ac
@@ -252,6 +253,7 @@ class BoardFastLane(unittest.TestCase):
         with ab._LOCK:
             ab._STATE["actions"] = []
             ab._STATE["pushed"] = []
+            ab._STATE["push_failed"] = {}
             ab._STATE["fast_last"] = None
             ab._STATE["fast_last_ts"] = 0.0
         try:
@@ -273,7 +275,7 @@ class BoardFastLane(unittest.TestCase):
         self._seed_sweep_row()
         tape = [{**UW_PLTR[0], "timestamp": _today_et_stamp(9, 31)}]
         sent = []
-        res = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append((t, b)), rows=tape)
+        res = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append((t, b)) or True, rows=tape)
         self.assertEqual((res["ok"], res["added"], res["pushed"]), (True, 1, 1))
         board = ab.get_board()
         top = [a for a in board["actions"] if a.get("time_et")][0]
@@ -293,7 +295,7 @@ class BoardFastLane(unittest.TestCase):
         self.assertIn("09:31 ET", body)
         # Same tape again: nothing new, nothing re-sent, and the key survived
         # to disk so a restart cannot send it either.
-        res2 = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append((t, b)), rows=tape)
+        res2 = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append((t, b)) or True, rows=tape)
         self.assertEqual((res2["added"], res2["pushed"], len(sent)), (0, 0, 1))
         on_disk = json.loads(ab._persist_path().read_text())
         self.assertTrue(any(k.startswith("PLTR|") for k in on_disk["pushed"]))
@@ -307,13 +309,13 @@ class BoardFastLane(unittest.TestCase):
              "recommendation": "hold", "target": "400", "timestamp": _today_et_stamp(9, 33)},
         ]
         sent = []
-        res = ab.refresh_fast_lane(["AAPL", "MSFT"], notify_fn=lambda t, b: sent.append((t, b)), rows=tape)
+        res = ab.refresh_fast_lane(["AAPL", "MSFT"], notify_fn=lambda t, b: sent.append((t, b)) or True, rows=tape)
         self.assertEqual(res["added"], 3)
         self.assertEqual([t for t, _ in sent], ["▼ MSFT: UBS downgraded to Hold"])
 
     def test_a_note_from_a_past_day_is_on_the_board_but_not_pushed(self):
         sent = []
-        res = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append((t, b)),
+        res = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append((t, b)) or True,
                                    rows=[UW_PLTR[0]], days=3650)
         self.assertEqual((res["added"], res["pushed"]), (1, 0))
 
@@ -375,6 +377,133 @@ class BoardFastLane(unittest.TestCase):
         self.assertEqual((out[0]["score"], out[0]["time_et"], out[0]["analyst"]), (40, "10:15", "Gil Luria"))
 
 
+def _clock(at):
+    """The board's clock, stopped at `at`."""
+    class Stopped(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz else at.replace(tzinfo=None)
+    return mock.patch.object(ab, "datetime", Stopped)
+
+
+class ThePhoneHearsEachNoteOnce(unittest.TestCase):
+    """v5.51: an analyst note reaches the phone once, whatever its ticker,
+    whatever hour it printed, and whatever the push service was doing."""
+    ET = ac._et_zone()
+
+    def setUp(self):
+        self._keep = (ab._enrich, ab._uw_history_for)
+        ab._enrich = lambda sym: {"ticker": sym}
+        ab._uw_history_for = lambda tk: []
+        with ab._LOCK:
+            ab._STATE.update(actions=[], pushed=[], push_failed={}, fast_last=None, fast_last_ts=0.0)
+        self.sent = []
+
+    def tearDown(self):
+        ab._enrich, ab._uw_history_for = self._keep
+
+    def _note(self, when, ticker="PLTR", action="downgraded"):
+        return {**UW_PLTR[2], "ticker": ticker, "firm": "Goldman Sachs", "action": action,
+                "timestamp": when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+
+    def _poll(self, now, *notes, wl=("PLTR",), answer=True):
+        def push(title, body):
+            if answer is True:
+                self.sent.append(title)
+            return answer
+        with _clock(now):
+            return ab.refresh_fast_lane(list(wl), notify_fn=push, rows=list(notes))
+
+    def test_a_long_history_of_pushes_does_not_repeat_the_first_letters_of_the_alphabet(self):
+        # The list was trimmed to 600 by the alphabet, so with 600 kept keys
+        # an AAPL note was forgotten as soon as it was sent, and went out
+        # again every two minutes until midnight.
+        now = datetime(2026, 12, 21, 10, 0, tzinfo=self.ET)
+        with ab._LOCK:
+            ab._STATE["pushed"] = [f"M{i:04d}|ubs|2026-12-18|upgrade|10.0" for i in range(700)]
+        notes = [self._note(now, "AAPL", "upgraded"), self._note(now, "ZS", "upgraded")]
+        for i in range(5):
+            self._poll(now + timedelta(minutes=2 * i), *notes, wl=("AAPL", "ZS"))
+        self.assertEqual(len(self.sent), 2, self.sent)
+
+    def test_keys_go_when_their_day_is_long_past_and_not_before(self):
+        now = datetime(2026, 12, 21, 10, 0, tzinfo=self.ET)
+        with ab._LOCK:
+            ab._STATE["pushed"] = ["AAPL|ubs|2026-11-02|upgrade|10.0", "AAPL|ubs|2026-12-18|upgrade|10.0"]
+        self._poll(now, self._note(now))
+        kept = ab._STATE["pushed"]
+        self.assertNotIn("AAPL|ubs|2026-11-02|upgrade|10.0", kept)
+        self.assertIn("AAPL|ubs|2026-12-18|upgrade|10.0", kept)
+
+    def test_a_note_that_prints_after_the_last_poll_of_the_day_is_pushed_in_the_morning(self):
+        # Polls stop at 8 PM; at 4 AM a 9:30 PM note already has yesterday's date.
+        late = self._note(datetime(2026, 12, 21, 21, 30, tzinfo=self.ET))
+        for minute in (0, 2, 4):
+            self._poll(datetime(2026, 12, 22, 4, minute, tzinfo=self.ET), late)
+        self.assertEqual(self.sent, ["\u25bc PLTR: Goldman Sachs downgraded to Buy"])
+        # and two days later it is old news
+        self.sent.clear()
+        with ab._LOCK:
+            ab._STATE.update(actions=[], pushed=[])
+        self._poll(datetime(2026, 12, 23, 4, 0, tzinfo=self.ET), late)
+        self.assertEqual(self.sent, [])
+
+    def test_monday_morning_reaches_back_over_the_weekend(self):
+        friday_night = self._note(datetime(2026, 12, 18, 21, 0, tzinfo=self.ET))
+        sunday = self._note(datetime(2026, 12, 20, 18, 0, tzinfo=self.ET), action="upgraded")
+        friday_noon = self._note(datetime(2026, 12, 18, 12, 0, tzinfo=self.ET), ticker="AAPL")
+        res = self._poll(datetime(2026, 12, 21, 4, 0, tzinfo=self.ET), friday_night, sunday, friday_noon,
+                         wl=("PLTR", "AAPL"))
+        self.assertEqual(res["pushed"], 2)
+        self.assertFalse([t for t in self.sent if "AAPL" in t], "Friday noon was polled on Friday")
+
+    def test_a_push_the_service_refuses_is_tried_again_but_not_all_day(self):
+        nine = datetime(2026, 12, 21, 9, 0, tzinfo=self.ET)
+        note = self._note(nine)
+        self._poll(nine, note, answer=False)
+        self._poll(nine + timedelta(minutes=30), note)
+        self.assertEqual(len(self.sent), 1, "delivered on the retry")
+        # A second note is refused all morning: the sender answers False both
+        # for a refusal and for "no push service". Setting the service up in
+        # the afternoon must not deliver the morning's notes.
+        other = self._note(nine, "AAPL")
+        for h in (9, 10, 12):
+            self._poll(nine.replace(hour=h), note, other, wl=("PLTR", "AAPL"), answer=False)
+        self._poll(nine.replace(hour=15), note, other, wl=("PLTR", "AAPL"))
+        self.assertEqual(len(self.sent), 1, self.sent)
+
+    def test_the_failed_ones_survive_a_restart(self):
+        nine = datetime(2026, 12, 21, 9, 0, tzinfo=self.ET)
+        self._poll(nine, self._note(nine), answer=False)
+        with ab._LOCK:
+            ab._STATE["push_failed"] = {}
+        ab._restore_board()
+        self.assertEqual(len(ab._STATE["push_failed"]), 1)
+
+    def test_a_service_that_is_not_set_up_leaves_nothing_waiting(self):
+        nine = datetime(2026, 12, 21, 9, 0, tzinfo=self.ET)
+        res = self._poll(nine, self._note(nine), answer={"ok": False, "configured": False})
+        self.assertEqual(res["pushed"], 0)
+        self._poll(nine + timedelta(minutes=2), self._note(nine))
+        self.assertEqual(self.sent, [])
+
+    def test_the_tape_is_asked_for_by_the_hour(self):
+        # A start time to the second made every poll a new address, so each
+        # one was a new entry in the client's cache.
+        asked = []
+
+        class Client:
+            def analyst_ratings(self, **kw):
+                asked.append(kw["newer_than"])
+                return []
+        import unusual_whales_client as uw
+        with mock.patch.object(uw, "get_client", lambda: Client()):
+            for minute in (2, 4, 58):
+                with _clock(datetime(2026, 12, 22, 10, minute, 31, tzinfo=timezone.utc)):
+                    ab.fetch_uw_recent(2)
+        self.assertEqual(asked, ["2026-12-20T10:00:00Z"] * 3)
+
+
 class FastLaneClock(unittest.TestCase):
     def setUp(self):
         with ab._LOCK:
@@ -434,6 +563,7 @@ class FastLaneReview(unittest.TestCase):
         with ab._LOCK:
             ab._STATE["actions"] = []
             ab._STATE["pushed"] = []
+            ab._STATE["push_failed"] = {}
             ab._STATE["fast_last"] = None
             ab._STATE["fast_last_ts"] = 0.0
 
@@ -449,9 +579,9 @@ class FastLaneReview(unittest.TestCase):
         first = [{**UW_PLTR[0], "timestamp": _today_et_stamp(9, 31)}]
         self._with_history(first[0])
         sent = []
-        ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append(t), rows=first)
+        ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append(t) or True, rows=first)
         later = [{**UW_PLTR[0], "target": "260", "timestamp": _today_et_stamp(11, 10)}]
-        res = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append(t), rows=first + later)
+        res = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append(t) or True, rows=first + later)
         rows = [a for a in ab.get_board()["actions"] if a["ticker"] == "PLTR"]
         self.assertEqual(len(rows), 1, "one row per firm per day")
         self.assertEqual((rows[0]["new_target"], rows[0]["time_et"]), (260.0, "11:10"))
@@ -459,7 +589,7 @@ class FastLaneReview(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         self.assertIn("$260", sent[1])
         # The same tape a third time: nothing new, nothing re-sent.
-        res3 = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append(t), rows=first + later)
+        res3 = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append(t) or True, rows=first + later)
         self.assertEqual((res3["added"], res3["pushed"], len(sent)), (0, 0, 2))
 
     def test_a_prior_older_than_the_tape_comes_from_the_tickers_own_history(self):
@@ -475,7 +605,7 @@ class FastLaneReview(unittest.TestCase):
             return ac.normalize_uw_rows([today_note, *UW_PLTR[1:]], symbol=tk)
         ab._uw_history_for = history
         sent = []
-        res = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append(t), rows=[today_note])
+        res = ab.refresh_fast_lane(["PLTR"], notify_fn=lambda t, b: sent.append(t) or True, rows=[today_note])
         row = ab.get_board()["actions"][0]
         self.assertEqual(asked, ["PLTR"])
         self.assertEqual(row["action_class"], "target_change")

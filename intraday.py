@@ -28,7 +28,7 @@ import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time as _dtime, timedelta
+from datetime import date, datetime, time as _dtime, timedelta
 from pathlib import Path
 
 import market_calendar as _cal
@@ -620,9 +620,11 @@ def score_candidate(side: str, quote: dict, vw: dict, ev: dict, levels: list,
         (reasons if tod > 0 else flags).append(tod_note)
     if board_row:
         fdir = (board_row.get("flow_dir") or "").lower()
-        if (long_side and fdir == "bullish") or (not long_side and fdir == "bearish"):
+        # the board's words are "bull" and "bear" (v5.51: the long ones were
+        # looked for, so these points were never given)
+        if fdir == ("bull" if long_side else "bear"):
             s_ctx += 3
-            reasons.append(f"options flow {fdir}")
+            reasons.append(f"options flow {'bullish' if long_side else 'bearish'}")
     s_ctx = max(min(s_ctx, 10), -5)
 
     score = max(0, s_stretch + s_exh + s_loc + s_conf + s_ctx)
@@ -840,7 +842,10 @@ def expire_stale_signals() -> None:
     """Resolve signals from prior days that never hit stop or T1 while the
     radar was watching. v3.20: exact first-touch via that day's minute bars
     when available (budgeted); otherwise mark-to-close via daily bars —
-    honest accounting either way."""
+    honest accounting either way.
+    v5.51: no answer from the broker is not a result. The signal stays open
+    and is asked for again; one still unknown after a month is closed as
+    unknown, outside the hit rate."""
     sc = _SCHWAB_GETTER() if _SCHWAB_GETTER else None
     today = _now_et().date().isoformat()
     with _SIG_LOCK:
@@ -848,14 +853,18 @@ def expire_stale_signals() -> None:
         changed = False
         budget = 15
         for s in sigs:
-            if s.get("resolved") or s["date"] >= today or budget <= 0:
+            age = (date.fromisoformat(today) - date.fromisoformat(s["date"])).days
+            old = s.get("resolved")
+            # closed without a result before v5.51: look it up again
+            blind = old and old.get("outcome") == "expired" and old.get("r") is None
+            if (old and not blind) or s["date"] >= today or budget <= 0:
                 continue
             budget -= 1
             # Preferred: replay that day's minute bars for a true resolution.
-            res = None
+            res = bars = None
             if _MINUTE_DAY_FN is not None:
                 try:
-                    bars = _MINUTE_DAY_FN(s["symbol"], s["date"]) or []
+                    bars = _MINUTE_DAY_FN(s["symbol"], s["date"])
                     if bars:
                         res = _walk_resolve(s, bars)
                         if res is None:
@@ -869,7 +878,8 @@ def expire_stale_signals() -> None:
                                 res = {"outcome": "expired", "r": r, "ts_ms": None}
                 except Exception:
                     res = None
-            if res is None:
+            waiting = bars is None and _MINUTE_DAY_FN is not None and age <= 7
+            if res is None and not waiting:
                 # Fallback: mark at the daily close.
                 r = None
                 try:
@@ -883,9 +893,13 @@ def expire_stale_signals() -> None:
                                        else (s["entry"] - close)) / risk, 2)
                 except Exception:
                     r = None
-                res = {"outcome": "expired", "r": r, "ts_ms": None}
-            s["resolved"] = res
-            changed = True
+                if r is not None:
+                    res = {"outcome": "expired", "r": r, "ts_ms": None}
+                elif age > 30:
+                    res = {"outcome": "unknown", "r": None, "ts_ms": None}
+            if res != old:
+                s["resolved"] = res
+                changed = True
         if changed:
             _save_signals(sigs)
 

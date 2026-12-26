@@ -5,7 +5,7 @@
 // Single source of truth for the app version. The sidebar pill renders
 // this, and index.html's ?v= cache-bust is kept identical to it so there
 // is ONE version number everywhere. Bump both together on each change.
-const APP_VERSION = "5.50";
+const APP_VERSION = "5.51";
 // Published to window because the sidebar version pill renders from a
 // component in app-cards.js and resolves APP_VERSION as a bare global.
 Object.assign(window, { APP_VERSION });
@@ -48,7 +48,7 @@ let _TICKER_LAST_NONCE = null;
 // just asked for fewer.
 const THROTTLE_MSG =
   "Your broker is asking us to slow down — this happens when symbols are "
-  + "switched quickly, and it clears by itself. Trying again";
+  + "switched quickly, and it clears by itself. The app is already trying again.";
 const THROTTLE_GAVE_UP =
   "Your broker is still asking us to slow down. Give it a minute, then press "
   + "Retry. Nothing is wrong with this symbol.";
@@ -281,6 +281,12 @@ const SliderTuner = React.memo(function SliderTuner({ label, labelClass = "sb-la
     </>
   );
 });
+
+// The sidebar's quick picks until the trader saves their own set.
+const DEFAULT_PRESETS = ["AAPL", "TSLA", "NVDA", "SPY", "MSFT", "META"];
+
+// The tabs whose panels are built from the selected symbol's own payload.
+const STOCK_TABS = new Set(["trade", "analyze", "flow", "manage"]);
 
 function App() {
   // Floating-point-safe strike key. yfinance can return strikes with
@@ -670,9 +676,7 @@ function App() {
   const [tabOrder, setTabOrder] = useState(() => TABS.map(t => t.id));
   // Editable quick-access Presets (sidebar). Default to the built-in list,
   // override from server prefs so the set syncs across devices.
-  const _defaultPresets = useMemo(
-    () => Object.keys((window.MockData && window.MockData.PRESETS) || {}), []);
-  const [presets, setPresets] = useState(() => _defaultPresets);
+  const [presets, setPresets] = useState(() => DEFAULT_PRESETS);
   const [presetsEditing, setPresetsEditing] = useState(false);
   const [presetInput, setPresetInput] = useState("");
   useEffect(() => {
@@ -1086,8 +1090,7 @@ function App() {
       // Stage 1 — candidates
       const exclude = filteredWatchlistSymbols.join(",");
       const candR = await apiFetch(`/api/uw/market_scan_candidates?limit=50&exclude=${encodeURIComponent(exclude)}`);
-      if (!candR.ok) throw new Error(`Candidates fetch failed: HTTP ${candR.status}`);
-      const candJ = await candR.json();
+      const candJ = await okJson(candR);
       const cands = candJ.candidates || [];
       if (!cands.length) {
         setMarketScanError("No market-wide flow alerts returned. Markets may be closed or quiet.");
@@ -1101,15 +1104,9 @@ function App() {
       for (let i = 0; i < cands.length; i++) {
         const c = cands[i];
         try {
-          const r = await apiFetch(`/api/uw/market_scan_score?symbol=${encodeURIComponent(c.symbol)}`);
-          if (r.ok) {
-            const j = await r.json();
-            rows.push({...c, ...j});
-          } else {
-            rows.push({...c, error: `HTTP ${r.status}`});
-          }
+          rows.push({...c, ...await okJson(await apiFetch(`/api/uw/market_scan_score?symbol=${encodeURIComponent(c.symbol)}`))});
         } catch (e) {
-          rows.push({...c, error: String(e)});
+          rows.push({...c, error: e.message});
         }
         setMarketScanProgress({done: i + 1, total: cands.length});
         setMarketScanRows([...rows]);
@@ -1134,12 +1131,12 @@ function App() {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (j.error) throw new Error(j.error);
-      setEmaBacktest(j);
+      if (emaStill()) setEmaBacktest(j);
     } catch (err) {
       console.warn("ema backtest failed:", err);
-      setEmaBacktestError(err.message || "Backtest failed");
+      if (emaStill()) setEmaBacktestError(err.message || "Backtest failed");
     } finally {
-      setEmaBacktestRunning(false);
+      if (emaStill()) setEmaBacktestRunning(false);
     }
   };
 
@@ -1167,15 +1164,16 @@ function App() {
         } catch (e) {
           next[sym] = {symbol: sym, error: String(e)};
         }
+        if (!emaScanStill()) return;   // LONG or SHORT was switched: these rows are the other one's
         setEmaScanProgress({done: i + 1, total: symbols.length});
         setEmaScan({...next});
       }
       setEmaScanAt(Date.now());
     } catch (err) {
       console.warn("ema scan failed:", err);
-      setEmaScanError(err.message || "Scan failed");
+      if (emaScanStill()) setEmaScanError(err.message || "Scan failed");
     } finally {
-      setEmaScanRunning(false);
+      if (emaScanStill()) setEmaScanRunning(false);
     }
   };
   // "Run all scanners" (v3.98) — one button for the whole Scanners tab.
@@ -1224,6 +1222,17 @@ function App() {
   // effect to fire and PUT the empty initial state, wiping the
   // server-side data.
   const watchlistDirtyRef = useRef(false);
+  // The list as the server last had it (v5.51). Only a list that differs is
+  // an edit of ours to save: a list just read from the server used to be
+  // written straight back, over whatever another device had saved meanwhile.
+  const serverListRef = useRef(null);
+  const listKey = (d) => JSON.stringify([d.symbols, d.tag_order || []]);
+  const adoptServerList = (data) => {
+    // Normalize away the transient `seeded` flag before storing.
+    const next = { version: 1, symbols: data.symbols, tag_order: data.tag_order || [] };
+    serverListRef.current = listKey(next);
+    setWatchlistData(next);
+  };
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -1254,8 +1263,7 @@ function App() {
             };
           });
         } else {
-          // Normalize away the transient `seeded` flag before storing.
-          setWatchlistData({ version: 1, symbols: data.symbols, tag_order: data.tag_order || [] });
+          adoptServerList(data);
         }
         // Only mark loaded after a SUCCESSFUL load. If we get here on a
         // failure path, watchlistLoaded stays false and the save effect
@@ -1273,7 +1281,7 @@ function App() {
               if (r.ok) {
                 const data = await r.json();
                 if (data && Array.isArray(data.symbols)) {
-                  setWatchlistData(data);
+                  adoptServerList(data);
                   setWatchlistLoaded(true);
                   return;
                 }
@@ -1288,7 +1296,7 @@ function App() {
     })();
     return () => { cancelled = true; };
   }, []);
-  // Debounced save: any change to watchlistData triggers a PUT after 600ms.
+  // Debounced save: any edit to watchlistData triggers a PUT after 600ms.
   // Don't save until initial load has completed (avoids overwriting server
   // with the empty initial state on first paint).
   //
@@ -1322,7 +1330,8 @@ function App() {
       // fetch-with-keepalive as the primary path and beacon fallback.
       const headers = { "Content-Type": "application/json" };
       if (cfg.apiKey) headers["X-API-Key"] = cfg.apiKey;
-      fetch(url, { method: "PUT", headers, body, keepalive: true })
+      // A browser refuses keepalive above 64 KB, and a long list is larger.
+      fetch(url, { method: "PUT", headers, body, keepalive: body.length < 60000 })
         .catch(() => {
           // best-effort beacon fallback (note: can't set headers, so
           // only works when API key gating is off)
@@ -1336,10 +1345,13 @@ function App() {
     if (!watchlistLoaded) return;
     // Mark a save as pending so the cross-device focus-refetch below knows
     // not to clobber local edits that haven't reached the server yet.
-    pendingSaveRef.current = true;
+    const key = listKey(watchlistData);
+    pendingSaveRef.current = key !== serverListRef.current;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    if (!pendingSaveRef.current) return;
     saveTimerRef.current = setTimeout(async () => {
       try {
+        serverListRef.current = null;   // unknown until this one is answered
         const r = await apiFetch("/api/watchlist", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -1357,14 +1369,15 @@ function App() {
               if (sr.ok) {
                 const sd = await sr.json();
                 if (sd && Array.isArray(sd.symbols)) {
-                  pendingSaveRef.current = false;
-                  setWatchlistData({ version: 1, symbols: sd.symbols, tag_order: sd.tag_order || [] });
+                  adoptServerList(sd);
                 }
               }
             } catch (_) {}
           }
         } else {
-          pendingSaveRef.current = false;
+          // An edit made while this was on its way is still to be saved.
+          serverListRef.current = key;
+          pendingSaveRef.current = listKey(latestWatchlistRef.current) !== key;
         }
       } catch (e) {
         console.error("Watchlist save error:", e);
@@ -1377,11 +1390,12 @@ function App() {
 
   // Flush on tab close / refresh / hide so rapid interactions don't
   // lose data. visibilitychange covers iOS Safari which doesn't always
-  // fire beforeunload.
+  // fire beforeunload. Only an unsaved edit is flushed (v5.51): a tab with
+  // nothing to say used to write its old list over one saved on the phone.
   useEffect(() => {
     if (!watchlistLoaded) return undefined;
-    const onUnload = () => flushWatchlist();
-    const onVis = () => { if (document.visibilityState === "hidden") flushWatchlist(); };
+    const onUnload = () => { if (pendingSaveRef.current) flushWatchlist(); };
+    const onVis = () => { if (document.visibilityState === "hidden") onUnload(); };
     window.addEventListener("beforeunload", onUnload);
     window.addEventListener("pagehide", onUnload);
     document.addEventListener("visibilitychange", onVis);
@@ -1401,7 +1415,7 @@ function App() {
     const refetch = async () => {
       if (pendingSaveRef.current || showWatchlistManager) return;
       try {
-        const r = await apiFetch("/api/watchlist");
+        const r = await apiFetch("/api/watchlist", { noCache: true });
         if (!r.ok) return;
         const data = await r.json();
         if (!data || !Array.isArray(data.symbols)) return;
@@ -1419,9 +1433,7 @@ function App() {
           flushWatchlist();
           return;
         }
-        if (JSON.stringify(incoming) !== JSON.stringify(local)) {
-          setWatchlistData(incoming);
-        }
+        if (listKey(incoming) !== listKey(local)) adoptServerList(incoming);
       } catch (_) { /* transient — ignore */ }
     };
     const onVis = () => { if (document.visibilityState === "visible") refetch(); };
@@ -1766,18 +1778,21 @@ function App() {
   // Position tracker — separate storage key so it doesn't conflict with
   // the rest of the user's settings if the schema changes later.
   const POSITIONS_KEY = "weeklyOptionsTimer.positions.v1";
+  // v5.51: one shape, whichever screen saved it (journal.js, "Tracked
+  // positions"). `tracked` is every entry that could be read; the rest are
+  // only listed, with a Delete button, in the Open positions card.
   const [positions, setPositions] = useState(() => {
-    try {
-      const raw = localStorage.getItem(POSITIONS_KEY);
-      return raw ? JSON.parse(raw) : [];
-    } catch { return []; }
+    try { return window.JournalUtil.readPositions(localStorage.getItem(POSITIONS_KEY)); }
+    catch { return []; }
   });
+  const tracked = useMemo(() => positions.filter(p => !p.bad), [positions]);
+  const singles = useMemo(() => tracked.filter(p => p.type), [tracked]);
   useEffect(() => {
     try { localStorage.setItem(POSITIONS_KEY, JSON.stringify(positions)); } catch {}
   }, [positions]);
   // Mirror positions into ref so the live-quote effect (which runs before
   // positions is declared in source order) can read them inside its tick.
-  useEffect(() => { positionsRef.current = positions; }, [positions]);
+  useEffect(() => { positionsRef.current = tracked; }, [tracked]);
 
   // Re-enabled in v109. PositionsCard owns these; lifted to App so
   // they survive component remounts (e.g. CardErrorBoundary recovery).
@@ -1797,9 +1812,9 @@ function App() {
       // the refresh to fire across 13:30-21:00 UTC, i.e. roughly 9:30am
       // - 5:00pm ET regardless of DST.
       const inMarketHours = utcH >= 13 && utcH <= 21 && now.getUTCDay() >= 1 && now.getUTCDay() <= 5;
-      if (inMarketHours) {
-        setDataVersion(v => v + 1);
-      }
+      // refreshData asks the server; dataVersion only redraws what is
+      // already here, so the "auto 5m" figures never changed (v5.51).
+      if (inMarketHours) refreshData();
     }), autoRefreshSec * 1000);
     return () => clearInterval(id);
   }, [autoRefreshSec]);
@@ -1816,7 +1831,6 @@ function App() {
   // letter. Modifier keys (cmd/ctrl/alt) are passed through so shortcuts
   // still work, and we ignore the case where focus is already in a form
   // control or contenteditable.
-  const [showHelp, setShowHelp] = useState(false);
   const [showRef, setShowRef] = useState(false);
   useEffect(() => {
     const onKey = (e) => {
@@ -1825,43 +1839,16 @@ function App() {
       const tag = (t.tagName || "").toLowerCase();
       const inField = tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable;
 
-      // Action hot keys — work whether or not we're in a field, since they
-      // never conflict with letter input.
-      if (e.key === "?") {
-        if (inField) return;
-        e.preventDefault();
-        setShowHelp(s => !s);
-        return;
-      }
-      if (e.key === "Escape") {
-        if (showHelp) { e.preventDefault(); setShowHelp(false); return; }
-        // Otherwise fall through (input components handle their own Esc).
-      }
-      if (e.key === "/" && !inField) {
-        e.preventDefault();
-        if (tickerInputRef.current) {
-          tickerInputRef.current.focus();
-          tickerInputRef.current.select();
-        }
-        return;
-      }
-      if (e.key === "[" && !inField) {
-        e.preventDefault();
-        // Previous expiration in the list (closer-dated)
-        const exps = (window.__LIVE && window.__LIVE.expirations) || [];
-        if (!exps.length) return;
-        const cur = expiration || (window.__LIVE && window.__LIVE.expiration);
-        const idx = exps.indexOf(cur);
-        if (idx > 0) setExpiration(exps[idx - 1]);
-        return;
-      }
-      if (e.key === "]" && !inField) {
+      // The palette, the help sheet, the tabs and the focus frame have their
+      // keys further down; this listener answered the same ones, so "]"
+      // changed the expiration as well as the tab (v5.51: Shift with the
+      // bracket, and only that, moves the expiration).
+      if ((e.key === "{" || e.key === "}") && !inField) {
         e.preventDefault();
         const exps = (window.__LIVE && window.__LIVE.expirations) || [];
-        if (!exps.length) return;
-        const cur = expiration || (window.__LIVE && window.__LIVE.expiration);
-        const idx = exps.indexOf(cur);
-        if (idx >= 0 && idx < exps.length - 1) setExpiration(exps[idx + 1]);
+        const i = exps.indexOf(expiration || (window.__LIVE && window.__LIVE.expiration));
+        const next = i < 0 ? null : exps[i + (e.key === "}" ? 1 : -1)];
+        if (next) setExpiration(next);
         return;
       }
       if (/^[1-9]$/.test(e.key) && !inField) {
@@ -1879,6 +1866,7 @@ function App() {
       // Type-to-resume — only fires for plain letter keystrokes outside a field.
       if (e.key.length !== 1) return;
       if (!/^[a-zA-Z]$/.test(e.key)) return;
+      if (/f/i.test(e.key) && window.matchMedia(FOCUS_FRAME_Q).matches) return;   // F is the focus frame there
       if (inField) return;
       e.preventDefault();
       setTickerInput(e.key.toUpperCase());
@@ -1893,7 +1881,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [expiration, showHelp]);
+  }, [expiration]);
 
   // Persist settings whenever any tracked field changes. Expiration is
   // intentionally excluded because it is per-ticker and a stale date for a
@@ -1996,7 +1984,6 @@ function App() {
         if (_hit && Date.now() - _hit.t < _TICKER_LRU_TTL) { setLoading(false); return; }
         const msg = err?.error || err?.message || "Fetch failed";
         const offline = /Failed to fetch|NetworkError|TypeError/.test(msg);
-        const havePreset = !!window.MockData?.PRESETS?.[ticker];
         // Schwab asks us to slow down when symbols are switched quickly.
         // That is a temporary "not now", not a fact about the symbol, and
         // it clears on its own — so wait it out rather than making the
@@ -2012,17 +1999,15 @@ function App() {
           setLoading(false);
           return;
         }
-        if (offline && havePreset) {
-          setLoadError(null);
-        } else {
-          setLoadError(
-            offline
-              ? "Live API offline. Start with: python3 options_dashboard.py --serve"
-              : throttled ? THROTTLE_GAVE_UP : msg
-          );
-          // Still log full error so it shows up in DevTools.
-          console.warn("ticker fetch failed:", err);
-        }
+        // Said for every symbol (v5.51). For six of them this used to be
+        // swallowed, and made-up prices stood in for the answer.
+        setLoadError(
+          offline
+            ? "The dashboard's server did not answer. Check the connection."
+            : throttled ? THROTTLE_GAVE_UP : msg
+        );
+        // Still log full error so it shows up in DevTools.
+        console.warn("ticker fetch failed:", err);
         setLoading(false);
       });
     return () => { cancelled = true; ac.abort(); };
@@ -2132,7 +2117,8 @@ function App() {
         e.preventDefault(); setPalOpen(o => !o); setHelpOpen(false); return;
       }
       if (typing) return;
-      if (e.key === "/") { e.preventDefault(); setPalOpen(true); setHelpOpen(false); }
+      if (e.key === "Escape") setHelpOpen(false);
+      else if (e.key === "/") { e.preventDefault(); setPalOpen(true); setHelpOpen(false); }
       else if (e.key === "?") { e.preventDefault(); setHelpOpen(o => !o); setPalOpen(false); }
       else if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey && !e.altKey
                && window.matchMedia(FOCUS_FRAME_Q).matches) {
@@ -2308,7 +2294,7 @@ function App() {
   }, []);
 
   // Debounced ticker autocomplete. Calls the local /api/search proxy that
-  // the Python server exposes. Falls back to the existing PRESETS list when
+  // the Python server exposes. Falls back to DEFAULT_PRESETS when
   // the proxy is offline.
   useEffect(() => {
     const q = (tickerInput || "").trim();
@@ -2327,11 +2313,11 @@ function App() {
         })
         .catch(() => {
           if (cancelled) return;
-          // Offline fallback: filter the mock preset list by prefix match.
-          const presets = Object.keys(window.MockData?.PRESETS || {});
-          const matches = presets
+          // Offline fallback: prefix-match the default list and whatever has loaded.
+          const loaded = window.MockData?.PRESETS || {};
+          const matches = [...new Set([...DEFAULT_PRESETS, ...Object.keys(loaded)])]
             .filter(t => t.startsWith(q.toUpperCase()))
-            .map(sym => ({ symbol: sym, name: window.MockData.PRESETS[sym].name || sym, type: "EQUITY", exchange: "" }));
+            .map(sym => ({ symbol: sym, name: loaded[sym]?.name || sym, type: "EQUITY", exchange: "" }));
           setSearchResults(matches.slice(0, 10));
         });
     }, 180);
@@ -2340,15 +2326,16 @@ function App() {
 
   // Compute data
   //
-  // `PRESETS[ticker]` exists once EITHER the live payload has landed
-  // (bootstrapLive writes the symbol in) or the symbol is one of the six
-  // demo presets data.js ships with. Until then there is nothing to draw.
+  // `PRESETS[ticker]` exists once the live payload has landed (bootstrapLive
+  // writes the symbol in). Until then there is nothing to draw.
   //
   // This used to answer "nothing yet" by building the frame out of
   // `Object.keys(PRESETS)[0]` — which is AAPL. So every cold load of a
   // symbol outside those six painted Apple's company name, Apple's $234.18
   // and an option chain struck around Apple's price, under the ticker you
   // actually asked for. The review caught it on AEHR; it was every symbol.
+  // The six themselves went in v5.51: they kept painting their own made-up
+  // price ("$234.18 live") whenever the load failed.
   //
   // A placeholder now carries the SHAPE and none of the content: no rows, no
   // bars, no chain, no name, no price. Everything downstream that shows a
@@ -2574,7 +2561,7 @@ function App() {
   // (under POSITIONS_KEY) so we just hook into it here.
   const openCurrentAsPosition = (entryTicker, entryPrice, entryExpDate, contracts) => {
     if (!customLegs.length) return;
-    const pos = {
+    const pos = window.JournalUtil.readPosition({
       id: `pos_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       ticker: entryTicker,
       legs: customLegs.map(l => ({...l})),
@@ -2584,45 +2571,16 @@ function App() {
       contracts: contracts || 1,
       status: "open",
       notes: "",
-    };
+    });
     setPositions(prev => [pos, ...prev]);
   };
+  // Positions from the chain builder. Closing one keeps the stock's price
+  // that day, not what each leg closed at, so there is no profit to put in
+  // the trade journal; My positions writes there (v5.51).
   const closePosition = (id, exitPrice) => {
-    setPositions(prev => {
-      const updated = prev.map(p => p.id === id
-        ? {...p, status: "closed", closedAt: new Date().toISOString(), exitPrice}
-        : p);
-      // v1.15: persist to trade journal so the win-rate tracker picks
-      // it up. Best-effort POST: if the request fails, the position
-      // local state still updates correctly.
-      const closed = updated.find(p => p.id === id);
-      if (closed && (closed.type === "call" || closed.type === "put" || closed.kind === "call" || closed.kind === "put")) {
-        const journalEntry = {
-          ticker: closed.ticker || closed.symbol || "",
-          type: closed.type || closed.kind,
-          strike: closed.strike != null ? Number(closed.strike) : null,
-          expiration: closed.expDate || closed.expiration || null,
-          qty: closed.contracts != null ? -Math.abs(Number(closed.contracts)) : (closed.qty || -1),
-          entry_premium: closed.entryPrice != null ? Number(closed.entryPrice) : (closed.entryPremium || 0),
-          closed_premium: exitPrice != null ? Number(exitPrice) : 0,
-          entry_delta: closed.entryDelta != null ? Number(closed.entryDelta) : null,
-          opened_at: closed.openedAt || null,
-          closed_at: closed.closedAt || new Date().toISOString(),
-        };
-        try {
-          apiFetch("/api/trade_journal", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(journalEntry),
-          })
-            .then(() => window.dispatchEvent(new CustomEvent("jerry:position-closed", { detail: journalEntry })))
-            .catch(e => console.warn("trade journal write failed", e));
-        } catch (e) {
-          console.warn("trade journal write threw", e);
-        }
-      }
-      return updated;
-    });
+    setPositions(prev => prev.map(p => p.id === id
+      ? {...p, closed: true, status: "closed", closedAt: new Date().toISOString(), exitPrice}
+      : p));
   };
   const deletePosition = (id) => {
     setPositions(prev => prev.filter(p => p.id !== id));
@@ -2795,19 +2753,34 @@ function App() {
   const [emaScanError, setEmaScanError] = useState(null);
   const [emaScanProgress, setEmaScanProgress] = useState({done: 0, total: 0});
   const [emaScanAt, setEmaScanAt] = useState(null);
-  // Reset backtest when ticker changes.
+  // What each result was asked for, so a late answer to an earlier question
+  // is dropped (v5.51), and a result is cleared when its question changes.
+  // "Running" is cleared too: that answer is no longer wanted.
+  const emaStill = useStillOn(ticker, emaDirection, emaFast);
   useEffect(() => {
     setEmaBacktest(null);
     setEmaBacktestError(null);
-  }, [ticker]);
-
-  // Reset research caches when ticker changes — they're per-symbol.
+    setEmaBacktestRunning(false);
+  }, [ticker, emaDirection, emaFast]);
+  const emaScanStill = useStillOn(emaDirection, emaFast);
+  useEffect(() => {
+    setEmaScan({});
+    setEmaScanAt(null);
+    setEmaScanError(null);
+    setEmaScanRunning(false);
+  }, [emaDirection, emaFast]);
+  const ladderStill = useStillOn(ticker);
   useEffect(() => {
     setEarningsLadder(null);
     setEarningsError(null);
+    setEarningsLoading(false);
+  }, [ticker]);
+  const backtestStill = useStillOn(ticker, backtestStrategy, backtestWeeks);
+  useEffect(() => {
     setBacktest(null);
     setBacktestError(null);
-  }, [ticker]);
+    setBacktestLoading(false);
+  }, [ticker, backtestStrategy, backtestWeeks]);
 
   useEffect(() => {
     setManualCallStrike(null); setManualPutStrike(null);
@@ -2840,6 +2813,7 @@ function App() {
   }, [drag]);
 
   let callAtSug, putAtSug;
+  const bufferShort = [];
   if (strikeMode === "delta" && calls.length && calls.some(c => c.delta != null)) {
     const callPool = calls.filter(c => c.delta != null && c.delta > 0.02 && c.delta < 0.50);
     const putPool  = puts.filter(p => p.delta != null && p.delta < -0.02 && p.delta > -0.50);
@@ -2852,8 +2826,14 @@ function App() {
   } else {
     const targetCall = expHigh * (1 + bufferPct / 100);
     const targetPut  = expLow  * (1 - bufferPct / 100);
-    callAtSug = nearest(calls.filter(c => c.strike >= targetCall), targetCall) || nearest(calls, targetCall);
-    putAtSug  = nearest(puts.filter(p => p.strike  <= targetPut),  targetPut)  || nearest(puts, targetPut);
+    // Nothing listed that far out: the nearest strike there is, which is
+    // INSIDE the buffer, and the slider says so (v5.51). It was a strike that
+    // does not exist, the target itself, with a bid of zero.
+    const farCalls = calls.filter(c => c.strike >= targetCall), farPuts = puts.filter(p => p.strike <= targetPut);
+    callAtSug = nearest(farCalls.length ? farCalls : calls, targetCall);
+    putAtSug  = nearest(farPuts.length ? farPuts : puts, targetPut);
+    if (manualCallStrike == null && callAtSug && callAtSug.strike < targetCall) bufferShort.push(["call", callAtSug.strike, targetCall]);
+    if (manualPutStrike == null && putAtSug && putAtSug.strike > targetPut) bufferShort.push(["put", putAtSug.strike, targetPut]);
   }
   // Apply manual overrides if user clicked a specific strike from the chain.
   if (manualCallStrike != null) {
@@ -2898,9 +2878,10 @@ function App() {
   );
 
   // Active expiration date object — drives FRONT_DTE and label rendering.
+  // Its day is isoDay(activeExpDate), never toISOString() (v5.51).
   const activeExpDate = useMemo(() => {
     if (expiration) {
-      try { return new Date(expiration + "T16:00:00"); } catch { /* fall through */ }
+      try { return new Date(expiration + "T12:00:00"); } catch { /* fall through */ }
     }
     return window.MockData.nextFriday();
   }, [expiration, dataVersion]);
@@ -2908,8 +2889,9 @@ function App() {
   // Days to the active expiration. This used to read just nextFriday; now it
   // tracks whatever the user picks in the expiration dropdown.
   const FRONT_DTE = useMemo(() => {
-    const ms = activeExpDate.getTime() - Date.now();
-    return Math.max(1, Math.ceil(ms / 86400000));
+    // Calendar days in New York, as the server counts (v5.51): rounding the
+    // clock up made Monday to Friday five days, and every yield too small.
+    return Math.max(1, daysUntil(isoDay(activeExpDate)));
   }, [activeExpDate]);
 
   // Probabilities — % of historical weeks where the high stayed below the call strike
@@ -2981,10 +2963,10 @@ function App() {
 
   // Build context once, run every strategy's build(ctx). Some return null
   // (e.g. jade lizard with no callsAbove) — filter those out.
-  const expFront = activeExpDate.toISOString().slice(0, 10);
+  const expFront = isoDay(activeExpDate);
   const expFrontLabel = activeExpDate.toLocaleDateString("en-US", {month: "short", day: "numeric"});
   // For calendar/diagonal: a back month roughly 30 days after front
-  const _back = new Date(activeExpDate); _back.setDate(_back.getDate() + 28);
+  const _back = new Date(weeklyExpiryAfter(expFront, 4) + "T16:00:00");
   const expBackLabel = _back.toLocaleDateString("en-US", {month: "short", day: "numeric"});
   const stratCtx = {
     sugCall, sugPut, callMid, putMid, callAtSug, putAtSug,
@@ -3532,7 +3514,7 @@ function App() {
                 const refrLeft = sw.refresh_remaining_days;
                 return (
                   <div className={`src-badge src-badge-schwab${sw.needs_refresh_soon ? " src-badge-warn" : ""}`}
-                       title={`Schwab live · access token ${accLeft}m left · refresh ${refrLeft}d left`}>
+                       title={`Schwab live · access token ${accLeft}m left · sign-in ${refrLeft == null ? "days left unknown until the next one" : `${refrLeft}d left`}`}>
                     <span className="src-dot" /> Schwab live
                   </div>
                 );
@@ -3624,7 +3606,7 @@ function App() {
                 <line x1="12" y1="5" x2="12" y2="21" />
               </svg>
             </button>
-            <button className="sb-icon-btn sb-help-btn" onClick={() => setShowHelp(true)}
+            <button className="sb-icon-btn sb-help-btn" onClick={() => setHelpOpen(true)}
                     title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
               {/* Cmd-K icon — command glyph + K */}
               <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none"
@@ -3948,6 +3930,12 @@ function App() {
                          onCommit={setBufferPct}
                          fmtVal={v => v.toFixed(1) + "%"} />
           )}
+          {!dataPending && strikeMode !== "delta" && bufferShort.length > 0 && (
+            <div className="sb-hint warn" role="note"
+                 title="The chain lists no strike as far out as the buffer asks for, so the nearest one is used. It sits closer to the price than the buffer.">
+              No strike listed that far out. Using the {bufferShort.map(([side, got, want]) => `${side} ${fmt$(got)}, short of ${fmt$(want)}`).join(" and the ")}.
+            </div>
+          )}
         </div>
 
         <div className="sb-section">
@@ -3968,8 +3956,7 @@ function App() {
             >
               {liveExpirations.map(d => {
                 const dt = new Date(d + "T16:00:00");
-                const dteMs = dt.getTime() - Date.now();
-                const dte = Math.max(0, Math.ceil(dteMs / 86400000));
+                const dte = Math.max(0, daysUntil(d));
                 const label = dt.toLocaleDateString("en-US", {weekday: "short", month: "short", day: "numeric"})
                             + `   ${dte}d`;
                 return <option key={d} value={d}>{label}</option>;
@@ -4050,15 +4037,18 @@ function App() {
             {marketBand}
           </React.Fragment>
         ))}
-        {/* Nothing below is drawn until the payload belongs to the SELECTED
-            symbol. Every panel here reads `rows`, `chain` and `current`, and
-            JSX children are evaluated eagerly — so a panel that is merely
-            hidden has still already computed itself from whatever was in
-            scope. What used to be in scope before the payload landed was the
-            first mock preset in data.js, which is Apple. This branch is the
-            only way to make "no data yet" mean no data, rather than another
-            company's. */}
-        {dataPending ? (
+        {/* The tabs built from the SELECTED symbol say so while its payload
+            is missing. The others do not need it and draw anyway (v5.51:
+            one stock that failed to load hid the scanners, the calendars,
+            the hedge funds and the watchlist manager too). */}
+        <TabPanel tab="manage" active={activeTab}>
+          {/* Above the stock's own panels (v5.51): a sign-in that ran out is
+              one reason a stock does not load, and this is the way back in. */}
+          <CardErrorBoundary label="Schwab connection">
+            <SchwabReconnect apiFetch={apiFetch} placement="panel" />
+          </CardErrorBoundary>
+        </TabPanel>
+        {dataPending && STOCK_TABS.has(activeTab) && (
           <div className={`card sym-pending${loadError ? " sym-pending-failed" : ""}`}
                aria-busy={loadError ? undefined : "true"}
                title={loadError
@@ -4093,7 +4083,7 @@ function App() {
                 </React.Fragment>
               )}
           </div>
-        ) : (() => (<React.Fragment>
+        )}
         <TabPanel tab="discover" active={activeTab}>
           <CardErrorBoundary label="Discovery screeners">
             <ScreenersHub
@@ -4333,27 +4323,15 @@ function App() {
             </div>
           </div>
         )}
-        {showHelp && (
-          <div className="hk-overlay" onClick={() => setShowHelp(false)}>
-            <div className="hk-card" onClick={e => e.stopPropagation()}>
-              <div className="hk-head">
-                <div className="hk-title">Keyboard shortcuts</div>
-                <button className="hk-close" onClick={() => setShowHelp(false)}>×</button>
-              </div>
-              <div className="hk-grid">
-                <div className="hk-row"><kbd>/</kbd><span>Focus ticker search</span></div>
-                <div className="hk-row"><kbd>a</kbd>–<kbd>z</kbd><span>Start typing to search a new ticker</span></div>
-                <div className="hk-row"><kbd>[</kbd> / <kbd>]</kbd><span>Previous / next expiration</span></div>
-                <div className="hk-row"><kbd>1</kbd>–<kbd>9</kbd><span>Select strategy by rank (top 9)</span></div>
-                <div className="hk-row"><kbd>?</kbd><span>Show / hide this help</span></div>
-                <div className="hk-row"><kbd>Esc</kbd><span>Close help / exit search dropdown</span></div>
-              </div>
-              <div className="hk-foot">
-                Hot keys ignore inputs, so you can type freely in any text field.
-              </div>
-            </div>
-          </div>
-        )}
+        {/* Nothing in this block is drawn until the payload belongs to the
+            SELECTED symbol. Its panels read `rows`, `chain` and `current`,
+            and JSX children are evaluated eagerly — so a panel that is merely
+            hidden has still already computed itself from whatever was in
+            scope. What used to be in scope before the payload landed was
+            another company's made-up numbers (Apple's). This branch is the
+            only way to make "no data yet" mean no data, rather than another
+            company's. */}
+        {!dataPending && (() => (<React.Fragment>
         {/* Loading progress bar — animates during fetch, fades when done */}
         <div className={`load-bar ${loading ? "loading" : ""}`}>
           <div className="load-bar-fill"></div>
@@ -4403,7 +4381,7 @@ function App() {
         {(() => {
           const O = window.OptionStrats;
           if (!O) return null;
-          const open = positions.filter(p => p.status === "open");
+          const open = tracked.filter(p => p.status === "open");
           if (!open.length) return null;
           // Only positions on the active ticker can be evaluated against
           // currentPrice. For others we don't know if they're at risk.
@@ -4411,8 +4389,8 @@ function App() {
             .filter(p => p.ticker === ticker && currentPrice)
             .map(p => {
               let worst = null;  // {leg, distance, tier}
-              for (const leg of p.legs) {
-                if (leg.qty >= 0) continue;  // long legs don't get assigned
+              for (const leg of window.JournalUtil.positionLegs(p)) {
+                if (leg.qty >= 0 || leg.type === "stock") continue;  // only a sold option is assigned
                 const itm = (leg.type === "call" && currentPrice > leg.strike)
                          || (leg.type === "put"  && currentPrice < leg.strike);
                 const distPct = Math.abs(currentPrice - leg.strike) / leg.strike;
@@ -4559,14 +4537,16 @@ function App() {
           );
         })()}
         <div id="jump-roll" className="jump-anchor" aria-hidden="true"></div>
+        <CardErrorBoundary label="Roll Manager">
         <RollManagerCard
           ticker={ticker}
-          positions={positions}
+          positions={tracked}
           currentPrice={currentPrice}
           livePrice={getLivePrice(ticker) ?? currentPrice}
           apiFetch={apiFetch}
           uwHealth={uwHealth}
         />
+        </CardErrorBoundary>
 
         {/* Hero: chart + strikes */}
         <div id="jump-chart" className="jump-anchor" aria-hidden="true"></div>
@@ -4638,11 +4618,11 @@ function App() {
                     if (!liveEarnings || !liveEarnings.next) return null;
                     const nd = new Date(liveEarnings.next + "T16:00:00");
                     if (Number.isNaN(nd.getTime())) return null;
-                    const days = Math.ceil((nd.getTime() - Date.now()) / 86400000);
+                    const days = daysUntil(liveEarnings.next);
                     if (days < 0 || days > 60) return null;
                     const cls = days <= 7 ? "earn-pill urgent" : days <= 14 ? "earn-pill close" : "earn-pill";
                     const label = nd.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-                    return <span className={cls}>Earnings in {days}d · {label}</span>;
+                    return <span className={cls}>Earnings {days === 0 ? "today" : `in ${days}d`} · {label}</span>;
                   })()}
                 </div>
               </div>
@@ -4656,12 +4636,15 @@ function App() {
                 </div>
                 <div className="seg ma-toggles">
                   <button className={showEMA21 ? "active ema21" : "ema21"}
+                          style={showEMA21 ? {color: MA_COLORS.ema21, borderColor: MA_COLORS.ema21} : undefined}
                           onClick={() => setShowEMA21(v => !v)}
                           title="Toggle EMA21 (TradingView ta.ema, length 21)">EMA21</button>
                   <button className={showMA50 ? "active ma50" : "ma50"}
+                          style={showMA50 ? {color: MA_COLORS.ma50, borderColor: MA_COLORS.ma50} : undefined}
                           onClick={() => setShowMA50(v => !v)}
                           title="Toggle 50-day moving average">MA50</button>
                   <button className={showMA200 ? "active ma200" : "ma200"}
+                          style={showMA200 ? {color: MA_COLORS.ma200, borderColor: MA_COLORS.ma200} : undefined}
                           onClick={() => setShowMA200(v => !v)}
                           title="Toggle 200-day moving average">MA200</button>
                   <button className={showRSI ? "active rsi" : "rsi"}
@@ -4833,9 +4816,9 @@ function App() {
                   <span className="swatch" style={{background: "rgba(56,189,248,0.9)", height: 2}}></span>Shares outstanding · dot = a filing
                 </span>
               )}
-              {showEMA21 && <span className="item"><span className="swatch" style={{background: "rgb(80, 160, 255)", height: 2}}></span>EMA 21</span>}
-              {showMA50 && <span className="item"><span className="swatch" style={{background: chartColors.warn, height: 2}}></span>MA 50</span>}
-              {showMA200 && <span className="item"><span className="swatch" style={{background: chartColors.accent, height: 2}}></span>MA 200</span>}
+              {showEMA21 && <span className="item"><span className="swatch" style={{background: MA_COLORS.ema21, height: 2}}></span>EMA 21</span>}
+              {showMA50 && <span className="item"><span className="swatch" style={{background: MA_COLORS.ma50, height: 2}}></span>MA 50</span>}
+              {showMA200 && <span className="item"><span className="swatch" style={{background: MA_COLORS.ma200, height: 2}}></span>MA 200</span>}
               {showProbCone && <span className="item"><span className="swatch" style={window.LightweightCharts
                 ? {background: CONE_COLOR, height: 2} : {background: chartColors.accent, opacity: 0.22, height: 10}}></span>Prob cone ±1σ/±2σ</span>}
               {showRSI && <span className="item" title={"RSI 14 (Wilder) in the band under the volume: above 70 overbought, below 30 oversold."
@@ -4999,7 +4982,9 @@ function App() {
                   <div className="chart-stat"
                        title={ivRankInfo?.iv_rank != null
                          ? `IV Rank from ${ivRankInfo.iv_rank_days} days of local history. Current ATM IV30 is at the ${ivRankInfo.iv_rank.toFixed(0)}% mark of its observed range. Above 70 = rich premium territory, below 30 = cheap. IV Pct ${ivRankInfo.iv_pct != null ? ivRankInfo.iv_pct.toFixed(0) + "%" : "n/a"} of days had lower IV.`
-                         : (ivRankInfo?.iv_rank_days > 0
+                         : (ivRankInfo?.iv_rank_days >= 20
+                             ? `No 30-day IV reading right now, so nothing to rank against ${ivRankInfo.iv_rank_days} days of history.`
+                             : ivRankInfo?.iv_rank_days > 0
                              ? `Building IV history. ${ivRankInfo.iv_rank_days} of 20 days collected before rank can be computed.`
                              : "Loading IV history…")}>
                     <div className="chart-stat-lbl">IV RANK</div>
@@ -5008,7 +4993,7 @@ function App() {
                     </div>
                     <div className="chart-stat-sub">
                       {ivRankInfo?.iv_rank == null
-                        ? (ivRankInfo?.iv_rank_days > 0 ? `${ivRankInfo.iv_rank_days}/20 days` : "building…")
+                        ? (ivRankInfo?.iv_rank_days >= 20 ? "no reading" : ivRankInfo?.iv_rank_days > 0 ? `${ivRankInfo.iv_rank_days}/20 days` : "building…")
                         : ivRankInfo.iv_rank >= 70 ? "premium rich"
                         : ivRankInfo.iv_rank <= 30 ? "premium cheap"
                         : "neutral"}
@@ -5037,14 +5022,11 @@ function App() {
               <div className="strikes-head-right">
                 {liveEarnings && liveEarnings.next && (() => {
                   const dt = new Date(liveEarnings.next + "T16:00:00");
-                  const today = new Date(); today.setHours(0,0,0,0);
-                  const days = Math.round((dt - today) / 86400000);
+                  const days = daysUntil(liveEarnings.next);
                   const dateStr = dt.toLocaleDateString("en-US", {month: "short", day: "numeric"});
                   const tone = days <= 7 ? "warn-strong" : days <= 14 ? "warn" : "soft";
                   const label = days < 0 ? `Past · ${dateStr}`
                               : days === 0 ? `Today · ${dateStr}`
-                              : days <= 7 ? `This week · ${dateStr}`
-                              : days <= 14 ? `Next week · ${dateStr}`
                               : `${dateStr} · ${days}d`;
                   return (
                     <div className={`earn-badge earn-${tone}`}>
@@ -5112,7 +5094,7 @@ function App() {
                     <div className="price-big"><small>$</small>{sugCall.toFixed(2)}</div>
                     <div className="meta">
                       <span><Term k="premium">Premium</Term> <b>${callAtSug.bid.toFixed(2)}</b></span>
-                      <span><Term k="delta">Δ</Term> <b>{callAtSug.delta.toFixed(2)}</b></span>
+                      <span><Term k="delta">Δ</Term> <b>{callAtSug.delta != null ? callAtSug.delta.toFixed(2) : "—"}</b></span>
                     </div>
                     <div className="meta">
                       <span><Term k="oi">OI</Term> <b>{callAtSug.openInterest.toLocaleString()}</b></span>
@@ -5144,7 +5126,7 @@ function App() {
                     <div className="price-big"><small>$</small>{sugPut.toFixed(2)}</div>
                     <div className="meta">
                       <span><Term k="premium">Premium</Term> <b>${putAtSug.bid.toFixed(2)}</b></span>
-                      <span><Term k="delta">Δ</Term> <b>{putAtSug.delta.toFixed(2)}</b></span>
+                      <span><Term k="delta">Δ</Term> <b>{putAtSug.delta != null ? putAtSug.delta.toFixed(2) : "—"}</b></span>
                     </div>
                     <div className="meta">
                       <span><Term k="oi">OI</Term> <b>{putAtSug.openInterest.toLocaleString()}</b></span>
@@ -5184,9 +5166,10 @@ function App() {
               // ── Catalyst check: does earnings fall inside expiration?
               const earnDateStr = current?.earningsDate;
               let earnInside = false;
-              let earnLabel = "Clean";
-              let earnCls = "cat-clean";
-              if (earnDateStr) {
+              // No date is not a clean calendar (v5.51), and neither is a past one.
+              let earnLabel = "No earnings date on file";
+              let earnCls = "";
+              if (earnDateStr && daysUntil(earnDateStr) >= 0) {
                 try {
                   const d = new Date(earnDateStr + "T12:00:00");
                   if (!isNaN(d) && d <= activeExpDate) {
@@ -5194,8 +5177,9 @@ function App() {
                     earnLabel = `Earnings ${d.toLocaleDateString("en-US", {month: "short", day: "numeric"})} inside exp · CAUTION`;
                     earnCls = "cat-caution";
                   } else if (!isNaN(d)) {
-                    const days = Math.round((d - new Date()) / 86400000);
+                    const days = daysUntil(earnDateStr);
                     earnLabel = `Earnings in ${days}d · clean for this exp`;
+                    earnCls = "cat-clean";
                   }
                 } catch {}
               }
@@ -5265,7 +5249,7 @@ function App() {
                       <span>Yield</span><b>{(pick._yieldPct || 0).toFixed(2)}%</b>
                     </div>
                     <div className="pick-row">
-                      <span>Δ</span><b>{(pick.delta || 0).toFixed(2)}</b>
+                      <span>Δ</span><b>{pick.delta ? pick.delta.toFixed(2) : "—"}</b>
                     </div>
                     <div className="pick-row">
                       <span>POP</span><b>{pop != null ? pop.toFixed(0) + "%" : "—"}</b>
@@ -5335,12 +5319,10 @@ function App() {
             against the current chain (or BS estimate when chain misses).
             Manual entry only; broker import is a future ship. */}
         <TabPanel tab="manage" active={activeTab}>
-        <CardErrorBoundary label="Schwab connection">
-          <SchwabReconnect apiFetch={apiFetch} placement="panel" />
-        </CardErrorBoundary>
         <div id="jump-positions" className="jump-anchor" aria-hidden="true"></div>
+        <CardErrorBoundary label="My positions">
         <PositionsCard
-          positions={positions}
+          positions={singles}
           setPositions={setPositions}
           showAdd={showAddPosition}
           setShowAdd={setShowAddPosition}
@@ -5360,6 +5342,7 @@ function App() {
           fmt$={fmt$}
           apiFetch={apiFetch}
         />
+        </CardErrorBoundary>
 
         {/* Win rate tracker (v1.15) — realized P/L stats from the trade
             journal. Auto-refreshes when a position is closed via the
@@ -5375,14 +5358,26 @@ function App() {
             positions into the local tracker. Read-only fetch, user
             confirms each import or imports all new at once. */}
         <BrokerImportCard apiFetch={apiFetch}
-                          positions={positions}
+                          positions={tracked}
                           setPositions={setPositions} />
         </TabPanel>
 
-        {/* Earnings vol crush (v1.15) — heuristic post-earnings IV crush
-            for watchlist tickers with earnings inside 14 days. Auto-hides
+        {/* Earnings vol crush — how far option prices say volatility falls
+            after the report, for watchlist names inside 14 days. Auto-hides
             when no upcoming earnings on the watchlist. */}
         <TabPanel tab="flow" active={activeTab}>
+        {/* Every other card here hides without Unusual Whales, and the tab was
+            an empty page that did not say why (v5.51). */}
+        {uwHealth && !uwHealth.connected && (
+          <div className="card">
+            <div className="kicker">Options flow</div>
+            <CardNote kind={uwHealth.configured ? "error" : "empty"}>
+              {uwHealth.configured
+                ? `Unusual Whales is not answering, so there is no flow to show: ${uwHealth.error || "no reason given"}. This tab fills in by itself when it is back.`
+                : "This tab shows options flow from Unusual Whales, which is not connected (no UW_API_KEY on the server)."}
+            </CardNote>
+          </div>
+        )}
         <EarningsCrushCard
           apiFetch={apiFetch}
           onSwitchTicker={switchTicker}
@@ -5590,7 +5585,9 @@ function App() {
 
         {/* Mean reversion · today's basing levels — ALWAYS FIRST */}
         <div id="jump-basing" className="jump-anchor" aria-hidden="true"></div>
-        <BasingCard ticker={ticker} weeks={weeks} apiFetch={apiFetch} livePrice={currentPrice} />
+        <CardErrorBoundary label="Basing levels">
+          <BasingCard ticker={ticker} weeks={weeks} apiFetch={apiFetch} livePrice={currentPrice} />
+        </CardErrorBoundary>
         </TabPanel>
 
         {/* UW Flow Score — decision-engine signal from real-time options flow */}
@@ -5662,7 +5659,9 @@ function App() {
         />
         </TabPanel>
         <TabPanel tab="analyze" active={activeTab} pending={dataPending} pendingLabel={ticker}>
-        <PullbackProfileCard ticker={ticker} currentPrice={currentPrice} livePrice={getLivePrice(ticker) ?? currentPrice} apiFetch={apiFetch} />
+        <CardErrorBoundary label="Pullback profile">
+          <PullbackProfileCard ticker={ticker} currentPrice={currentPrice} livePrice={getLivePrice(ticker) ?? currentPrice} apiFetch={apiFetch} />
+        </CardErrorBoundary>
 
         {/* IV vs Hist + Probabilities */}
         <div className="row two">
@@ -6143,8 +6142,9 @@ function App() {
         )}
 
         </TabPanel>
+        </React.Fragment>))()}
 
-
+        {/* Tabs that do not read the selected symbol's payload, again. */}
         <TabPanel tab="finviz" active={activeTab}>
           <CardErrorBoundary label="Finviz companion">
             <FinvizPanel ticker={ticker} onSwitchTicker={switchTicker} apiFetch={apiFetch}
@@ -6237,13 +6237,13 @@ function App() {
             than from a search for every card that names Friday or 0DTE.
             test_ui_frame now does that search and fails on any card whose
             own title names either and is not mounted here. */}
-        <TabPanel tab="friday" active={activeTab} pending={dataPending} pendingLabel={ticker}>
+        <TabPanel tab="friday" active={activeTab} pending={dataPending} pendingLabel={ticker} pendingError={loadError}>
           <CardErrorBoundary label="0DTE timing">
             <TimingCard
               apiFetch={apiFetch}
               ticker={ticker}
               currentPrice={getLivePrice(ticker) ?? currentPrice}
-              positions={positions}
+              positions={tracked}
             />
           </CardErrorBoundary>
         </TabPanel>
@@ -6336,24 +6336,18 @@ function App() {
             </div>
           )}
           {marketScanRows.length > 0 && (() => {
-            // Filter out: errors, missing flow data, and "Noisy flow" verdicts
-            // (low-conviction flow that doesn't deserve attention).
-            const usable = marketScanRows.filter(r =>
-              !r.error
-              && r.flow_score?.data_available
-              && !/noisy/i.test(r.flow_score?.verdict || "")
-            );
-            const hiddenCount = marketScanRows.filter(r =>
-              !r.error
-              && r.flow_score?.data_available
-              && /noisy/i.test(r.flow_score?.verdict || "")
-            ).length;
+            // Hide "Noisy flow" verdicts (low-conviction flow that doesn't
+            // deserve attention) and say how many. A ticker whose flow could
+            // not be read stays, its flow N/A (v5.51: it just went missing).
+            const flowOf = (r) => (!r.error && r.flow_score?.data_available ? r.flow_score : null);
+            const usable = marketScanRows.filter(r => !/noisy/i.test(flowOf(r)?.verdict || ""));
+            const hiddenCount = marketScanRows.length - usable.length;
             // Derive direction from sub-scores: bullish if bullish dominates,
             // bearish if bearish dominates, neutral otherwise. Threshold of
             // 10 points avoids flipping on weak signals.
             const dirOf = (r) => {
-              const fs = r.flow_score;
-              if (!fs) return "neutral";
+              const fs = flowOf(r);
+              if (!fs) return null;
               const b = fs.bullish ?? 0;
               const x = fs.bearish ?? 0;
               if (b - x >= 10) return "bullish";
@@ -6376,7 +6370,7 @@ function App() {
               };
               switch (marketScanSort.key) {
                 case "symbol": av = a.symbol; bv = b.symbol; break;
-                case "flow_score": av = a.flow_score?.overall; bv = b.flow_score?.overall; break;
+                case "flow_score": av = flowOf(a)?.overall; bv = flowOf(b)?.overall; break;
                 case "direction":
                   // Order: bearish < neutral < bullish
                   const ord = {bearish: 0, neutral: 1, bullish: 2};
@@ -6457,7 +6451,9 @@ function App() {
                   <SortHeader label="Earnings" k="days_to_earnings" tip="Days to next earnings. Red = within 7 days. Yellow = within 14 days." />
                 </div>
                 {sortable.map(r => {
-                  const overall = r.flow_score?.overall ?? null;
+                  const flow = flowOf(r);
+                  const noFlow = flow ? "" : r.error || r.flow_score?.reason || "The flow of this ticker could not be read.";
+                  const overall = flow?.overall ?? null;
                   const cls = overall == null ? "fair"
                     : overall >= 70 ? "rich"
                     : overall >= 60 ? "moderate"
@@ -6471,7 +6467,7 @@ function App() {
                   const dirCls = direction === "bullish" ? "dir-bull"
                     : direction === "bearish" ? "dir-bear" : "dir-neutral";
                   const dirLabel = direction === "bullish" ? "BULL"
-                    : direction === "bearish" ? "BEAR" : "—";
+                    : direction === "bearish" ? "BEAR" : flow ? "—" : "N/A";
                   const netPrem = r.net_premium_today;
                   const netCls = netPrem == null ? ""
                     : netPrem > 0 ? "up" : netPrem < 0 ? "down" : "";
@@ -6481,9 +6477,9 @@ function App() {
                   const volTip = (r.call_volume_today != null || r.put_volume_today != null)
                     ? `Calls: ${fmtVol(r.call_volume_today)} · Puts: ${fmtVol(r.put_volume_today)}${r.put_call_ratio != null ? ` · P/C: ${r.put_call_ratio.toFixed(2)}` : ""}`
                     : "Total options volume today";
-                  const scoreTip = r.iv_rank != null
+                  const scoreTip = noFlow || (r.iv_rank != null
                     ? `Score ${overall ?? "—"} · IV rank ${Number(r.iv_rank).toFixed(0)}%`
-                    : `Score ${overall ?? "—"}`;
+                    : `Score ${overall ?? "—"}`);
                   const netTip = (r.call_premium_today != null && r.put_premium_today != null)
                     ? `Calls: ${fmt$M(r.call_premium_today)} · Puts: ${fmt$M(r.put_premium_today)} · Net: ${fmt$M(netPrem)}`
                     : "Net premium = call − put";
@@ -6528,14 +6524,14 @@ function App() {
                          onClick={() => { setTicker(r.symbol); setTickerInput(r.symbol); }}>
                       <span className="ticker-cell">{r.symbol}</span>
                       <span className={`richness-score ${cls}`} title={scoreTip}>
-                        {overall != null ? overall : "—"}
+                        {overall != null ? overall : "N/A"}
                       </span>
                       <span className={`scan-dir-pill ${dirCls}`}
-                            title={`Bullish ${r.flow_score?.bullish ?? 0} · Bearish ${r.flow_score?.bearish ?? 0}`}>
+                            title={noFlow || `Bullish ${flow.bullish ?? 0} · Bearish ${flow.bearish ?? 0}`}>
                         {dirLabel}
                       </span>
-                      <span className={`richness-verdict ${r.flow_score?.verdict_class || ""}`}>
-                        {r.flow_score?.verdict || "—"}
+                      <span className={`richness-verdict ${flow?.verdict_class || ""}`} title={noFlow || undefined}>
+                        {flow ? flow.verdict || "—" : (!r.error && r.flow_score?.verdict) || "Flow unavailable"}
                       </span>
                       <span className="num-strong" title={totalTip}>{fmt$M(r.total_premium_today)}</span>
                       <span title={unusTip}>{fmt$M(r.total_premium)}</span>
@@ -6579,11 +6575,11 @@ function App() {
             <div className="research-controls">
               <div className="ema-dir-toggle" title="Long = uptrend pullback to fast EMA. Short = downtrend bounce to fast EMA.">
                 <button className={emaDirection === "long" ? "active up" : ""}
-                        onClick={() => { setEmaDirection("long"); setEmaBacktest(null); setEmaScan({}); }}>
+                        onClick={() => setEmaDirection("long")}>
                   LONG
                 </button>
                 <button className={emaDirection === "short" ? "active down" : ""}
-                        onClick={() => { setEmaDirection("short"); setEmaBacktest(null); setEmaScan({}); }}>
+                        onClick={() => setEmaDirection("short")}>
                   SHORT
                 </button>
               </div>
@@ -6598,7 +6594,7 @@ function App() {
               <span className="ema-param-lbl">EMA</span>
               <input type="number" min="2" max="50" step="1"
                      value={emaFast}
-                     onChange={e => { const v = Math.max(2, Math.min(50, parseInt(e.target.value) || 9)); setEmaFast(v); setEmaBacktest(null); }} />
+                     onChange={e => { const v = Math.max(2, Math.min(50, parseInt(e.target.value) || 9)); setEmaFast(v); }} />
             </div>
           </div>
 
@@ -7459,9 +7455,11 @@ function App() {
                         const ivRkDays = snap.iv_rank_days || 0;
                         const ivRkClass = ivRk == null ? "" : ivRk >= 70 ? "rich" : ivRk <= 30 ? "cheap" : "";
                         const ivRkTip = ivRk == null
-                          ? (ivRkDays > 0
+                          ? (ivRkDays >= 20
+                              ? `No 30-day IV reading right now, so nothing to rank against ${ivRkDays} days of history.`
+                              : ivRkDays > 0
                               ? `Building IV history. ${ivRkDays} of 20 days collected before rank can be computed.`
-                              : "No IV history yet. Rank is computed from local snapshots, growing as you scan.")
+                              : "No IV history yet. Rank is computed from local snapshots, one a day while the market is open.")
                           : `IV Rank from ${ivRkDays} days of local history. Current ATM IV30 is at the ${ivRk.toFixed(0)} percent mark of its observed range. IV Pct ${snap.iv_pct != null ? snap.iv_pct.toFixed(0) + "%" : "n/a"} of days had lower IV. Above 70 = rich, below 30 = cheap.`;
                         const earnD = snap.earnings_in_days;
                         const earnClass = earnD == null ? "" : earnD <= 7 ? "earn-urgent" : earnD <= 14 ? "earn-close" : "";
@@ -7474,7 +7472,9 @@ function App() {
                             <td className="scan-sym">{sym}</td>
                             <td className="scan-num">${(getLivePrice(sym) ?? snap.price).toFixed(2)}</td>
                             <td className={`scan-num ${chg >= 0 ? "up" : "down"}`}>{chg >= 0 ? "+" : ""}{chg.toFixed(2)}%</td>
-                            <td className="scan-num">{snap.iv30_avg != null ? `${(snap.iv30_avg * 100).toFixed(0)}%` : "—"}</td>
+                            <td className="scan-num"
+                                title={snap.iv30_basis === "nearest expiry" ? "No 30-day reading right now: this is the nearest expiry's IV." : undefined}>
+                              {snap.iv30_avg != null ? `${(snap.iv30_avg * 100).toFixed(0)}%${snap.iv30_basis === "nearest expiry" ? "*" : ""}` : "—"}</td>
                             <td className="scan-num">{snap.hv20 != null ? `${(snap.hv20 * 100).toFixed(0)}%` : "—"}</td>
                             <td className={`scan-num ${richClass}`}>{richness != null ? richness.toFixed(2) : "—"}</td>
                             <td className={`scan-num ${ivRkClass}`}
@@ -7669,14 +7669,15 @@ function App() {
         </div>
         </CardErrorBoundary>
 
-        {/* Earnings IV crush ladder (#3) — for the past N earnings dates,
-            compute synthetic implied move (HV20-based) vs realized move. */}
+        {/* Earnings ladder (#3) — for the past N earnings dates, the report's
+            move, close to close, vs the stock's usual 5-day move going in.
+            No past option prices, so no "who won" (v5.51). */}
         <CardErrorBoundary label="Earnings ladder">
         <div className="card" style={{marginBottom: "var(--row-gap)"}}>
           <div className="card-head">
             <div>
-              <div className="kicker">Past earnings · {ticker} · synthetic IV (HV20 proxy)</div>
-              <div className="card-title">Earnings IV crush ladder</div>
+              <div className="kicker">Past earnings · {ticker} · close before to close after</div>
+              <div className="card-title">Earnings move ladder</div>
             </div>
             <button className="research-run-btn"
                     disabled={earningsLoading}
@@ -7687,12 +7688,13 @@ function App() {
                         const r = await apiFetch(`/api/earnings_ladder?symbol=${encodeURIComponent(ticker)}&n=8`);
                         if (!r.ok) throw new Error(`HTTP ${r.status}`);
                         const data = await r.json();
+                        if (!ladderStill()) return;
                         if (data.error) setEarningsError(data.error);
                         else setEarningsLadder(data);
                       } catch (e) {
-                        setEarningsError(e.message || "Request failed");
+                        if (ladderStill()) setEarningsError(e.message || "Request failed");
                       } finally {
-                        setEarningsLoading(false);
+                        if (ladderStill()) setEarningsLoading(false);
                       }
                     }}>
               {earningsLoading ? "Loading…" : earningsLadder ? "Refresh" : "Run analysis"}
@@ -7700,7 +7702,7 @@ function App() {
           </div>
           {!earningsLadder && !earningsError && !earningsLoading && (
             <div className="research-empty">
-              Click <b>Run analysis</b> to compute implied vs realized moves for the past 8 earnings reports on {ticker}.
+              Click <b>Run analysis</b> to see how far the past 8 earnings reports moved {ticker}, next to its usual 5-day move.
             </div>
           )}
           {earningsError && (
@@ -7710,23 +7712,17 @@ function App() {
             <>
               <div className="ladder-summary">
                 <div className="ladder-stat">
-                  <div className="ladder-stat-lbl">Sellers won</div>
+                  <div className="ladder-stat-lbl">Avg report move</div>
+                  <div className="ladder-stat-val">±{earningsLadder.summary.avg_realized}%</div>
+                </div>
+                <div className="ladder-stat">
+                  <div className="ladder-stat-lbl">Avg usual 5-day move</div>
+                  <div className="ladder-stat-val">±{earningsLadder.summary.avg_usual}%</div>
+                </div>
+                <div className="ladder-stat">
+                  <div className="ladder-stat-lbl">Within the usual move</div>
                   <div className="ladder-stat-val">
-                    {earningsLadder.summary.sellers_pct}% <span className="ladder-stat-sub">of {earningsLadder.summary.n}</span>
-                  </div>
-                </div>
-                <div className="ladder-stat">
-                  <div className="ladder-stat-lbl">Avg implied move</div>
-                  <div className="ladder-stat-val">{earningsLadder.summary.avg_implied}%</div>
-                </div>
-                <div className="ladder-stat">
-                  <div className="ladder-stat-lbl">Avg realized move</div>
-                  <div className="ladder-stat-val">{earningsLadder.summary.avg_realized}%</div>
-                </div>
-                <div className="ladder-stat">
-                  <div className="ladder-stat-lbl">Avg edge (impl − real)</div>
-                  <div className={`ladder-stat-val ${earningsLadder.summary.avg_edge >= 0 ? "up" : "down"}`}>
-                    {earningsLadder.summary.avg_edge >= 0 ? "+" : ""}{earningsLadder.summary.avg_edge}%
+                    {earningsLadder.summary.inside_usual} <span className="ladder-stat-sub">of {earningsLadder.summary.n}</span>
                   </div>
                 </div>
               </div>
@@ -7734,28 +7730,24 @@ function App() {
                 <thead>
                   <tr>
                     <th title="The earnings report date this row measures.">Date</th>
-                    <th className="num" title="The stock price going into that report.">Spot</th>
-                    <th className="num" title="The implied-volatility estimate used to derive the implied move for this event. A PROXY rebuilt from price action — historical option IV is not available from free sources — so read it as an estimate, not a quote.">IV proxy</th>
-                    <th className="num" title="The ± percentage move the options market was pricing for this report. This is what a premium seller was being paid to cover.">Implied move</th>
-                    <th className="num" title="How far the stock ACTUALLY moved on the report — compare against the implied move to its left.">Realized move</th>
-                    <th className="num" title="Implied move minus realized move. Positive = options overpriced the event and premium SELLERS kept the difference; negative = the move exceeded what was priced, favouring buyers.">Edge</th>
-                    <th title="Who came out ahead on this event — the option seller or the option buyer.">Winner</th>
+                    <th className="num" title="The last close before the report.">Spot</th>
+                    <th className="num" title="How much the stock had been moving over the 20 trading days before the report, as a yearly rate.">20-day vol</th>
+                    <th className="num" title="The ± move the stock would usually make in 5 days at that volatility. Worked out from its price only, not from what its options cost.">Usual 5-day move</th>
+                    <th className="num" title="How far the stock moved on the report: from the close before it to the close after it, up or down. A report before the open counts to that day's close, one after the close to the next day's.">Report move</th>
+                    <th title="Whether the report moved the stock more than its usual 5-day move.">Size</th>
                   </tr>
                 </thead>
                 <tbody>
                   {earningsLadder.events.map(e => (
-                    <tr key={e.date} className={e.winner === "sellers" ? "ladder-row-sell" : "ladder-row-buy"}>
+                    <tr key={e.date} className={e.inside_usual ? "ladder-row-sell" : "ladder-row-buy"}>
                       <td>{fmtUSDate(e.date)}</td>
                       <td className="num">${e.spot}</td>
-                      <td className="num">{e.iv_proxy_pct}%</td>
-                      <td className="num">{e.implied_move_pct}%</td>
-                      <td className="num">{e.realized_move_pct}%</td>
-                      <td className={`num ${e.edge_pct >= 0 ? "up" : "down"}`}>
-                        {e.edge_pct >= 0 ? "+" : ""}{e.edge_pct}%
-                      </td>
+                      <td className="num">{e.hv20_pct}%</td>
+                      <td className="num">±{e.usual_move_pct}%</td>
+                      <td className="num">±{e.realized_move_pct}%</td>
                       <td className="ladder-winner">
-                        <span className={`ladder-pill ladder-pill-${e.winner}`}>
-                          {e.winner === "sellers" ? "SELLERS" : "BUYERS"}
+                        <span className={`ladder-pill ladder-pill-${e.inside_usual ? "sellers" : "buyers"}`}>
+                          {e.inside_usual ? "USUAL" : "BIGGER"}
                         </span>
                       </td>
                     </tr>
@@ -7763,7 +7755,7 @@ function App() {
                 </tbody>
               </table>
               <div className="research-disclaimer">
-                Synthetic IV uses HV20 as a proxy. Real IV typically runs 10-25% higher than HV (vol risk premium), so this analysis is conservatively biased — i.e. real-world sellers' edge is usually larger than shown here.
+                Past option prices are not in this table, so it cannot say whether option sellers or buyers came out ahead. Options cost more before a report than on a usual week: compare the average report move with what they price now.
               </div>
             </>
           )}
@@ -7810,12 +7802,13 @@ function App() {
                           const r = await apiFetch(`/api/backtest?symbol=${encodeURIComponent(ticker)}&strategy=${backtestStrategy}&weeks=${backtestWeeks}&delta=0.20`);
                           if (!r.ok) throw new Error(`HTTP ${r.status}`);
                           const data = await r.json();
+                          if (!backtestStill()) return;
                           if (data.error) setBacktestError(data.error);
                           else setBacktest(data);
                         } catch (e) {
-                          setBacktestError(e.message || "Request failed");
+                          if (backtestStill()) setBacktestError(e.message || "Request failed");
                         } finally {
-                          setBacktestLoading(false);
+                          if (backtestStill()) setBacktestLoading(false);
                         }
                       }}>
                 {backtestLoading ? "Running…" : backtest ? "Refresh" : "Run backtest"}
@@ -7950,14 +7943,16 @@ function App() {
         </CardErrorBoundary>
         </TabPanel>
 
+        {/* From here on the selected symbol's own numbers again. */}
+        {!dataPending && (() => (<React.Fragment>
         {/* Dealer Gamma Exposure (GEX) */}
         <TabPanel tab="trade" active={activeTab} pending={dataPending} pendingLabel={ticker}>
         <CardErrorBoundary label="Dealer Gamma Exposure">
         {(() => {
           if (!calls.length && !puts.length) return null;
           // Per-strike GEX in dollars-per-1%-move terms.
-          // Convention used here (SqueezeMetrics-style): assume dealers
-          // are SHORT calls and LONG puts (customers buy calls, sell puts).
+          // Convention used here, the standard one gex_engine.py also uses:
+          // dealers are LONG calls and SHORT puts (customers sell calls, buy puts).
           //   GEX(K)_call = +gamma * call_OI * 100 * spot * spot * 0.01
           //   GEX(K)_put  = -gamma * put_OI  * 100 * spot * spot * 0.01
           //   Total = sum of both
@@ -7988,16 +7983,14 @@ function App() {
           // Gamma flip — strike where cumulative GEX from low strikes
           // crosses zero. Below flip, dealers are net negative gamma
           // (vol-amplifying); above flip they're net positive (dampening).
-          let cum = 0, flipStrike = null;
-          for (let i = 0; i < gex.length; i++) {
-            cum += gex[i].value;
-            if (flipStrike == null && cum >= 0 && totalGex !== 0) {
-              flipStrike = gex[i].strike;
-              break;
-            }
+          // It has to have been negative first (v5.51): a chain whose lowest
+          // strikes have no open interest starts at zero, which is no crossing.
+          let cum = 0, beenNegative = false, flipStrike = null;
+          for (const g of gex) {
+            cum += g.value;
+            if (cum < 0) beenNegative = true;
+            else if (cum > 0 && beenNegative) { flipStrike = g.strike; break; }
           }
-          // If totalGex is positive but starts already positive, flip is below the chain.
-          // If totalGex is negative, no flip in chain.
 
           // Top contributing strikes by abs magnitude.
           const topStrikes = [...gex].filter(g => g.value !== 0)
@@ -8029,7 +8022,7 @@ function App() {
                   </div>
                   <div className="gex-refresh">
                     <button className="gex-refresh-btn"
-                            onClick={() => setDataVersion(v => v + 1)}
+                            onClick={refreshData}
                             disabled={loading}
                             title="Refresh chain now">
                       {loading ? "…" : "↻"}
@@ -8095,7 +8088,7 @@ function App() {
                 </div>
               </div>
               <div className="gex-disclaimer">
-                Convention: dealers short calls, long puts (typical). GEX values are estimates.
+                Convention: dealers long calls, short puts (typical). GEX values are estimates.
               </div>
             </div>
           );
@@ -8302,9 +8295,9 @@ function App() {
           // Build a candidate next expiration ~7 trading days out from the
           // active expiration. We don't have a chain for it, so we estimate
           // premiums via Black-Scholes using current ATM IV as proxy.
-          const nextExpDate = new Date(activeExpDate);
-          nextExpDate.setDate(nextExpDate.getDate() + 7);
-          const nextDte = Math.max(1, Math.round((nextExpDate - Date.now()) / 86400000));
+          const nextExp = weeklyExpiryAfter(expFront, 1);
+          const nextExpDate = new Date(nextExp + "T16:00:00");
+          const nextDte = Math.max(1, daysUntil(nextExp));
           const nextExpLabel = nextExpDate.toLocaleDateString("en-US", {weekday: "short", month: "short", day: "numeric"});
           const T = nextDte / 365.0;
 
@@ -8508,7 +8501,9 @@ function App() {
         </TabPanel>
 
         {/* Open positions tracker. Shows every position Jerry has saved
-            via "Open as position" in the builder tray, with current P/L
+            via "Open as position" in the builder tray (single contracts,
+            typed in or from Schwab, are in My positions above, v5.51), and
+            any saved entry that cannot be read, with current P/L
             (if the underlying is the active ticker, we use live price;
             otherwise we show entry-time snapshot). DTE remaining and an
             assignment-risk flag for short legs near the money. */}
@@ -8516,9 +8511,11 @@ function App() {
         <CardErrorBoundary label="Open positions">
         {(() => {
           const O = window.OptionStrats;
-          const open = positions.filter(p => p.status === "open");
-          const closed = positions.filter(p => p.status === "closed");
-          if (positions.length === 0) {
+          const built = tracked.filter(p => !p.type);
+          const open = built.filter(p => p.status === "open");
+          const closed = built.filter(p => p.status === "closed");
+          const unreadable = positions.filter(p => p.bad);
+          if (built.length + unreadable.length === 0) {
             return (
               <div className="card" style={{marginBottom: "var(--row-gap)"}}>
                 <div className="card-head">
@@ -8575,7 +8572,7 @@ function App() {
                 <div className="pos-row-head">
                   <span className="pos-ticker">{p.ticker}</span>
                   <span className="pos-meta">
-                    Opened {new Date(p.openedAt).toLocaleDateString("en-US", {month: "short", day: "numeric"})}
+                    Opened {p.openedAt ? new Date(p.openedAt).toLocaleDateString("en-US", {month: "short", day: "numeric"}) : "—"}
                     {p.contracts > 1 ? ` · ×${p.contracts}` : ""}
                   </span>
                   {dte != null && p.status === "open" && (
@@ -8658,7 +8655,7 @@ function App() {
                     <button className="pos-btn pos-btn-close"
                             onClick={() => {
                               const exitP = p.ticker === ticker ? currentPrice : null;
-                              if (window.confirm(`Close this ${p.ticker} position?`)) {
+                              if (window.confirm(`Close this ${p.ticker} position?\n\nIt keeps the stock's price at the close, not what each option closed at, so it is not added to the trade journal or the win rate.`)) {
                                 closePosition(p.id, exitP);
                               }
                             }}>
@@ -8692,6 +8689,22 @@ function App() {
                   {open.map(renderRow)}
                 </div>
               )}
+              {unreadable.map(p => (
+                <div key={p.id} className="pos-row">
+                  <div className="pos-row-head">
+                    <span className="pos-ticker">{typeof p.ticker === "string" ? p.ticker : "?"}</span>
+                    <span className="pos-meta"
+                          title="A price, a quantity, a strike or the symbol is missing or is not a number, so this entry is left out of every total, warning and roll suggestion.">
+                      This saved position can't be read, so it is not counted anywhere.
+                    </span>
+                    <button className="pos-btn pos-btn-del"
+                            onClick={() => {
+                              if (window.confirm("Delete this position permanently?")) deletePosition(p.id);
+                            }}
+                            title="Delete from history">Delete</button>
+                  </div>
+                </div>
+              ))}
               {closed.length > 0 && (
                 <details className="pos-closed-block">
                   <summary>Closed positions ({closed.length})</summary>
@@ -9103,7 +9116,7 @@ function App() {
                           // is +1 for long, -1 for short.
                           const midOfCell = (q) => {
                             if (!q) return 0;
-                            if (q.bid > 0 && q.ask > 0) return (q.bid + q.ask) / 2;
+                            if (q.ask > 0) return ((q.bid || 0) + q.ask) / 2;   // no bid: half the ask (v5.51)
                             return q.last || q.bid || q.ask || 0;
                           };
                           const addLeg = (side, dir) => {

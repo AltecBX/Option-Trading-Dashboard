@@ -222,7 +222,7 @@ def _why_skip() -> str | None:
     return why
 
 
-def sell_payload(symbol="DELL", strikes=range(82, 119)):
+def sell_payload(symbol="DELL", strikes=range(82, 119), last_only=False):
     """A whole /api/ticker payload whose sell plan is built by the REAL
     engine, not hand-written.
 
@@ -236,6 +236,7 @@ def sell_payload(symbol="DELL", strikes=range(82, 119)):
     import random
     from statistics import NormalDist
 
+    import market_calendar
     import weekly_sell
 
     rnd = random.Random(5)
@@ -277,8 +278,9 @@ def sell_payload(symbol="DELL", strikes=range(82, 119)):
     # A chain priced by Black-Scholes at one implied vol, not by eye. Hand
     # numbers made far-OTM weeklies worth dollars, which handed the engine a
     # fake edge and would have let a broken ranking pass this test.
-    sessions = weekly_sell.sessions_until(expiry, last) or 5
-    T = sessions / 252.0
+    # An option's volatility runs on calendar time (v5.51).
+    at = datetime.combine(last, datetime.min.time()) + timedelta(hours=8 if last_only else 13)
+    T = market_calendar.calendar_years(at, expiry)
     vol, rate = 0.30, 0.04
     nd = NormalDist()
 
@@ -305,15 +307,18 @@ def sell_payload(symbol="DELL", strikes=range(82, 119)):
         return [quote(k, side) for k in strikes]
 
     calls, puts = leg("call"), leg("put")
+    if last_only:        # v5.51: a weekend feed with no quotes, as the loader sends it
+        for o in calls + puts:
+            o.update(bid=o["last"] * 0.97, ask=o["last"] * 1.03, quote_est=True)
 
     plan = weekly_sell.build_plan(
         spot=spot, bars=bars, calls=calls, puts=puts, expiration=expiry.isoformat(),
-        now=datetime.combine(last, datetime.min.time()) + timedelta(hours=13))
+        now=at)
     # v5.37: When to sell, from the real decision on the same bars and chain
     # and Jerry's committed regime table (DELL is in it).
     import when_to_sell
     when = when_to_sell.build(symbol, spot=spot, bars=bars, calls=calls, puts=puts,
-                              today=last, data_dir=None)
+                              today=at, data_dir=None)
 
     return {
         "ticker": symbol, "fetchedAt": "2026-09-11 13:31",
@@ -735,7 +740,7 @@ class TheFrameStaysOnScreen(unittest.TestCase):
                  quotes=None, tab_order=None, setup_board=None, live=None, uw=None,
                  buyers=None, report_card=None, hotlist=None, debt=None, daily_history=None,
                  share_history=None, swings=None, intraday=None, credit_risk=None,
-                 ewhispers=None):
+                 ewhispers=None, push=None, crush=None):
         """Open the app with a production-sized news feed and measure the
         frame. Returns (geometry, page errors)."""
         from playwright.sync_api import sync_playwright
@@ -782,8 +787,11 @@ class TheFrameStaysOnScreen(unittest.TestCase):
         # v5.50: the Earnings Whispers card's weekly answer, and the URLs it
         # asked for (the calendar picture comes through the dashboard).
         self._ewhispers = ewhispers
+        self._push = push
+        self._crush = crush
         self.ewhispers_urls = []
         pw = sync_playwright().start()
+        self.addCleanup(pw.stop)        # left open by a failure, it fails every test after it (v5.51)
         kw = {"executable_path": CHROMIUM} if Path(CHROMIUM).exists() else {}
         browser = pw.chromium.launch(**kw)
         ctx = browser.new_context(viewport={"width": width, "height": height},
@@ -817,6 +825,12 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
                 self.offsite.append(host)
                 r.abort()
+                return
+            if self._crush is not None and "/api/earnings_iv_crush" in url:
+                r.fulfill(status=200, content_type="application/json", body=json.dumps(self._crush))
+                return
+            if self._push is not None and "/api/push/status" in url:
+                r.fulfill(status=200, content_type="application/json", body=json.dumps(self._push))
                 return
             # THE POINT OF THIS FILE: a tape with real headlines in it.
             if "/api/finviz_news" in url:
@@ -2734,8 +2748,17 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             self.assertIn("expire", card["title"].lower(),
                           f"the head card does not say when the weeklies expire: {card['title']!r}")
             self.assertEqual(3, len(card["pills"]), f"expected three facts, got {card['pills']}")
-            self.assertTrue(any(p.startswith("Expiry") and "Fri" in p for p in card["pills"]),
-                            f"no Friday date on the card: {card['pills']}")
+            # Friday, or Thursday when that Friday is a market holiday (v5.51).
+            import market_calendar as mc
+            import money_map
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("America/New_York"))
+            day = now.date()
+            exp = money_map.next_friday(day)
+            if exp == day and now.hour >= 16:
+                exp = money_map.next_friday(day + timedelta(days=1))
+            self.assertTrue(mc.is_weekly_expiry(exp))
+            self.assertIn(f"Expiry{exp:%a %b} {exp.day}", card["pills"], "the real weekly expiry")
             self.assertTrue(any(p.startswith("0DTE") for p in card["pills"]),
                             f"the card does not say whether today is 0DTE: {card['pills']}")
             titles = page.evaluate(
@@ -3186,6 +3209,28 @@ class TheFrameStaysOnScreen(unittest.TestCase):
         self.assertIn("SELL ZONE", text.upper())
         self.assertIn("worth selling", text)
         self.assertEqual(geo["sell"]["clipped"], [])
+
+    def test_last_trades_are_never_shown_as_live_quotes(self):
+        # v5.51: outside the session a feed can carry no bids at all. The
+        # panel still answers, on last trades, and says what they are.
+        pay = sell_payload(last_only=True)
+        pick = pay["sellPlan"]["put"]["pick"]
+        self.assertTrue(pick["quote_est"])
+        for width, height in ((1900, 1200), (440, 956)):
+            geo, _ = self._sell_probe(width=width, height=height, payload=pay)
+            text = geo["sell"]["text"]
+            self.assertIn("Not live quotes", text)
+            self.assertIn("last trade, not a live quote", geo["sell"]["plain"])
+            self.assertIn("not live", text.lower())
+            self.assertNotIn("bid/mid", text.lower())
+            self.assertEqual([], geo["sell"]["clipped"])
+
+    def test_a_holiday_week_does_not_call_thursday_friday(self):
+        # v5.51: December 31, 2026 is a Thursday, and that week's options end on it.
+        pay = sell_payload()
+        pay["expiration"], pay["expirations"] = "2026-12-31", ["2026-12-31"]
+        geo, _ = self._sell_probe(payload=pay)
+        self.assertIn("EXP THU 12/31", geo["sell"]["text"].upper())
 
     def test_a_payload_with_no_plan_still_draws_the_panel(self):
         # An old cached payload, or a symbol the engine cannot measure. The
@@ -3986,6 +4031,50 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             self.assertEqual(errs, [], f"the page threw: {errs[:2]}")
         finally:
             self._close(handles)
+
+    def test_the_earnings_vol_crush_card(self):
+        # v5.51: it had not been seen for months (every symbol failed on the
+        # server), and its figure was wrong when it was.
+        row = {"symbol": "DAL", "next_earnings": "2027-01-12", "days_to_earnings": 17, "expiry": "2027-01-15",
+               "iv_now_pct": 61.4, "iv_after_pct": 34.2, "crush_pct": 44.3, "priced_move_pct": 7.9}
+        geo, errs, handles = self._measure(390, 844, tab="flow", crush={
+            "rows": [row, dict(row, symbol="GOOGL", crush_pct=12.0)], "building": False})
+        page = handles[2]
+        try:
+            page.wait_for_selector(".earnings-crush-card .ec-row", timeout=20000)
+            text = page.inner_text(".ec-row")
+            for bit in ("DAL", "61%", "34%", "44%", "±7.9%"):
+                self.assertIn(bit, text)
+            over = page.evaluate("[...document.querySelectorAll('.ec-head, .ec-row, .ec-row span')]"
+                                 ".filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.innerText)")
+            self.assertEqual([], over, "nothing is cut off on a phone")
+            self.assertEqual(errs, [], f"the page threw: {errs[:2]}")
+        finally:
+            self._close(handles)
+
+    def test_the_push_card_says_whether_the_site_alarm_is_on(self):
+        # v5.51: the alarm was off from September to December and only the
+        # code knew. The Manage tab says it, and names the real push service.
+        for alarm, provider, says, cls in (
+                ({"state": "needs_setup"}, "ntfy", "half on", "ps-warn"),
+                ({"state": "on"}, "pushover", "every 10 minutes", ""),
+                ({"state": "problem", "message": "The certificate has expired."}, "ntfy", "certificate has expired", "ps-err")):
+            geo, errs, handles = self._measure(390, 844, tab="manage", push={
+                "configured": True, "provider": provider, "site_alarm": alarm})
+            page = handles[2]
+            try:
+                page.wait_for_selector(".push-settings-card .ps-alarm", timeout=20000)
+                self.assertIn(says, page.inner_text(".ps-alarm"))
+                if cls:
+                    self.assertIn(cls, page.get_attribute(".ps-alarm", "class"))
+                self.assertIn("ntfy" if provider == "ntfy" else "pushover",
+                              page.inner_text(".push-settings-card .kicker").lower())
+                over = page.evaluate("(() => { const e = document.querySelector('.push-settings-card');"
+                                     " return e.scrollWidth - e.clientWidth; })()")
+                self.assertLessEqual(over, 0, "it fits a phone")
+                self.assertEqual(errs, [], f"the page threw: {errs[:2]}")
+            finally:
+                self._close(handles)
 
     def test_the_earnings_calendar_from_stocktwits(self):
         # v5.50: X no longer shows an anonymous caller the pinned post, so

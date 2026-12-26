@@ -171,6 +171,20 @@ class TestPlainLanguage(unittest.TestCase):
         self.assertIn("4:00 PM", mc.describe(_d("2026-09-08")))
 
 
+class TestWeekFinished(unittest.TestCase):
+    """v5.51: a week in progress is not a week, however old its newest bar."""
+
+    def test_only_after_its_last_session(self):
+        self.assertFalse(mc.week_finished(_d("2026-12-16"), _d("2026-12-17")), "Thursday morning")
+        self.assertFalse(mc.week_finished(_d("2026-12-18"), _d("2026-12-18")), "Friday itself")
+        self.assertTrue(mc.week_finished(_d("2026-12-18"), _d("2026-12-19")))
+        self.assertTrue(mc.week_finished(_d("2026-12-24"), _d("2026-12-25")), "Christmas is that Friday")
+
+    def test_a_late_bar_is_waited_for_and_an_old_gap_is_not(self):
+        self.assertFalse(mc.week_finished(_d("2026-12-17"), _d("2026-12-19")))
+        self.assertTrue(mc.week_finished(_d("2026-12-17"), _d("2026-12-22")))
+
+
 class TestPurity(unittest.TestCase):
     def test_no_app_imports(self):
         with open("market_calendar.py", encoding="utf-8") as fh:

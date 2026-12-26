@@ -132,6 +132,35 @@ class TestAnalyzeSymbol(unittest.TestCase):
         self.assertIn(d["row"]["premium_class"], ("EVENT", "MIXED", "PURE"))
         self.assertIsNotNone(d["erv"]["event_adj"])
 
+    def test_earnings_inside_means_inside_the_option_it_picked(self):
+        """v5.51. The flag used a fixed 30 days while the option picked can
+        run to 60, so a report in 40 days inside a 52-day option was called
+        clear and Worth Selling Today listed it."""
+        import setup_board as sb
+
+        class Long(FakeSchwab):
+            def get_option_chain(self, sym, expiration=None, strike_count=60, to_date=None):
+                return mk_chain(spot=100.0, expiries={14: .45, 30: .46, 52: .49})
+        for days, inside in ((25, True), (40, True), (52, True), (70, False)):
+            wire(self.tmp.name, sc=Long(), earn_next=(NOW + timedelta(days=days)).isoformat())
+            d = es.analyze_symbol("FAKE", record=False, now=NOW)
+            r = d["row"]
+            self.assertEqual(52, r["best_dte"])
+            self.assertEqual(inside, r["earnings_inside"], days)
+            self.assertEqual(inside, "earnings before expiration" in d["danger"]["reasons"], days)
+            self.assertEqual(inside, "earnings" in sb.gate(r)["codes"], days)
+            # the forecast still asks about its own 30 days
+            self.assertEqual(days <= 30, d["classification"]["earnings_inside"], days)
+
+    def test_a_report_after_a_short_option_is_not_inside_it(self):
+        class Short(FakeSchwab):
+            def get_option_chain(self, sym, expiration=None, strike_count=60, to_date=None):
+                return mk_chain(spot=100.0, expiries={14: .60, 30: .45, 45: .40})
+        wire(self.tmp.name, sc=Short(), earn_next=(NOW + timedelta(days=25)).isoformat())
+        r = es.analyze_symbol("FAKE", record=False, now=NOW)["row"]
+        self.assertEqual(14, r["best_dte"])
+        self.assertFalse(r["earnings_inside"])
+
     def test_insufficient_history_honest(self):
         sc = FakeSchwab()
         sc.get_price_history = lambda sym, days=260: dated(gbm_bars(60, seed=1))
@@ -164,13 +193,13 @@ class TestStage1(unittest.TestCase):
     def test_gates_and_ranking(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             rows = [
-                {"ticker": "GOOD", "last": 120.0, "market_cap": 5e10,
+                {"symbol": "GOOD", "last": 120.0, "market_cap": 5e10,
                  "avg_volume": 5e6, "rvol_rank": 80, "days_to_earnings": 5, "change": 2.0},
-                {"ticker": "CHEAP", "last": 8.0, "market_cap": 5e10,
+                {"symbol": "CHEAP", "last": 8.0, "market_cap": 5e10,
                  "avg_volume": 5e6, "rvol_rank": 95},
-                {"ticker": "TINY", "last": 50.0, "market_cap": 1e9,
+                {"symbol": "TINY", "last": 50.0, "market_cap": 1e9,
                  "avg_volume": 5e6, "rvol_rank": 95},
-                {"ticker": "QUIET", "last": 90.0, "market_cap": 8e10,
+                {"symbol": "QUIET", "last": 90.0, "market_cap": 8e10,
                  "avg_volume": 3e6, "rvol_rank": 10, "change": 0.1},
             ]
             wire(tmp, board_rows=rows)
@@ -196,19 +225,19 @@ class TestTheFunnelServesBothQuestions(unittest.TestCase):
         # Two names an earnings-hungry funnel loves and a seller cannot use,
         # and three quiet ones a seller can, ranked below them on the proxy.
         return [
-            {"ticker": "ERNA", "last": 100.0, "market_cap": 5e10,
+            {"symbol": "ERNA", "last": 100.0, "market_cap": 5e10,
              "avg_volume": 5e6, "rvol_rank": 70, "days_to_earnings": 3,
              "change": 3.0},
-            {"ticker": "ERNB", "last": 100.0, "market_cap": 5e10,
+            {"symbol": "ERNB", "last": 100.0, "market_cap": 5e10,
              "avg_volume": 5e6, "rvol_rank": 65, "days_to_earnings": 14,
              "change": 2.0},
-            {"ticker": "CALMA", "last": 100.0, "market_cap": 5e10,
+            {"symbol": "CALMA", "last": 100.0, "market_cap": 5e10,
              "avg_volume": 5e6, "rvol_rank": 40, "days_to_earnings": 80,
              "change": 0.2},
-            {"ticker": "CALMB", "last": 100.0, "market_cap": 5e10,
+            {"symbol": "CALMB", "last": 100.0, "market_cap": 5e10,
              "avg_volume": 5e6, "rvol_rank": 30, "days_to_earnings": 90,
              "change": 0.1},
-            {"ticker": "CALMC", "last": 100.0, "market_cap": 5e10,
+            {"symbol": "CALMC", "last": 100.0, "market_cap": 5e10,
              "avg_volume": 5e6, "rvol_rank": 20, "days_to_earnings": 120,
              "change": 0.1},
         ]
@@ -240,7 +269,7 @@ class TestTheFunnelServesBothQuestions(unittest.TestCase):
 
     def test_a_name_with_earnings_inside_never_enters_the_seller_slate(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            rows = [{"ticker": "SOON", "last": 100.0, "market_cap": 5e10,
+            rows = [{"symbol": "SOON", "last": 100.0, "market_cap": 5e10,
                      "avg_volume": 5e6, "rvol_rank": 90,
                      "days_to_earnings": 20, "change": 0.0}]
             wire(tmp, board_rows=rows)
@@ -253,7 +282,7 @@ class TestTheFunnelServesBothQuestions(unittest.TestCase):
         """Missing is not absent. A name whose report date we do not know
         must not be handed to the board as safe to sell."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            rows = [{"ticker": "UNKN", "last": 100.0, "market_cap": 5e10,
+            rows = [{"symbol": "UNKN", "last": 100.0, "market_cap": 5e10,
                      "avg_volume": 5e6, "rvol_rank": 90, "change": 0.0}]
             wire(tmp, board_rows=rows)
             cfg = es._cfg()
@@ -301,7 +330,7 @@ class TestTheFunnelServesBothQuestions(unittest.TestCase):
     def test_the_store_is_not_read_once_per_watchlist_name(self):
         """600 names on the board must not become 600 file opens per scan."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            rows = [{"ticker": f"S{i:03d}", "last": 100.0, "market_cap": 5e10,
+            rows = [{"symbol": f"S{i:03d}", "last": 100.0, "market_cap": 5e10,
                      "avg_volume": 5e6, "rvol_rank": 50 + (i % 40),
                      "days_to_earnings": 90, "change": 0.0}
                     for i in range(600)]

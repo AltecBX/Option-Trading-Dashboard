@@ -102,6 +102,8 @@ ENDPOINTS = {
     "spike": "/api/market/spike",
     # Total options volume by ticker, today.
     "ticker_options_volume": "/api/stock/{ticker}/options-volume",
+    # Implied volatility and its rank, one row a day.
+    "iv_rank": "/api/stock/{ticker}/iv-rank",
     # OHLC candles. `candle_size` 1w returns one row per ISO week whose
     # `date` is that week's Monday, which is the key the hedge fund board
     # already files its readings under. Used by the outcome grader.
@@ -178,6 +180,7 @@ TTL_BY_KEY = {
     "sector_flow": 60,
     "spike": 15,
     "ticker_options_volume": 30,
+    "iv_rank": 900,
     # A 13F cannot change between filings; six hours is already generous.
     "institution_holdings": 6 * 3600,
     "institution_activity": 6 * 3600,
@@ -229,6 +232,9 @@ class UWClient:
     limit awareness. Initialize once via get_client().
     """
 
+    # Past this many answers, drop what has expired, then what expires soonest.
+    _CACHE_MAX = 2000
+
     def __init__(self, api_key: str) -> None:
         self._api_key = api_key
         self._cache: dict[str, tuple[float, Any]] = {}  # key -> (expiry_ts, payload)
@@ -274,19 +280,23 @@ class UWClient:
             out["error"] = str(exc)
         return out
 
-    def flow_alerts(self, ticker: str, *, limit: int = 50,
-                    min_premium: int = 0) -> Optional[list[dict]]:
-        """Recent unusual options trades for a ticker."""
+    def flow_alerts(self, ticker: str, *, limit: int = 50, min_premium: int = 0,
+                    newer_than: str | None = None) -> Optional[list[dict]]:
+        """Recent unusual options trades for a ticker. Without `newer_than`
+        (an ISO date will do) UW answers with the last seven days."""
         params = {
             "ticker_symbol": ticker.upper(),
             "limit": str(limit),
         }
         if min_premium > 0:
             params["min_premium"] = str(min_premium)
+        if newer_than:
+            params["newer_than"] = str(newer_than)
         return self._get("flow_alerts", params)
 
     def market_flow_alerts(self, *, limit: int = 200,
-                           min_premium: int = 50000) -> Optional[list[dict]]:
+                           min_premium: int = 50000,
+                           newer_than: str | None = None) -> Optional[list[dict]]:
         """Market-wide unusual options activity. No ticker filter — returns
         the latest unusual flow alerts across all tickers, sorted by UW's
         own ranking. Used to surface tickers NOT on the user's watchlist
@@ -295,6 +305,8 @@ class UWClient:
         params = {"limit": str(limit)}
         if min_premium > 0:
             params["min_premium"] = str(min_premium)
+        if newer_than:
+            params["newer_than"] = str(newer_than)
         return self._get("flow_alerts", params)
 
     def option_chains(self, ticker: str) -> Optional[dict]:
@@ -318,8 +330,12 @@ class UWClient:
     def spike(self) -> Optional[dict]:
         return self._get("spike", {})
 
-    def ticker_options_volume(self, ticker: str) -> Optional[dict]:
+    def ticker_options_volume(self, ticker: str) -> Optional[list[dict]]:
         return self._get("ticker_options_volume", {"ticker": ticker.upper()})
+
+    def iv_rank(self, ticker: str) -> Optional[list[dict]]:
+        """A year of daily implied `volatility`, oldest first."""
+        return self._get("iv_rank", {"ticker": str(ticker).upper(), "timespan": "1y"})
 
     # ── 13F institutions (Hedge Fund Intelligence) ──
     def institution_holdings(self, name_or_cik: str, date: str | None = None,
@@ -565,6 +581,13 @@ class UWClient:
         data = payload.get(PEEL_KEY.get(key, "data")) if isinstance(payload, dict) else payload
         with self._cache_lock:
             self._cache[cache_key] = (now + ttl, data)
+            # Calls that carry a time make a new key each poll, and nothing
+            # ever took the old ones out (v5.51).
+            if len(self._cache) > self._CACHE_MAX:
+                for k in [k for k, (exp, _) in self._cache.items() if exp <= now]:
+                    del self._cache[k]
+                while len(self._cache) > self._CACHE_MAX:
+                    del self._cache[min(self._cache, key=lambda k: self._cache[k][0])]
         return data
 
     def _read_rate_headers(self, headers: Any, *, status: int | None = None) -> None:

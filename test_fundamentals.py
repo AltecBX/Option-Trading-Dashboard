@@ -20,10 +20,12 @@ Nothing here touches the network.
 
 import os
 import unittest
+from pathlib import Path
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
 import fundamentals as F
+import share_history as SH
 
 
 # ── fixture builders ───────────────────────────────────────────────────────
@@ -50,8 +52,8 @@ def facts(us_gaap=None, dei=None, ifrs=None, name="Test Co", cik=1):
 
 def four_quarters(concept_name, unit, vals, year=2025, filed="2026-02-01"):
     """Four discrete calendar quarters, oldest first."""
-    spans = [("2025-01-01", "2025-03-31"), ("2025-04-01", "2025-06-30"),
-             ("2025-07-01", "2025-09-30"), ("2025-10-01", "2025-12-31")]
+    spans = [(f"{year}-01-01", f"{year}-03-31"), (f"{year}-04-01", f"{year}-06-30"),
+             (f"{year}-07-01", f"{year}-09-30"), (f"{year}-10-01", f"{year}-12-31")]
     rows = [fact(s, e, v, filed=filed) for (s, e), v in zip(spans, vals)]
     return {concept_name: concept(unit, rows)}
 
@@ -119,6 +121,19 @@ class TestLatestFiled(unittest.TestCase):
         e = concept("USD", [{"end": "2025-03-31", "val": 5.0, "filed": "x"},
                             fact("2025-01-01", "2025-03-31", None)])
         self.assertEqual(F.latest_filed(e, "USD"), [])
+
+
+class TestProxyStatements(unittest.TestCase):
+    def test_a_proxys_pay_table_never_restates_the_year(self):
+        # v5.51: Arista's proxy of April 2026 (and Schwab's) gives the year's
+        # net income in millions with no scale; being the newest, it won.
+        rows = [fact("2025-01-01", "2025-03-31", 0.8e9), fact("2025-01-01", "2025-06-30", 1.7e9),
+                fact("2025-01-01", "2025-09-30", 2.6e9, filed="2025-11-05"),
+                fact("2025-01-01", "2025-12-31", 3.6e9, form="10-K", filed="2026-02-17"),
+                fact("2025-01-01", "2025-12-31", 3600.0, form="DEF 14A", filed="2026-04-16")]
+        f = facts(us_gaap={"NetIncomeLoss": concept("USD", rows)})
+        self.assertAlmostEqual(3.6e9, F.metric(f, "net_income")["value"])
+        self.assertAlmostEqual(1.0e9, F.quarterly(f, "net_income")[-1]["val"])
 
 
 class TestDiscreteQuarters(unittest.TestCase):
@@ -534,43 +549,149 @@ class TestNetDebt(unittest.TestCase):
         self.assertIn("cannot be told apart", nd["reason"])
 
 
-class TestBalanceHistory(unittest.TestCase):
+QUARTERS = ["2024-12-31", "2025-03-31", "2025-06-30", "2025-09-30",
+            "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
+
+
+def sheets(cash=10.0, **tags):
+    """Eight quarterly balance sheets. A number is on every one of them, a
+    dict only on the dates it names."""
+    tags = {"Assets": 1000.0, "CashAndCashEquivalentsAtCarryingValue": cash, **tags}
+    return facts(us_gaap={t: concept("USD", [
+        instant_fact(q, float(v[q] if isinstance(v, dict) else v), filed=q)
+        for q in QUARTERS if not isinstance(v, dict) or q in v])
+        for t, v in tags.items() if v is not None})
+
+
+class TestDebtOnOneBalanceSheet(unittest.TestCase):
+    """v5.51: net debt is read off one balance sheet at a time. It used to
+    add up each concept's own latest value, whatever its date: Oracle, with
+    $135 billion of debt, came out with $25 billion of net cash."""
+
+    LAST = QUARTERS[-1]
+    OLD = QUARTERS[1]
+
+    def test_a_filer_that_moved_its_debt_to_another_concept(self):
+        # Oracle: LongTermDebt ends at zero in 2022.
+        nd = F.net_debt(sheets(cash=34.0, LongTermDebt={self.OLD: 0.0},
+                               LongTermNotesAndLoans=125.0, NotesPayableCurrent=10.0))
+        self.assertAlmostEqual(101.0, nd["value"])
+        self.assertEqual("LongTermNotesAndLoans", nd["components"]["long_term_debt"]["concept"])
+
+    def test_securities_the_filer_no_longer_reports_are_not_cash(self):
+        # NVIDIA: MarketableSecuritiesCurrent 49.1 in October 2025, then
+        # DebtSecuritiesCurrent. Coca-Cola's last were in 2020.
+        moved = F.net_debt(sheets(LongTermDebtNoncurrent=30.0, DebtSecuritiesCurrent=24.0,
+                                  MarketableSecuritiesCurrent={self.OLD: 49.0}))
+        self.assertAlmostEqual(30.0 - 10.0 - 24.0, moved["value"])
+        gone = F.net_debt(sheets(LongTermDebtNoncurrent=30.0, ShortTermInvestments={self.OLD: 5.0}))
+        self.assertAlmostEqual(20.0, gone["value"])
+
+    def test_short_term_borrowings_beside_current_maturities(self):
+        # Walmart: 3.2 of maturities and 12.3 of commercial paper.
+        paper = {q: v for q, v in zip(QUARTERS, (1, 4, 6, 8, 2, 7, 9, 12.3))}
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent=42.0, LongTermDebtCurrent=3.2,
+                               ShortTermBorrowings=paper))
+        self.assertAlmostEqual(42.0 + 3.2 + 12.3, nd["debt"])
+        # Apple: the paper under its own name.
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent=68.0, LongTermDebtCurrent=10.0,
+                               CommercialPaper=2.0))
+        self.assertAlmostEqual(80.0, nd["debt"])
+
+    def test_short_term_borrowings_that_hold_the_maturities(self):
+        # IBM: 7.013 is all its short-term debt, 7.009 the maturities in it.
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent=57.0, ShortTermBorrowings=7.013,
+                               LongTermDebtAndCapitalLeaseObligationsCurrent=7.009))
+        self.assertAlmostEqual(64.013, nd["debt"])
+
+    def test_the_total_outranks_the_part(self):
+        # Cisco: 2.0 of maturities inside 10.4 of short-term debt.
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent=19.4, LongTermDebtCurrent=2.0, DebtCurrent=10.4))
+        self.assertAlmostEqual(29.8, nd["debt"])
+
+    def test_a_total_that_includes_maturities_is_not_added_to_them(self):
+        # Boeing: 45.6 is its whole long-term debt, 4.6 of it due this year.
+        nd = F.net_debt(sheets(LongTermDebt=45.6, LongTermDebtAndCapitalLeaseObligations=41.4,
+                               DebtCurrent=4.6))
+        self.assertAlmostEqual(46.0, nd["debt"])
+        # Equinix: the maturities are only in the year-end note.
+        year_ends = {QUARTERS[0]: 1.2, QUARTERS[4]: 1.3}
+        f = sheets(LongTermDebt=22.8, LongTermDebtCurrent=year_ends)
+        self.assertAlmostEqual(22.8, F.net_debt(f)["debt"])
+        at_year_end = F.sheet_on(F.balance_sheets(f), QUARTERS[4])
+        self.assertAlmostEqual(22.8, at_year_end["debt"])
+        self.assertAlmostEqual(1.3, at_year_end["short"])
+
+    def test_long_term_debt_used_as_the_noncurrent_line(self):
+        # Tesla: 7.96 and, beside it on every balance sheet, 1.31 current.
+        nd = F.net_debt(sheets(LongTermDebt=7.96, DebtCurrent=1.31))
+        self.assertAlmostEqual(9.27, nd["debt"])
+
+    def test_a_year_end_note_does_not_replace_the_balance_sheet_line(self):
+        # Chevron: 0.98 on the balance sheet, 10.9 in the note before 9.9 was
+        # reclassified as long-term.
+        f = sheets(LongTermDebtNoncurrent=39.8, ShortTermBorrowings=0.98,
+                   DebtCurrent={QUARTERS[0]: 12.7, QUARTERS[4]: 10.9},
+                   LongTermDebtCurrent={QUARTERS[0]: 4.0, QUARTERS[4]: 2.3})
+        self.assertAlmostEqual(0.98, F.sheet_on(F.balance_sheets(f), QUARTERS[4])["short"])
+
+    def test_borrowings_that_cannot_be_told_are_na_not_old(self):
+        for why, tags in {
+            "Deere: long-term debt last tagged in 2022": dict(
+                LongTermDebtNoncurrent={self.OLD: 32.0}, DebtCurrent=15.0),
+            "CoreWeave: last tagged two quarters ago": dict(
+                LongTermDebtNoncurrent={q: 17.0 for q in QUARTERS[:-2]}),
+            "DraftKings: the convertibles are not all of it": dict(
+                ConvertibleLongTermNotesPayable=0.9, DebtInstrumentCarryingAmount=2.2),
+            "Super Micro: 4.7 of convertibles, 4.0 of loans": dict(
+                ConvertibleLongTermNotesPayable=4.7, DebtLongtermAndShorttermCombinedAmount=4.0),
+            "a term loan, and nothing else": dict(LoansPayable=3.0),
+        }.items():
+            nd = F.net_debt(sheets(**tags))
+            self.assertIsNone(nd["value"], why)
+            self.assertTrue(nd["debt_unknown"], why)
+            self.assertIn(self.LAST, nd["reason"])
+
+    def test_convertible_notes_that_are_all_the_debt(self):
+        # Plug Power, Datadog, Cloudflare.
+        nd = F.net_debt(sheets(ConvertibleLongTermNotesPayable=0.47, LongTermDebt={self.OLD: 0.004}))
+        self.assertAlmostEqual(0.47, nd["debt"])
+
+    def test_debt_last_reported_as_zero_is_none(self):
+        # Palantir: repaid in 2021, reported as zero, and none since.
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent={self.OLD: 0.0}))
+        self.assertAlmostEqual(-10.0, nd["value"])
+
+    def test_cash_is_from_the_same_sheet_or_it_is_na(self):
+        # SLB's CashAndCashEquivalents ends in 2015; `Cash` goes on.
+        nd = F.net_debt(sheets(cash={self.OLD: 3.2}, Cash=2.6, LongTermDebtNoncurrent=11.0))
+        self.assertAlmostEqual(8.4, nd["value"])
+        nd = F.net_debt(sheets(cash={self.OLD: 3.2}, LongTermDebtNoncurrent=11.0))
+        self.assertIsNone(nd["value"])
+        self.assertTrue(nd["debt_unknown"])
+
+
+class TestBalanceSheetOfTheDay(unittest.TestCase):
     """v5.49: a past day gets the balance sheet the company had then."""
 
-    def _f(self):
-        return facts(us_gaap={
-            "LongTermDebtNoncurrent": concept("USD", [instant_fact("2025-06-30", 100.0),
-                                                      instant_fact("2025-09-30", 140.0),
-                                                      instant_fact("2025-12-31", 150.0)]),
-            "LongTermDebtCurrent": concept("USD", [instant_fact("2025-06-30", 10.0),
-                                                   instant_fact("2025-12-31", 30.0)]),
-            "CashAndCashEquivalentsAtCarryingValue": concept("USD", [instant_fact("2025-12-31", 60.0)])})
+    def setUp(self):
+        self.rows = F.balance_sheets(sheets(
+            LongTermDebtNoncurrent={q: 100.0 + i for i, q in enumerate(QUARTERS)},
+            ShortTermBorrowings={QUARTERS[0]: 5.0, QUARTERS[1]: 5.0}))
 
-    def test_each_metric_through_the_concept_every_reader_uses(self):
-        h = F.balance_history(self._f(), ("long_term_debt", "short_term_debt", "short_investments"))
-        self.assertEqual([r["end"] for r in h["long_term_debt"]], ["2025-06-30", "2025-09-30", "2025-12-31"])
-        self.assertEqual(h["short_investments"], [], "not tagged: an empty series, not an error")
+    def test_a_day_takes_the_last_one_dated_on_or_before_it(self):
+        self.assertEqual(102.0, F.sheet_on(self.rows, "2025-08-15")["long"])
+        self.assertEqual(103.0, F.sheet_on(self.rows, "2025-09-30")["long"], "on its own day")
+        self.assertIsNone(F.sheet_on(self.rows, "2024-12-30"), "nothing before the first")
 
-    def test_a_day_takes_the_last_value_dated_on_or_before_it(self):
-        h = F.balance_history(self._f(), ("long_term_debt", "short_term_debt"))
-        on = F.balance_on(h, "2025-11-15")
-        self.assertEqual(140.0, on["long_term_debt"]["val"])
-        self.assertEqual(10.0, on["short_term_debt"]["val"], "the last one reported, from June")
-        self.assertEqual(150.0, F.balance_on(h, "2025-12-31")["long_term_debt"]["val"], "on its own day")
-        self.assertIsNone(F.balance_on(h, "2025-06-29")["long_term_debt"], "nothing before the first")
+    def test_borrowings_repaid_since_are_gone(self):
+        self.assertEqual(5.0, F.sheet_on(self.rows, "2025-06-29")["short"])
+        self.assertEqual(0.0, F.sheet_on(self.rows, "2025-07-01")["short"])
 
-    def test_a_value_too_old_stands_for_nothing(self):
-        h = F.balance_history(self._f(), ("long_term_debt",))
-        self.assertIsNotNone(F.balance_on(h, "2026-07-19")["long_term_debt"])
-        self.assertIsNone(F.balance_on(h, "2026-07-20")["long_term_debt"],
+    def test_a_sheet_too_old_stands_for_nothing(self):
+        self.assertIsNotNone(F.sheet_on(self.rows, "2027-04-18"))
+        self.assertIsNone(F.sheet_on(self.rows, "2027-04-19"),
                           f"over {F.HISTORY_MAX_AGE_DAYS} days old: a missed filing is a gap, not a guess")
-
-    def test_a_concept_the_filer_stopped_tagging_is_stale(self):
-        # Plug Power: its debt tags stop in 2024 while its balance sheets go on.
-        h = F.balance_history(self._f(), ("long_term_debt", "short_term_debt", "cash"))
-        self.assertEqual([], F.stale_metrics(h, "2026-03-31"))
-        self.assertEqual(["long_term_debt", "short_term_debt", "cash"], F.stale_metrics(h, "2026-09-30"))
-        self.assertEqual([], F.stale_metrics(h, "2028-06-30"), "nothing reported for two years: absent, not stale")
 
 
 class TestPointInTimeSeries(unittest.TestCase):
@@ -781,6 +902,128 @@ class TestBasisBreaks(unittest.TestCase):
 
 # ── Phase 4 ─────────────────────────────────────────────────────────────────
 
+class TestSplitsNotInTheFilings(unittest.TestCase):
+    """v5.51. A filing is on the share basis of the day it was filed. After
+    Netflix's ten-for-one of 2025-11-17 the app showed a P/E of 3.9 and a
+    $40B company until the January report; Amphenol and Monster (split in
+    August and September 2026) had two bases added into one year."""
+
+    ENDS = [("2024-10-01", "2024-12-31"), ("2025-01-01", "2025-03-31"),
+            ("2025-04-01", "2025-06-30"), ("2025-07-01", "2025-09-30")]
+    FILED = ["2025-01-25", "2025-04-20", "2025-07-20", "2025-10-21"]
+
+    def setUp(self):
+        self.saved = (F.company_facts, SH._SPLITS_FN)
+        F._SPLITS_OK.clear()
+        F._TODAY_MEM.clear()
+        self.splits = [("2025-11-17", 10.0)]
+        SH._SPLITS_FN = lambda s: self.splits
+        self.raw = self.netflix()
+        F.company_facts = lambda s, *a, **k: self.raw
+
+    def tearDown(self):
+        F.company_facts, SH._SPLITS_FN = self.saved
+        F._SPLITS_OK.clear()
+        F._TODAY_MEM.clear()
+
+    def rows(self, vals):
+        return [fact(a, b, v, filed=f) for (a, b), f, v in zip(self.ENDS, self.FILED, vals)]
+
+    def netflix(self, covers=None, extra=None):
+        return facts(us_gaap={
+            "EarningsPerShareDiluted": concept("USD/shares", self.rows([4.0, 6.0, 7.0, 7.0])),
+            "CommonStockDividendsPerShareDeclared": concept("USD/shares", self.rows([1.0] * 4)),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": concept("shares", self.rows([430e6] * 4)),
+            "Revenues": concept("USD", self.rows([10e9] * 4)), **(extra or {})},
+            dei={"EntityCommonStockSharesOutstanding": concept("shares", covers or [
+                {"end": f, "val": 425e6, "filed": f} for f in self.FILED])})
+
+    def test_a_split_after_the_last_report(self):
+        f = F.facts_today("NFLX")
+        self.assertAlmostEqual(2.40, F.metric(f, "eps")["value"])
+        self.assertAlmostEqual(0.40, F.metric(f, "dividends_per_share")["value"])
+        self.assertAlmostEqual(4.30e9, F.metric(f, "diluted_shares")["value"])
+        self.assertAlmostEqual(4.25e9, F.shares_outstanding(f)["value"])
+        self.assertAlmostEqual(4.30e9, F.pit_series(f, "diluted_shares")[-1]["value"])
+        self.assertAlmostEqual(2.40, F.ttm_series(f, "eps")[-1]["value"])
+        self.assertAlmostEqual(40e9, F.metric(f, "revenue")["value"], msg="dollars never move")
+        self.assertAlmostEqual(24.0, F.metric(self.raw, "eps")["value"], msg="the raw facts are share_history's")
+
+    def test_the_whole_snapshot_reads_it(self):
+        out = F.fundamentals("NFLX")
+        self.assertAlmostEqual(2.40, out["metrics"]["eps"]["value"])
+        self.assertAlmostEqual(4.25e9, out["shares_outstanding"]["value"])
+
+    def test_the_annual_report_after_the_split(self):
+        # The year on the new basis, less nine months still on the old one,
+        # made the fourth quarter a loss of $17 a share.
+        year = fact("2025-01-01", "2025-12-31", 2.8, form="10-K", filed="2026-01-23", fp="FY")
+        nine = fact("2025-01-01", "2025-09-30", 20.0, filed="2025-10-21")
+        half = fact("2025-01-01", "2025-06-30", 13.0, filed="2025-07-20")
+        self.raw = self.netflix(extra={"EarningsPerShareDiluted": concept(
+            "USD/shares", self.rows([4.0, 6.0, 7.0, 7.0]) + [half, nine, year])})
+        f = F.facts_today("NFLX")
+        self.assertAlmostEqual(2.8, F.metric(f, "eps")["value"])
+        self.assertAlmostEqual(0.8, F.quarterly(f, "eps")[-1]["val"])
+
+    def test_a_report_already_on_the_new_shares_is_left_alone(self):
+        # Filed two days before the ex-date and stated after the split.
+        late = [{"end": f, "val": 425e6, "filed": f} for f in self.FILED[:3]]
+        self.FILED = self.FILED[:3] + ["2025-11-15"]
+        self.raw = self.netflix(covers=late + [{"end": "2025-11-14", "val": 4.24e9, "filed": "2025-11-15"}])
+        f = F.facts_today("NFLX")
+        self.assertAlmostEqual(4.24e9, F.shares_outstanding(f)["value"])
+        self.assertAlmostEqual(7.0, F.quarterly(f, "eps")[-1]["val"])
+        self.assertAlmostEqual(0.7, F.quarterly(f, "eps")[-2]["val"])
+
+    def test_a_split_still_to_come_waits(self):
+        self.splits = [("2999-01-04", 10.0)]
+        self.assertAlmostEqual(24.0, F.metric(F.facts_today("NFLX"), "eps")["value"])
+
+    def test_a_spin_off_is_not_a_split(self):
+        self.splits = [("2025-11-17", 1.281)]
+        f = F.facts_today("GE")
+        self.assertAlmostEqual(24.0, F.metric(f, "eps")["value"])
+        self.assertAlmostEqual(425e6, F.shares_outstanding(f)["value"])
+
+    def test_a_split_hidden_in_a_spin_offs_ratio_is_measured(self):
+        # Honeywell, 2026-06-29: one for two and a spin-off, listed as 0.9535.
+        self.splits = [("2025-11-17", 0.9535)]
+        name = "WeightedAverageNumberOfDilutedSharesOutstanding"
+        again = [fact("2024-10-01", "2024-12-31", 215e6, filed="2026-01-25"),
+                 fact("2025-01-01", "2025-03-31", 215e6, filed="2026-01-25")]
+        self.raw = self.netflix(extra={name: concept("shares", self.rows([430e6] * 4) + again)})
+        f = F.facts_today("HON")
+        self.assertAlmostEqual(48.0, F.metric(f, "eps")["value"])
+        self.assertAlmostEqual(215e6, F.metric(f, "diluted_shares")["value"])
+
+    def test_a_count_filed_in_millions(self):
+        # McDonald's: "708.3" beside a cover page of 708 million.
+        self.splits = []
+        name = "WeightedAverageNumberOfDilutedSharesOutstanding"
+        self.raw = self.netflix(extra={name: concept("shares", self.rows([430e6, 430.0, 430.0, 430.0]))})
+        got = [p["value"] for p in F.pit_series(F.facts_today("MCD"), "diluted_shares")]
+        self.assertEqual([430e6] * 4, got)
+
+    def test_a_split_list_that_cannot_be_read(self):
+        def down(_s):
+            raise OSError("split history unavailable")
+        SH._SPLITS_FN = down
+        out = F.shares_outstanding(F.facts_today("NFLX"))
+        self.assertIn("split history could not be read", out["basis"])
+        SH._SPLITS_FN = lambda s: self.splits
+        F.facts_today("NFLX")
+        SH._SPLITS_FN = down
+        out = F.shares_outstanding(F.facts_today("NFLX"))
+        self.assertAlmostEqual(4.25e9, out["value"], msg="the last list that was read still holds")
+        self.assertNotIn("could not be read", out["basis"])
+
+    def test_nothing_beside_a_price_reads_the_unadjusted_facts(self):
+        for name in ("invest_scan.py", "peers.py"):
+            src = (Path(F.__file__).parent / name).read_text()
+            self.assertNotIn(".company_facts(", src, name)
+
+
 class TestAbandonedCoverPageShareCount(unittest.TestCase):
     """Simon Property Group's newest cover-page share count is dated 2009
     against a 2026 income statement. Taking it at face value understated its
@@ -833,6 +1076,126 @@ class TestAbandonedCoverPageShareCount(unittest.TestCase):
                        concept("shares", [{"end": "2026-01-31", "val": 283.0,
                                            "filed": "2026-02-05"}])})
         self.assertEqual(F.shares_outstanding(f)["value"], 283.0)
+
+
+class TestNothingOldAsCurrent(unittest.TestCase):
+    """v5.51: a figure the filer stopped reporting is N/A, never its last
+    value. KLA's operating income was still March 2015's, and Berkshire's
+    share count was 1.6 million Class A shares of 2014."""
+
+    OLD = four_quarters("OperatingIncomeLoss", "USD", [100.0] * 4, year=2014, filed="2015-02-01")
+    NOW = four_quarters("NetIncomeLoss", "USD", [50.0] * 4)
+
+    def test_a_figure_last_tagged_years_ago(self):
+        got = F.metric(facts(us_gaap={**self.OLD, **self.NOW}), "operating_income")
+        self.assertIsNone(got["value"])
+        self.assertIn("2014-12-31", got["reason"])
+        self.assertIn("2025-12-31", got["reason"])
+
+    def test_a_balance_last_tagged_years_ago(self):
+        # Wells Fargo's loans under these tags stop in June 2022.
+        assets = {"Assets": concept("USD", [instant_fact("2025-12-31", 900.0)])}
+        loans = {F.INSTANT_CONCEPTS["loans"][0]: concept("USD", [instant_fact("2022-06-30", 500.0)])}
+        f = facts(us_gaap={**assets, **loans})
+        self.assertIsNone(F.instant(f, "loans")["value"])
+        self.assertIsNone(F.instant_pick(f, "loans"))
+        self.assertEqual(500.0, F.instant(f, "loans", as_of="2022-12-31")["value"])
+
+    def test_it_was_current_then(self):
+        f = facts(us_gaap={**self.OLD, **self.NOW})
+        self.assertEqual(400.0, F.metric(f, "operating_income", as_of="2015-03-01")["value"])
+        self.assertIsNone(F.metric(f, "operating_income", as_of="2024-12-31")["value"],
+                          "nor is it last year's, for a growth rate")
+
+    def test_a_date_far_in_the_future_is_not_the_newest_report(self):
+        f = facts(us_gaap={**self.NOW, "Debt": concept("USD", [instant_fact("2199-12-31", 1.0)])})
+        self.assertEqual("2025-12-31", F._newest_period(f))
+
+    def test_the_newest_quarters_count_not_last_years(self):
+        # Strategy: 278 million over 2025, 428 million by the third quarter.
+        name = "WeightedAverageNumberOfDilutedSharesOutstanding"
+        rows = [fact("2025-01-01", "2025-12-31", 278e6, form="10-K", filed="2026-02-20"),
+                fact("2026-07-01", "2026-09-30", 428e6, filed="2026-11-02")]
+        out = F.shares_outstanding(facts(us_gaap={name: concept("shares", rows)}))
+        self.assertEqual(428e6, out["value"])
+        self.assertIn("quarter to 2026-09-30", out["basis"])
+        self.assertIn("per share class", out["basis"])
+
+    def berkshire(self):
+        name = "WeightedAverageNumberOfSharesOutstandingBasic"
+        rows = [fact("2014-01-01", "2014-12-31", 1643456.0, form="10-K", filed="2015-02-27")]
+        return facts(us_gaap={name: concept("shares", rows), **self.NOW})
+
+    def test_a_count_from_2014_is_no_count(self):
+        out = F.shares_outstanding(self.berkshire())
+        self.assertIsNone(out["value"])
+        self.assertIn("No current share count", out["reason"])
+
+    def test_classes_weighed_off_the_cover_page(self):
+        saved = SH.get
+        hist = {"ok": True, "status": "ok", "latest": {"as_of": "2026-02-10", "shares": 2.157e9, "filed": "2026-02-24"}}
+        SH.get = lambda s, wait=3.0: hist
+        try:
+            out = F.shares_outstanding(self.berkshire(), "BRK-B")
+            self.assertEqual(2.157e9, out["value"])
+            self.assertEqual("2026-02-10", out["as_of"])
+            self.assertIsNone(F.shares_outstanding(self.berkshire(), "V")["value"],
+                              "no ratio on file for its classes: not added up one for one")
+            hist = {"ok": True, "status": "building"}
+            self.assertIn("ask again", F.shares_outstanding(self.berkshire(), "BRK-B")["reason"])
+        finally:
+            SH.get = saved
+
+
+class TestReportsSecsDataLacks(unittest.TestCase):
+    """v5.51: in December 2026 Company Facts held none of Citigroup's three
+    10-Qs of the year, and the app rated the bank on December 2025."""
+
+    def setUp(self):
+        self.saved = (F._sec, F.company_facts)
+        rows = [dict(fact("2025-01-01", "2025-12-31", 14e9, form="10-K", filed="2026-02-20"), accn="A-10K")]
+        self.facts = facts(us_gaap={"NetIncomeLoss": concept("USD", rows), **four_quarters(
+            "EarningsPerShareDiluted", "USD/shares", [1.5] * 4)})
+        F.company_facts = lambda s, *a, **k: self.facts
+        self.list = [{"form": "8-K", "date": "2026-10-14", "accession": "X"},
+                     {"form": "10-K", "date": "2026-02-20", "accession": "A-10K"}]
+        outer = self
+
+        class Sec:
+            def __getattr__(self, name):
+                return getattr(outer.saved[0], name)
+
+            def filings(self, _s):
+                return outer.list
+        F._sec = Sec()
+
+    def tearDown(self):
+        F._sec, F.company_facts = self.saved
+
+    def test_nothing_missing(self):
+        out = F.fundamentals("C")
+        self.assertTrue(out["ok"])
+        self.assertEqual("", out["reports_note"])
+
+    def test_one_missing_is_said(self):
+        self.list.insert(0, {"form": "10-Q", "date": "2026-05-07", "accession": "Q1"})
+        out = F.fundamentals("C")
+        self.assertTrue(out["ok"])
+        self.assertIn("filed 2026-02-20", out["reports_note"])
+        self.assertIn("10-Q filed 2026-05-07 is not in it", out["reports_note"])
+
+    def test_two_missing_is_no_answer(self):
+        self.list[:0] = [{"form": "10-Q", "date": "2026-08-06", "accession": "Q2"},
+                         {"form": "10-Q", "date": "2026-05-07", "accession": "Q1"}]
+        out = F.fundamentals("C")
+        self.assertFalse(out["ok"])
+        self.assertIn("The 2 filed since, the newest a 10-Q on 2026-08-06", out["reason"])
+        self.assertIsNone(out["metrics"]["eps"]["value"])
+
+    def test_todays_report_is_given_time(self):
+        today = F.date.today().isoformat()
+        self.list.insert(0, {"form": "10-Q", "date": today, "accession": "Q9"})
+        self.assertEqual("", F.fundamentals("C")["reports_note"])
 
 
 class TestConceptScopeVersusCoverage(unittest.TestCase):
@@ -967,7 +1330,7 @@ class TestStrictInstantPriority(unittest.TestCase):
             **_instants("ShortTermBorrowings", [100.0] * 4),
             **_instants("OtherShortTermBorrowings", [3.0] * 4),
         })
-        self.assertEqual(F.instant(f, "short_term_debt")["value"], 100.0)
+        self.assertEqual(F.balance_sheets(f)[-1]["short"], 100.0)
 
     def test_synonym_metrics_still_break_ties_on_coverage(self):
         f = facts(us_gaap={

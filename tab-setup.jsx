@@ -634,7 +634,7 @@ function SuReportCard({ apiFetch, nonce }) {
     })();
     return () => { cancelled = true; };
   }, [apiFetch, nonce]);
-  if (!rc || !rc.recorded) return null;
+  if (!rc || (!rc.recorded && !rc.error)) return null;
   const money = (v) => `${v >= 0 ? "+" : "−"}$${Math.abs(Math.round(v)).toLocaleString()}`;
   return (
     <div className="su-rc" title={SU_TIP.report_card}>

@@ -372,7 +372,7 @@ ok("on a phone the day-of-week grid and the chain legend fit a small screen",
    && /\.oc-legend \{ flex-wrap: wrap;/.test(css));
 
 ok("the Friday head card says which Friday and whether today is the day",
-   /function FridayCard/.test(cards) && /const zeroDte = isFriday && !afterClose;/.test(cards)
+   /function FridayCard/.test(cards) && /const zeroDte = daysOut === 0 && et\.mins < CLOSE;/.test(cards)
    && /FridayCard: _memo\(FridayCard\)/.test(cards));
 
 // ── v5.29: the Live Scanner ────────────────────────────────────────────────
@@ -531,7 +531,9 @@ ok("a symbol with no payload yet gets an empty placeholder, not another's data",
         .test(app.slice(app.indexOf("const dataset = useMemo"),
                         app.indexOf("const dataPending"))));
 ok("the panels are not even built while that is true — JSX children are eager",
-   /\{dataPending \? \(/.test(app) && /\) : \(\(\) => \(<React\.Fragment>/.test(app));
+   app.split("{!dataPending && (() => (<React.Fragment>").length === 3
+   && app.split("</React.Fragment>))()}").length === 3
+   && /dataPending && STOCK_TABS\.has\(activeTab\) && \(/.test(app));
 ok("the sidebar's identity and price are gated on it too",
    /\{loadError \|\| dataPending/.test(app));
 ok("a failed fetch says so in the same place instead of drawing empty panels",
@@ -1259,6 +1261,19 @@ ok("the weekend-gap tile stands down when the baseline cannot produce one",
 ok("the range trend refuses to split a window too short to split",
    /if \(n >= 8\) \{/.test(read("charts.jsx"))
    && /needs 8 weeks, have \$\{n\}/.test(read("charts.jsx")));
+
+// A misspelled colour is no colour at all: the browser drops the rule and says
+// nothing. Until v5.51 the text on every green button asked for --accentText,
+// which does not exist, and came out near-black on green.
+{
+  const jsx = fs.readdirSync(__dirname).filter(f => f.endsWith(".jsx")).map(read).join("\n");
+  const all = css + jsx + read("index.html");
+  const known = new Set([...all.matchAll(/(--[\w-]+)\s*["']?\s*:/g)].map(m => m[1]));
+  for (const m of all.matchAll(/setProperty\(\s*["'](--[\w-]+)/g)) known.add(m[1]);
+  const lost = [...new Set([...(css.replace(/\/\*[\s\S]*?\*\//g, "") + jsx)
+    .matchAll(/var\((--[\w-]+)/g)].map(m => m[1]))].filter(v => !known.has(v));
+  ok(`every colour, font and size a style asks for exists (${lost.join(", ") || "all do"})`, lost.length === 0);
+}
 
 console.log(`\n${passed}/${passed + failed} passed`
   + (failed ? ` — FAILED: ${fails.join(", ")}` : ""));

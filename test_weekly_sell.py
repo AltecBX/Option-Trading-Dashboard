@@ -508,5 +508,121 @@ class WholePlan(unittest.TestCase):
         walk(p)
 
 
+class NoBidNoSale(unittest.TestCase):
+    """v5.51: a strike nobody bids for was priced at its ask, and could win.
+
+    Raw quote on an 88 put: bid 0.00, ask 0.05, last trade 0.60. The panel
+    said to sell it for 0.32."""
+    OPEN = datetime(2026, 12, 28, 10, 30)          # Monday, market open
+    SHUT = datetime(2026, 12, 26, 12, 0)           # Saturday
+    EXP = date(2026, 12, 31)
+    setUp = WholePlan.setUp                        # the same stock and chain
+
+    def plan(self, **kw):
+        kw.setdefault("now", self.OPEN)
+        return WholePlan.plan(self, **{"expiration": self.EXP, **kw})
+
+    def last_only(self, rows):
+        """What load_option_chain sends for a strike with no quote at all."""
+        return [dict(o, bid=o["last"] * 0.97, ask=o["last"] * 1.03, quote_est=True) for o in rows]
+
+    def test_an_ask_with_no_bid_is_never_the_credit(self):
+        self.assertIsNone(ws._mid({"bid": 0, "ask": 1.60, "last": 0.60}))
+        self.assertAlmostEqual(1.0, ws._mid({"bid": 0.9, "ask": 1.1, "last": 5}))
+        puts = [dict(o, bid=0.0, ask=1.60, last=0.60) if o["strike"] == 88 else o for o in self.puts]
+        p = self.plan(puts=puts)
+        self.assertNotEqual(88, p["put"]["pick"]["strike"])
+        row = next(r for r in p["put"]["all"] if r["strike"] == 88)
+        self.assertIn("no bid", row["gate"])
+        self.assertIsNone(row["credit"], "no bid means no credit, not the ask")
+
+    def test_a_chain_with_no_bids_is_not_a_trade(self):
+        # The chain Jerry sent: bid 0 / ask 4.90 on every put.
+        p = self.plan(puts=[dict(o, bid=0.0, ask=4.90) for o in self.puts])
+        self.assertIsNone(p["put"]["pick"])
+        self.assertIn("no bid", p["put"]["note"])
+        self.assertEqual("call", p["verdict"]["side"])
+
+    def test_a_crossed_quote_is_refused(self):
+        self.assertIn("broken", ws.quote_fault({"bid": 1.0, "ask": 0.5}))
+        self.assertIn("broken", ws.quote_fault({"bid": 1.0, "ask": 0}))
+        self.assertIsNone(ws.quote_fault({"bid": 1.0, "ask": 1.0}))
+
+    def test_a_last_trade_is_not_a_quote_while_the_market_is_open(self):
+        p = self.plan(puts=self.last_only(self.puts), calls=self.last_only(self.calls))
+        self.assertFalse(p["ok"])
+        self.assertIn("no live quote", p["note"])
+        self.assertEqual("none", p["quotes"])
+
+    def test_the_weekend_view_answers_on_last_trades_and_says_so(self):
+        p = self.plan(puts=self.last_only(self.puts), calls=self.last_only(self.calls), now=self.SHUT)
+        pk = p["put"]["pick"]
+        self.assertIsNotNone(pk)
+        self.assertEqual("last_trade", p["quotes"])
+        self.assertIn("Not live quotes", p["quote_note"])
+        self.assertTrue(pk["quote_est"])
+        self.assertAlmostEqual(next(o["last"] for o in self.puts if o["strike"] == pk["strike"]), pk["credit"])
+        # The 6% spread the loader draws round a last trade is not a spread.
+        self.assertIsNone(pk["bid"])
+        self.assertIsNone(pk["ask"])
+        self.assertIsNone(pk["spread_pct"])
+        self.assertEqual("—", pk["liq_grade"])
+        self.assertIn("not a live quote", " ".join(pk["why"]))
+
+    def test_one_dead_strike_among_real_closing_quotes_is_still_refused(self):
+        puts = [self.last_only([o])[0] if o["strike"] == 91 else o for o in self.puts]
+        p = self.plan(puts=puts, now=self.SHUT)
+        self.assertEqual("live", p["quotes"])
+        self.assertNotIn("quote_note", p)
+        self.assertIn("no live quote", next(r for r in p["put"]["all"] if r["strike"] == 91)["gate"])
+
+    def test_the_clock_is_new_yorks_not_the_servers(self):
+        from unittest import mock
+        with mock.patch.object(ws, "_now_et", return_value=self.OPEN) as clock:
+            p = self.plan(now=None)
+        clock.assert_called()
+        self.assertEqual(4, p["sessions"])
+        self.assertAlmostEqual(3.23, p["dte_cal"], places=2)
+
+
+class TheMarketsBandUsesItsOwnClock(unittest.TestCase):
+    """v5.51: implied volatility is per calendar year. Scaled by sessions, the
+    market's side of the sell zone was up to twice as wide as what the options
+    charged for."""
+    setUp = WholePlan.setUp
+
+    def plan(self, now, exp, **kw):
+        return WholePlan.plan(self, now=now, expiration=exp, **kw)
+
+    def test_the_band_is_what_the_options_price(self):
+        fri = date(2027, 1, 8)
+        for now in (datetime(2027, 1, 4, 9, 30), datetime(2027, 1, 7, 9, 30), datetime(2027, 1, 7, 15, 0),
+                    datetime(2027, 1, 8, 12, 0)):
+            p = self.plan(now, fri)
+            T = (datetime(2027, 1, 8, 16) - now).total_seconds() / 86400 / 365
+            want = ws.implied_band(0.29 * math.sqrt(T), ws.MAX_ITM, touch=False)
+            for side in ("low", "high"):
+                self.assertAlmostEqual(want[side] * 100, p["band"]["implied"][side], places=6, msg=str(now))
+
+    def test_after_the_bell_today_is_not_a_session(self):
+        tue, fri = date(2027, 1, 5), date(2027, 1, 8)
+        self.assertEqual(4, self.plan(datetime(2027, 1, 5, 15, 59), fri)["sessions"])
+        self.assertEqual(3, self.plan(datetime(2027, 1, 5, 16, 30), fri)["sessions"], tue)
+
+    def test_nothing_is_sold_on_an_option_that_has_expired(self):
+        for now, exp in ((datetime(2027, 1, 8, 16, 5), date(2027, 1, 8)),
+                         (datetime(2026, 12, 24, 13, 5), date(2026, 12, 24))):    # a 1 PM close
+            p = self.plan(now, exp)
+            self.assertFalse(p["ok"])
+            self.assertIn("no sessions left", p["note"])
+
+    def test_todays_bar_counts_once_the_day_is_over(self):
+        def newest(hour):
+            now = datetime.combine(self.last, datetime.min.time()) + timedelta(hours=hour)
+            return self.plan(now, self.exp + timedelta(days=7))["sample"]
+        open_, shut = newest(13), newest(17)
+        self.assertEqual(1 + open_["sessions"] - shut["sessions"], shut["n"] - open_["n"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

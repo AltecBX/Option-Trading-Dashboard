@@ -3,6 +3,7 @@ fixtures. Run:  python3 -m unittest test_credit_risk
 """
 import math
 import unittest
+from datetime import date, timedelta
 
 import credit_risk as cr
 from metrics import _norm_cdf
@@ -232,6 +233,23 @@ class _CreditBuild(unittest.TestCase):
         self.fnd.company_facts = self.saved_facts
 
 
+class TestMonthChange(_CreditBuild):
+    """v5.51: "bps/1m" was the change since the 1st of this month, so it
+    started again from nothing each month: +5 on January 4 after a month
+    that widened by 95."""
+
+    def test_it_is_a_month_not_this_month(self):
+        rows = [((date(2026, 11, 2) + timedelta(days=i)).isoformat(), round(2.0 + 0.01 * i, 2)) for i in range(64)]
+        self.assertEqual("2027-01-04", rows[-1][0])
+        self.od._treasury._fred_series = lambda *a, **k: rows
+        hy = self.od.build_credit_risk("TEST")["market"]["hy"]
+        self.assertEqual(30, hy["chg_1m_bps"], "1 bp a day for 30 days")
+
+    def test_too_short_a_series_has_none(self):
+        self.od._treasury._fred_series = lambda *a, **k: [("2026-12-31", 2.0), ("2027-01-04", 2.1)]
+        self.assertIsNone(self.od.build_credit_risk("TEST")["market"]["hy"]["chg_1m_bps"])
+
+
 class TestBuildUsesFiledCounts(_CreditBuild):
     """The endpoint: the history uses the filed counts (share_history);
     without them only today's spread is shown, from today's count, and said."""
@@ -459,6 +477,26 @@ class TestFiledDebt(_CreditBuild):
         self.assertAlmostEqual(75.0, m["inputs"]["default_point"], msg="75% of Yahoo's total debt")
         self.assertIn("Yahoo", m["debt_note"])
         self.assertTrue(m["series"], "still drawn, from Yahoo's latest balance sheet")
+
+    def test_debt_moved_to_another_concept_is_followed(self):
+        # Oracle: LongTermDebt ends at zero in 2022, $125 billion goes on
+        # under LongTermNotesAndLoans. Its default point was the $10 billion
+        # of current notes alone.
+        self.facts = self._sec([], [])
+        self.facts["facts"]["us-gaap"] = {
+            "LongTermDebt": {"units": {"USD": [_instant("2022-05-31", 0.0)]}},
+            "LongTermNotesAndLoans": {"units": {"USD": [_instant(self.d1, 100.0), _instant(self.d2, 125.0)]}},
+            "NotesPayableCurrent": {"units": {"USD": [_instant(self.d1, 8.0), _instant(self.d2, 10.0)]}}}
+        i = self.od.build_credit_risk("TEST")["merton"]["inputs"]
+        self.assertEqual("sec", i["default_point_source"])
+        self.assertAlmostEqual(10.0 + 62.5, i["default_point"])
+
+    def test_long_term_debt_dropped_years_ago_falls_back_to_yahoo(self):
+        # Deere: short-term debt on every sheet, long-term last tagged in 2022.
+        self.facts = self._sec([(self.d1, 2.0), (self.d2, 8.0)], [("2019-05-01", 32.0)])
+        m = self.od.build_credit_risk("TEST")["merton"]
+        self.assertEqual("yahoo", m["inputs"]["default_point_source"])
+        self.assertIn("doesn't tag all its borrowings", m["debt_note"])
 
     def test_no_sec_facts_says_where_the_debt_came_from(self):
         out = self.od.build_credit_risk("TEST")

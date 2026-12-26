@@ -111,6 +111,15 @@ CLASS_NOTE = {
 _SIC_BANK = ((6020, 6036), (6099, 6099), (6120, 6198))
 _SIC_INSURANCE = ((6300, 6411),)
 _SIC_REIT = ((6798, 6798), (6500, 6552), (6798, 6799))
+# Three codes inside those ranges mix owners with the firms that serve them,
+# and are settled by evidence (v5.51). 6411 is insurance AGENTS: Aon, Gallagher
+# and Brown & Brown earn commissions and carry no policy risk. 6500 and 6531
+# hold CBRE, Cushman and Jones Lang LaSalle, which own next to no property.
+_SIC_INSURANCE_AGENTS = ((6411, 6411),)
+_SIC_PROPERTY_SERVICES = ((6500, 6500), (6531, 6531))
+# Measured at seven such filers: the services firms tag none, FRP Holdings,
+# an owner under the same 6500, has 89% of its assets in property.
+_OWNS_PROPERTY_PCT = 25.0
 # 6199 is "finance services", the code the SEC gives a filer that fits
 # nowhere else — Coinbase files under it. It is answered from evidence
 # alongside the broker codes rather than assumed to be a lender, which is
@@ -459,6 +468,12 @@ def _material(rows, kind) -> dict | None:
                                     r.get("share_pct") or 0.0))
 
 
+def _owns_property(fund, facts, as_of=None) -> bool:
+    held = _share(_num(fund.instant(facts, "investment_property", as_of).get("value")),
+                  _num(fund.instant(facts, "assets", as_of).get("value")))
+    return held is not None and held >= _OWNS_PROPERTY_PCT
+
+
 # ── the decision ────────────────────────────────────────────────────────────
 
 def route(fund, facts, sic=None, business_text="", text_confidence=None,
@@ -489,10 +504,12 @@ def route(fund, facts, sic=None, business_text="", text_confidence=None,
         why.append(f"Its SEC industry code {code} is a bank's, and its "
                    f"balance sheet is a lender's.")
         return _out(BANK, code, rows, [], "HIGH", why, corp)
-    if _in(code, _SIC_REIT):
+    if _in(code, _SIC_REIT) and (not _in(code, _SIC_PROPERTY_SERVICES)
+                                 or _owns_property(fund, facts, as_of)):
         why.append(f"Its SEC industry code {code} is a property trust's.")
         return _out(REIT, code, rows, [], "HIGH", why, corp)
-    if _in(code, _SIC_INSURANCE):
+    if _in(code, _SIC_INSURANCE) and (not _in(code, _SIC_INSURANCE_AGENTS)
+                                      or _material(rows, INSURANCE)):
         # …unless the company's own business chapter says it is a holding
         # company for unrelated businesses. Berkshire Hathaway files under an
         # insurance code and describes a railway, a utility group and a

@@ -306,6 +306,7 @@ class TestBusinessType(unittest.TestCase):
         # Every code here was read off the live SEC submissions record.
         cases = {"6021": "BANK", "6022": "BANK", "6311": "INSURANCE",
                  "6331": "INSURANCE", "6798": "REIT", "6211": "BROKER",
+                 "6411": "STANDARD", "6500": "STANDARD", "6531": "STANDARD",
                  "2911": "CYCLICAL", "1000": "CYCLICAL", "1040": "CYCLICAL",
                  "3571": "STANDARD", "7372": "STANDARD", "5331": "STANDARD"}
         for sic, kind in cases.items():

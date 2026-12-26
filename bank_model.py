@@ -179,6 +179,30 @@ def _year_ago(rows, as_of: str | None = None):
     return best
 
 
+def average_common(fund, facts, avg_eq: dict, common_equity, tce: dict,
+                   as_of: str | None = None) -> tuple:
+    """(average common equity, average tangible common equity): what profit to
+    the common shareholder is earned on.
+
+    Only total equity has a year-ago reading on every filer, so the average of
+    it is cut by today's share of preferred stock, and of goodwill and other
+    intangibles. That share is of TOTAL equity (v5.51): taken of the common
+    part it left the preferred stock in, and Citigroup's return on tangible
+    common equity read 7.0% for 7.8%.
+    """
+    total = _num(fund.instant(facts, "equity", as_of).get("value"))
+    avg = _num((avg_eq or {}).get("value"))
+    if avg is None or not total or total <= 0:
+        return None, None
+    tangible = _num((tce or {}).get("value"))
+    return (avg * common_equity / total if common_equity is not None else None,
+            avg * tangible / total if tangible is not None else None)
+
+
+NO_COMMON = ("Net income to common or the average common equity it is earned "
+             "on is not available.")
+
+
 def average_balance(fund, facts, name: str, as_of: str | None = None) -> dict:
     """The mean of the latest balance-sheet reading and the one a year before.
 
@@ -455,25 +479,17 @@ def metrics(fund, facts, price=None, shares_outstanding=None,
 
     # Returns. ROTCE uses AVERAGE tangible common equity where both ends of
     # the year exist; where only the closing balance does, that is said.
+    avg_common, avg_tce = average_common(fund, facts, avg_eq, common_equity, tce, as_of)
     out["return_on_equity_pct"] = _pack(
-        return_on(ni.get("value"), avg_eq.get("value")),
-        f"Net income to common over {avg_eq.get('basis', '').lower()}"
-        if avg_eq.get("value") else "",
-        avg_eq.get("reason") or "Net income to common is not available.")
-    avg_tce = None
-    if (avg_eq.get("value") is not None and tce.get("value") is not None
-            and common_equity):
-        # The intangible and preferred deductions are carried at the latest
-        # date; applying the same ratio to the average equity keeps the
-        # numerator and denominator on one basis without pretending a second
-        # balance sheet was read.
-        avg_tce = avg_eq["value"] * (tce["value"] / common_equity)
+        return_on(ni.get("value"), avg_common),
+        f"Net income to common over common equity, {avg_eq.get('basis', '').lower()}",
+        ni.get("reason") or avg_eq.get("reason") or tce.get("reason") or NO_COMMON)
     out["return_on_tangible_common_equity_pct"] = _pack(
         return_on(ni.get("value"), avg_tce),
         "Net income to common over average tangible common equity, with the "
         "intangible and preferred deductions carried at their latest "
         "reported share of equity",
-        tce.get("reason") or "Average equity is not available.")
+        tce.get("reason") or ni.get("reason") or NO_COMMON)
 
     # Net interest income and its trend.
     nii = fund.metric(facts, "net_interest_income", as_of)

@@ -287,6 +287,7 @@ function MarketPosture({
   const [mkt, setMkt] = useState(null); // macro strip (for regime + VIX)
   const [loading, setLoading] = useState(true);
   const [logged, setLogged] = useState(() => new Set()); // journaled this session
+  const [logErr, setLogErr] = useState(null); // why the last one was not
   const [chainTk, setChainTk] = useState({}); // sym -> chain-validated contract
 
   useEffect(() => {
@@ -559,17 +560,20 @@ function MarketPosture({
       score: v.score,
       regime: v.regime ? v.regime.label : null
     };
+    setLogErr(null);
     try {
-      await apiFetch("/api/pick_journal", {
+      await okJson(await apiFetch("/api/pick_journal", {
         method: "POST",
         body: JSON.stringify(snap)
-      });
+      }));
       setLogged(s => {
         const n = new Set(s);
         n.add(p.symbol);
         return n;
       });
-    } catch (_) {/* best-effort */}
+    } catch (e) {
+      setLogErr(`${p.symbol} not saved: ${e.message}`);
+    }
   };
   return /*#__PURE__*/React.createElement("div", {
     className: "posture-card"
@@ -669,7 +673,10 @@ function MarketPosture({
     }, isLogged ? "✓" : "＋"));
   }) : /*#__PURE__*/React.createElement("div", {
     className: "pc-empty"
-  }, "No fresh setups \u2014 tape's extended, sit tight.")));
+  }, "No fresh setups \u2014 tape's extended, sit tight."), logErr && /*#__PURE__*/React.createElement("div", {
+    className: "pc-empty down",
+    role: "alert"
+  }, logErr)));
 }
 function TickerLogo({
   ticker
@@ -1724,6 +1731,7 @@ function NewsCard({
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(null);
   const [src, setSrc] = useState("all");
+  const still = useStillOn(ticker);
   const load = async sym => {
     if (!sym) return;
     setLoading(true);
@@ -1732,12 +1740,16 @@ function NewsCard({
       const nm = companyName ? `&name=${encodeURIComponent(companyName)}` : "";
       const r = await apiFetch(`/api/news?symbol=${encodeURIComponent(sym)}${nm}`);
       const d = await r.json();
+      if (!still()) return;
       if (d.error && !(d.items || []).length) setErr(d.error);else setData(d);
     } catch (e) {
-      setErr(String(e));
+      if (still()) setErr(String(e));
     }
-    setLoading(false);
+    if (still()) setLoading(false);
   };
+  useEffect(() => {
+    setData(null);
+  }, [ticker]);
   useEffect(() => {
     setSrc("all");
     load(ticker); /* eslint-disable-next-line */
@@ -2780,6 +2792,7 @@ function SwingWhatIf({
   const [tgt, setTgt] = useState("");
   const [stp, setStp] = useState("");
   const [busy, setBusy] = useState(false);
+  const still = useStillOn(ticker, sens);
   // The SETUP identity (v4.51). Prefills used to be filled only when the
   // field was empty, so a target computed for one ticker survived into the
   // next one and silently raced the wrong number. Anything that changes what
@@ -2801,7 +2814,7 @@ function SwingWhatIf({
       const r = await apiFetch(`/api/swings?symbol=${encodeURIComponent(ticker)}&sens=${sens}&period=10y&wt=${t}&ws=${s}`);
       const d = await r.json();
       // Only publish if the setup is still the one that was raced.
-      if (!d.error && d.symbol === ticker) onResult(d);
+      if (still() && !d.error && d.symbol === ticker) onResult(d);
     } catch (e) {/* leave the previous payload */}
     setBusy(false);
   };
@@ -4311,14 +4324,19 @@ function WatchlistTableCard({
       clearInterval(t);
     };
   }, []);
-  const load = async () => {
+
+  // `fresh` goes past the shared copy (v5.51): while a scan runs, that copy is
+  // the board from before it, whose "not scanning" ended the wait at once.
+  const load = async fresh => {
     try {
-      const d = await sharedJson(apiFetch, "/api/watchlist_table", 20000);
+      const d = fresh ? await okJson(await apiFetch("/api/watchlist_table", {
+        noCache: true
+      })) : await sharedJson(apiFetch, "/api/watchlist_table", 20000);
       setBoard(d);
       setErr(null);
       return d;
     } catch (e) {
-      setErr(String(e));
+      setErr(e.message || String(e));
       return null;
     }
   };
@@ -4331,15 +4349,17 @@ function WatchlistTableCard({
   const startScan = async () => {
     setErr(null);
     try {
-      await apiFetch("/api/watchlist_table/scan?force=1");
+      await okJson(await apiFetch("/api/watchlist_table/scan?force=1", {
+        noCache: true
+      }));
     } catch (e) {
-      setErr(String(e));
+      setErr(e.message || String(e));
       return;
     }
-    await load();
+    await load(true);
     if (pollRef.current) clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
-      const d = await load();
+      const d = await load(true);
       if (!d || !d.status || !d.status.scanning) {
         clearInterval(pollRef.current);
         pollRef.current = null;
@@ -5943,8 +5963,8 @@ function WatchlistTableCard({
     }, r.company || "—"), /*#__PURE__*/React.createElement("span", {
       className: "wl-card-px"
     }, fmtUsd(liveLast(r), 2)), /*#__PURE__*/React.createElement("span", {
-      className: `wl-card-chg ${(r.change || 0) >= 0 ? "up" : "down"}`
-    }, r.change == null ? "—" : `${r.change >= 0 ? "+" : ""}${Number(r.change).toFixed(2)}%`)), /*#__PURE__*/React.createElement("div", {
+      className: `wl-card-chg ${(chgVal(r) || 0) >= 0 ? "up" : "down"}`
+    }, chgVal(r) == null ? "—" : `${chgVal(r) >= 0 ? "+" : ""}${Number(chgVal(r)).toFixed(2)}%`)), /*#__PURE__*/React.createElement("div", {
       className: "wl-card-meta"
     }, /*#__PURE__*/React.createElement("span", {
       title: COL_TIPS.edge
@@ -7805,7 +7825,8 @@ function TabPanel({
   active,
   children,
   pending,
-  pendingLabel
+  pendingLabel,
+  pendingError
 }) {
   // Lazy-mount: render children only after the tab is first activated, then
   // keep them mounted (hidden) so they stay live. Avoids paying the mount /
@@ -7818,7 +7839,18 @@ function TabPanel({
   // symbol's name, which is what used to happen. One gate here covers every
   // card inside instead of auditing each one for a null it cannot survive.
   if (pending && active === tab) {
-    return /*#__PURE__*/React.createElement("div", {
+    return pendingError ? /*#__PURE__*/React.createElement("div", {
+      className: "tab-panel tp-in",
+      role: "tabpanel",
+      "data-tab": tab
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "card sym-pending sym-pending-failed",
+      title: `This card reads ${pendingLabel}'s own quote and option chain, and those did not load.`
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "kicker"
+    }, "No data for ", pendingLabel), /*#__PURE__*/React.createElement("div", {
+      className: "sym-pending-msg"
+    }, pendingError))) : /*#__PURE__*/React.createElement("div", {
       className: `tab-panel tp-in tp-pending`,
       role: "tabpanel",
       "data-tab": tab,
@@ -7963,9 +7995,11 @@ function LevelRepriceCard({
   // front-weekly chain passed in props if the fetch fails or is empty.
   const [weekChains, setWeekChains] = useState(null); // {expirations:[{date,dte}], chains:{date:{calls,puts}}}
   const [expDate, setExpDate] = useState(null); // selected expiration ISO
-  const expISOprop = activeExpDate ? activeExpDate.toISOString().slice(0, 10) : undefined;
+  const expISOprop = activeExpDate ? isoDay(activeExpDate) : undefined;
   useEffect(() => {
     let alive = true;
+    setWeekChains(null);
+    setExpDate(null); // the last symbol's strikes and quotes (v5.51)
     if (!ticker || !apiFetch) return;
     (async () => {
       try {
@@ -8049,7 +8083,8 @@ function LevelRepriceCard({
     }, 20000);
   };
   const leg = React.useMemo(() => legs.find(l => l.strike === Number(strike)) || null, [legs, strike]);
-  const legMid = leg ? leg.bid > 0 && leg.ask > 0 ? (leg.bid + leg.ask) / 2 : leg.last || 0 : 0;
+  // No bid under a live ask is half the ask, never the last trade (v5.51).
+  const legMid = leg ? leg.ask > 0 ? ((leg.bid || 0) + leg.ask) / 2 : leg.last || 0 : 0;
 
   // Days to exp derived from the SELECTED expiration, not a manual field.
   const selExpMeta = expList.find(e => e.date === selExp);
@@ -8136,6 +8171,15 @@ function LevelRepriceCard({
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  // A result belongs to the contract it was worked out for (v5.51).
+  const still = useStillOn(ticker, kind, selExp);
+  useEffect(() => {
+    setOut(null);
+    setFade(null);
+    setErr(null);
+    setBusy(false);
+    setSaved(false);
+  }, [ticker, kind, selExp]);
   const fmt = (n, d = 2) => n == null || isNaN(n) ? "—" : Number(n).toFixed(d);
   const base = () => ({
     ticker,
@@ -8199,6 +8243,7 @@ function LevelRepriceCard({
         })
       });
       const d = await r.json();
+      if (!still()) return;
       if (!r.ok || d.error) throw new Error(d.error || "reprice failed");
       const rows = {};
       d.levels.forEach(x => {
@@ -8230,9 +8275,9 @@ function LevelRepriceCard({
         sNow
       });
     } catch (e) {
-      setErr(e.message);
+      if (still()) setErr(e.message);
     } finally {
-      setBusy(false);
+      if (still()) setBusy(false);
     }
   };
   const runFade = async () => {
@@ -8264,15 +8309,16 @@ function LevelRepriceCard({
         })
       });
       const d = await r.json();
+      if (!still()) return;
       if (!r.ok || d.error) throw new Error(d.error || "fade failed");
       d._sellS = sellS;
       d._coverS = coverS;
       d._stopS = stopS;
       setFade(d);
     } catch (e) {
-      setErr(e.message);
+      if (still()) setErr(e.message);
     } finally {
-      setBusy(false);
+      if (still()) setBusy(false);
     }
   };
   const saveFade = async () => {
@@ -8294,8 +8340,11 @@ function LevelRepriceCard({
           fade
         })
       });
-      if (r.ok) setSaved(true);
-    } catch (e) {/* non-fatal */}
+      await okJson(r);
+      if (still()) setSaved(true);
+    } catch (e) {
+      setErr(`${ticker} fade not saved: ${e.message}`);
+    }
   };
   const live = livePrice ?? currentPrice;
   let status = "Waiting",
@@ -8633,9 +8682,10 @@ function WinRateCard({
     setLoading(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/trade_journal");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      // Fresh (v5.51): right after a close, the cached answer lacks it.
+      const j = await okJson(await apiFetch("/api/trade_journal", {
+        noCache: true
+      }));
       setTrades(Array.isArray(j.trades) ? j.trades : []);
     } catch (e) {
       setError(String(e.message || e));
@@ -8886,6 +8936,7 @@ function EarningsCrushCard({
   onSwitchTicker,
   onOpenEarnOps
 }) {
+  const again = useRef(null);
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -8894,10 +8945,13 @@ function EarningsCrushCard({
     setLoading(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/earnings_iv_crush?horizon=14&events=6");
+      const r = await apiFetch("/api/earnings_iv_crush?horizon=14");
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       setRows(Array.isArray(j.rows) ? j.rows : []);
+      // v5.51: the server works it out in the background; look again soon.
+      clearTimeout(again.current);
+      if (j.building) again.current = setTimeout(fetchCrush, 20 * 1000);
     } catch (e) {
       setError(String(e.message || e));
     } finally {
@@ -8908,10 +8962,13 @@ function EarningsCrushCard({
     fetchCrush();
     // Re-fetch every hour. Earnings dates do not change often.
     const id = setInterval(skipWhenHidden(fetchCrush), 60 * 60 * 1000);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      clearTimeout(again.current);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  if (rows.length === 0 && !loading && !error) return null;
+  if (rows.length === 0 && !error) return null;
   return /*#__PURE__*/React.createElement("div", {
     className: "card earnings-crush-card",
     style: {
@@ -8921,8 +8978,8 @@ function EarningsCrushCard({
     className: "card-head"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "kicker",
-    title: "Watchlist tickers with earnings inside 14 days, ranked by proximity. The crush figure is HEURISTIC: it uses pre vs post realized vol around past earnings as a proxy for implied vol crush since historical IV is paid data. Treat as directional not exact."
-  }, "Watchlist \xB7 next 14 days \xB7 heuristic"), /*#__PURE__*/React.createElement("div", {
+    title: "Watchlist tickers reporting in the next 14 days, soonest first. Worked out from today's option prices: the first expiry after the report against a later one. The difference is how much volatility is there only for the report. An estimate by the market, not a promise."
+  }, "Watchlist \xB7 next 14 days \xB7 from option prices"), /*#__PURE__*/React.createElement("div", {
     className: "card-title"
   }, "Earnings vol crush")), onOpenEarnOps && /*#__PURE__*/React.createElement("button", {
     className: "rr-btn",
@@ -8932,7 +8989,7 @@ function EarningsCrushCard({
     className: "ec-refresh-btn",
     disabled: loading,
     onClick: fetchCrush,
-    title: "Re-fetch earnings dates and recompute crush samples. Slower than the rest of the dashboard since it pulls daily history per ticker."
+    title: "Ask again. Option prices are read every two hours."
   }, loading ? "Loading…" : "Refresh")), error && /*#__PURE__*/React.createElement(CardNote, {
     kind: "error",
     onRetry: fetchCrush
@@ -8947,25 +9004,25 @@ function EarningsCrushCard({
   }, "Earnings"), /*#__PURE__*/React.createElement("span", {
     title: "Days until the next earnings event."
   }, "In"), /*#__PURE__*/React.createElement("span", {
-    title: "Median post-earnings IV crush across past prints. Calculated as 1 minus the ratio of post-earnings 5-day realized vol over pre-earnings 5-day realized vol. Higher = more typical crush, which means short premium going into earnings tends to work but you are giving back vega the day after."
-  }, "Median crush"), /*#__PURE__*/React.createElement("span", {
-    title: "Average post-earnings crush across past prints. Compared to median this shows whether one outlier earnings move skewed the average."
-  }, "Avg crush"), /*#__PURE__*/React.createElement("span", {
-    title: "Number of past earnings events sampled for the crush calculation. More = more reliable."
-  }, "Samples")), rows.map(r => /*#__PURE__*/React.createElement("div", {
+    title: "Implied volatility today on the first expiry after the report."
+  }, "IV now"), /*#__PURE__*/React.createElement("span", {
+    title: "Where that volatility should settle once the report is out, if option prices are right."
+  }, "After"), /*#__PURE__*/React.createElement("span", {
+    title: "How much of today's implied volatility should vanish overnight. Short premium gains from it, long options lose it even when the direction is right."
+  }, "Crush"), /*#__PURE__*/React.createElement("span", {
+    title: "The average move, up or down, that option prices allow for the report itself."
+  }, "Priced move")), rows.map(r => /*#__PURE__*/React.createElement("div", {
     key: r.symbol,
     className: "ec-row",
     onClick: () => onSwitchTicker && onSwitchTicker(r.symbol),
-    title: `Click to switch the dashboard to ${r.symbol}. Past samples: ${r.samples.map(s => s.toFixed(0) + "%").join(", ")}`
+    title: `Click to switch the dashboard to ${r.symbol}. Read from the ${fmtUSDate(r.expiry)} expiry.`
   }, /*#__PURE__*/React.createElement("span", {
     className: "ec-sym"
   }, r.symbol), /*#__PURE__*/React.createElement("span", null, fmtUSDate(r.next_earnings)), /*#__PURE__*/React.createElement("span", {
     className: r.days_to_earnings <= 3 ? "warn" : ""
-  }, r.days_to_earnings, "d"), /*#__PURE__*/React.createElement("span", {
-    className: r.median_crush_pct >= 30 ? "up" : r.median_crush_pct < 10 ? "warn" : ""
-  }, r.median_crush_pct >= 0 ? "" : "+", r.median_crush_pct.toFixed(1), "%"), /*#__PURE__*/React.createElement("span", null, r.avg_crush_pct.toFixed(1), "%"), /*#__PURE__*/React.createElement("span", {
-    className: "muted"
-  }, r.sample_count)))));
+  }, r.days_to_earnings, "d"), /*#__PURE__*/React.createElement("span", null, r.iv_now_pct.toFixed(0), "%"), /*#__PURE__*/React.createElement("span", null, r.iv_after_pct.toFixed(0), "%"), /*#__PURE__*/React.createElement("span", {
+    className: r.crush_pct >= 30 ? "up" : ""
+  }, r.crush_pct.toFixed(0), "%"), /*#__PURE__*/React.createElement("span", null, "\xB1", r.priced_move_pct.toFixed(1), "%")))));
 }
 function PushSettingsCard({
   apiFetch
@@ -9001,7 +9058,7 @@ function PushSettingsCard({
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          message: "Test push from your dashboard. If you see this, Pushover is wired correctly."
+          message: "Test push from your dashboard. If you see this, phone alerts work."
         })
       });
       const j = await r.json();
@@ -9017,6 +9074,19 @@ function PushSettingsCard({
   };
   if (!status) return null;
   const configured = status.configured;
+  // v5.51: the card named Pushover whichever service was set up.
+  const viaNtfy = status.provider === "ntfy";
+  const service = viaNtfy ? "ntfy" : "Pushover";
+  // Is anything watching whether the site can be reached? It was off from
+  // September to December and nothing said so, so it is said here.
+  const alarm = status.site_alarm || {};
+  const alarmText = {
+    on: "Site alarm: on. The app checks its own address every 10 minutes and pushes to your phone if it can't be reached.",
+    needs_setup: "Site alarm: half on. It can tell if the login disappears, but not if the site goes down. One Cloudflare step switches it on: OPERATIONS.md, “Switching the alarm on”.",
+    no_push: "Site alarm: it is watching, but has no way to reach your phone. Set up push notifications below.",
+    problem: `Site alarm: ${alarm.message || "the site can't be reached from outside."}`,
+    starting: "Site alarm: starting."
+  }[alarm.state];
   return /*#__PURE__*/React.createElement("div", {
     className: "card push-settings-card",
     style: {
@@ -9026,16 +9096,25 @@ function PushSettingsCard({
     className: "card-head"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "kicker",
-    title: configured ? "Pushover env vars detected. Roll flag alerts will fire to your phone with 12-hour dedupe per position." : "Pushover env vars missing. Configure PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY via 'jerry env set' to enable phone alerts."
-  }, "Phone alerts \xB7 Pushover \xB7 ", configured ? "configured" : "not configured"), /*#__PURE__*/React.createElement("div", {
+    title: configured ? `${service} is set up. Roll flag alerts will fire to your phone with 12-hour dedupe per position.` : "No push service is set up yet. Open Details for the two ways to do it."
+  }, "Phone alerts \xB7 ", configured ? `${service} · configured` : "not configured"), /*#__PURE__*/React.createElement("div", {
     className: "card-title"
   }, "Push notifications")), /*#__PURE__*/React.createElement("button", {
     className: "ps-collapse-btn",
     onClick: () => setCollapsed(v => !v),
     title: collapsed ? "Show setup details and test button." : "Hide setup details."
-  }, collapsed ? "Details" : "Hide")), !collapsed && /*#__PURE__*/React.createElement("div", {
+  }, collapsed ? "Details" : "Hide")), alarmText && /*#__PURE__*/React.createElement("div", {
+    className: `ps-alarm ${alarm.state === "problem" ? "ps-err" : alarm.state === "on" ? "" : "ps-warn"}`
+  }, alarmText), !collapsed && /*#__PURE__*/React.createElement("div", {
     className: "ps-body"
-  }, configured ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, configured ? /*#__PURE__*/React.createElement(React.Fragment, null, viaNtfy ? /*#__PURE__*/React.createElement("div", {
+    className: "ps-row"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "ps-row-lbl",
+    title: "The private ntfy topic your phone subscribes to. Set as NTFY_TOPIC on Railway."
+  }, "ntfy topic"), /*#__PURE__*/React.createElement("span", {
+    className: "ps-row-val ps-ok"
+  }, "set")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "ps-row"
   }, /*#__PURE__*/React.createElement("span", {
     className: "ps-row-lbl",
@@ -9049,27 +9128,25 @@ function PushSettingsCard({
     title: "Pushover user key. Set via 'jerry env set PUSHOVER_USER_KEY xxx'."
   }, "User key"), /*#__PURE__*/React.createElement("span", {
     className: "ps-row-val ps-ok"
-  }, "set")), /*#__PURE__*/React.createElement("div", {
+  }, "set"))), /*#__PURE__*/React.createElement("div", {
     className: "ps-actions"
   }, /*#__PURE__*/React.createElement("button", {
     className: "ps-test-btn",
     disabled: testing,
     onClick: sendTest,
-    title: "Send a test push to your phone right now to confirm Pushover is wired correctly."
+    title: "Send a test push to your phone right now to confirm phone alerts work."
   }, testing ? "Sending…" : "Send test push"), testResult && /*#__PURE__*/React.createElement("span", {
     className: `ps-test-result ${testResult.ok ? "ps-ok" : "ps-err"}`,
-    title: testResult.ok ? "Pushover accepted the request. Check your phone." : `Pushover rejected: ${testResult.error || testResult.response}`
+    title: testResult.ok ? "The push was accepted. Check your phone." : `The push was refused: ${testResult.error || testResult.response}`
   }, testResult.ok ? "✓ sent · check phone" : `✕ ${testResult.error || "failed"}`)), /*#__PURE__*/React.createElement("div", {
     className: "ps-help"
   }, "Roll flag alerts fire when an open short option position has DTE \u2264 7 and |delta| \u2265 0.40. Dedupe window is 12 hours per position so you get reminded once per day, not every poll.")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "ps-help"
-  }, "To enable phone alerts on roll-flag triggers, install the Pushover app, then set the two env vars from terminal."), /*#__PURE__*/React.createElement("pre", {
+  }, "Free way: install the ntfy app, subscribe to a long private topic name, then add that name on Railway (web \u2192 Variables) as:"), /*#__PURE__*/React.createElement("pre", {
     className: "ps-code"
-  }, `jerry env set PUSHOVER_APP_TOKEN <token-from-pushover-dashboard>
-jerry env set PUSHOVER_USER_KEY <user-key-from-pushover-account>
-jerry restart`), /*#__PURE__*/React.createElement("div", {
+  }, "NTFY_TOPIC = <your private topic name>"), /*#__PURE__*/React.createElement("div", {
     className: "ps-help"
-  }, "Pushover app is a one-time $5 purchase. Once configured, this card flips to show a \"Send test push\" button."))));
+  }, "Or Pushover (one-time $5 app): add PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY the same way. Once either is set, this card shows a \"Send test push\" button."))));
 }
 function BrokerImportCard({
   apiFetch,
@@ -9089,9 +9166,7 @@ function BrokerImportCard({
     setLoadingAccounts(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/broker/accounts");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      const j = await okJson(await apiFetch("/api/broker/accounts"));
       setAccountsState(j);
       // Auto-select the first account when only one exists.
       if (j.accounts && j.accounts.length === 1) {
@@ -9103,20 +9178,21 @@ function BrokerImportCard({
       setLoadingAccounts(false);
     }
   };
+  const still = useStillOn(selectedHash);
   const fetchPositions = async hash => {
     if (!apiFetch || !hash) return;
     setLoadingPositions(true);
     setError(null);
     try {
-      const r = await apiFetch(`/api/broker/positions?account_hash=${encodeURIComponent(hash)}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      const j = await okJson(await apiFetch(`/api/broker/positions?account_hash=${encodeURIComponent(hash)}`));
+      if (!still()) return;
+      if (j.configured === false) throw new Error(j.reason || "Schwab is not signed in");
       setBrokerPositions(Array.isArray(j.positions) ? j.positions : []);
       setLastFetched(new Date());
     } catch (e) {
-      setError(String(e.message || e));
+      if (still()) setError(String(e.message || e));
     } finally {
-      setLoadingPositions(false);
+      if (still()) setLoadingPositions(false);
     }
   };
   useEffect(() => {
@@ -9124,6 +9200,8 @@ function BrokerImportCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
+    setBrokerPositions([]);
+    setLastFetched(null); // the last account's, if any
     if (selectedHash) fetchPositions(selectedHash);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedHash]);
@@ -9143,7 +9221,8 @@ function BrokerImportCard({
   };
   const importPosition = bp => {
     const id = "schwab_" + (bp.schwab_id || Date.now().toString(36));
-    const local = {
+    // Schwab counts contracts; readPosition stores shares (v5.51).
+    const local = window.JournalUtil.readPosition({
       id,
       ticker: bp.ticker,
       type: bp.type,
@@ -9160,7 +9239,7 @@ function BrokerImportCard({
       source: "schwab",
       schwab_id: bp.schwab_id,
       notes: "Imported from Schwab"
-    };
+    });
     setPositions(prev => {
       // Defensive: skip if already in the list (race condition on
       // double-click).
@@ -9211,13 +9290,26 @@ function BrokerImportCard({
     title: collapsed ? "Expand the broker import panel." : "Collapse the panel."
   }, collapsed ? "Details" : "Hide"))), !collapsed && /*#__PURE__*/React.createElement("div", {
     className: "bi-body"
-  }, accountsState === null && /*#__PURE__*/React.createElement("div", {
+  }, accountsState === null && !error && /*#__PURE__*/React.createElement("div", {
     className: "muted",
     style: {
       fontSize: 12,
       padding: "8px 0"
     }
-  }, loadingAccounts ? "Loading accounts…" : "Initializing…"), accountsState && !configured && /*#__PURE__*/React.createElement("div", {
+  }, "Loading accounts\u2026"), accountsState === null && error && /*#__PURE__*/React.createElement("div", {
+    className: "bi-help"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "bi-error",
+    role: "alert"
+  }, error), /*#__PURE__*/React.createElement("button", {
+    className: "bi-refresh-btn",
+    style: {
+      marginTop: 8
+    },
+    disabled: loadingAccounts,
+    onClick: fetchAccounts,
+    title: "Ask Schwab for the account list again."
+  }, "Refresh")), accountsState && !configured && /*#__PURE__*/React.createElement("div", {
     className: "bi-help"
   }, "Schwab is not configured. Run ", /*#__PURE__*/React.createElement("code", null, "jerry auth"), " from terminal to authenticate, then click Refresh below.", /*#__PURE__*/React.createElement("button", {
     className: "bi-refresh-btn",
@@ -9299,7 +9391,7 @@ function BrokerImportCard({
       className: "bi-sym"
     }, bp.ticker), /*#__PURE__*/React.createElement("span", null, bp.type), /*#__PURE__*/React.createElement("span", null, bp.strike != null ? "$" + bp.strike.toFixed(2) : "—"), /*#__PURE__*/React.createElement("span", null, bp.expiration || "—"), /*#__PURE__*/React.createElement("span", {
       className: bp.qty < 0 ? "down" : "up"
-    }, bp.qty), /*#__PURE__*/React.createElement("span", null, "$", (bp.entryPrice || 0).toFixed(2)), /*#__PURE__*/React.createElement("span", null, tracked ? /*#__PURE__*/React.createElement("span", {
+    }, bp.qty), /*#__PURE__*/React.createElement("span", null, bp.entryPrice != null ? "$" + bp.entryPrice.toFixed(2) : "—"), /*#__PURE__*/React.createElement("span", null, tracked ? /*#__PURE__*/React.createElement("span", {
       className: "bi-status-tracked"
     }, "tracked") : /*#__PURE__*/React.createElement("button", {
       className: "bi-add-btn",
@@ -10414,12 +10506,15 @@ function RollManagerCard({
     };
   }, [ticker, uwHealth?.connected]);
 
-  // Active short calls on the displayed ticker
-  const shortCalls = (positions || []).filter(p => p.status === "open" && p.ticker === ticker).flatMap(p => (p.legs || []).filter(l => l.type === "call" && l.qty < 0).map(l => ({
+  // Active short calls on the displayed ticker, from every screen that saves
+  // one (v5.51). Quantities are in shares, so dollars are price times shares.
+  const shortCalls = (positions || []).filter(p => p.status === "open" && p.ticker === ticker).flatMap(p => window.JournalUtil.positionLegs(p).filter(l => l.type === "call" && l.qty < 0 && l.expiration).map(l => ({
     ...l,
     positionId: p.id,
-    entryDate: p.entryDate || p.openedAt || null
+    shares: -l.qty
   })));
+  // "+$12", "−$12"
+  const money = v => `${v < 0 ? "−" : "+"}$${Math.abs(v).toFixed(0)}`;
 
   // Fetch current quote for each short call + roll candidates.
   useEffect(() => {
@@ -10428,41 +10523,24 @@ function RollManagerCard({
     (async () => {
       setLoading(true);
       const next = {};
+      // v5.51: the body is read now. This used to look for `found` on the
+      // Response itself, so no quote ever arrived.
+      const quote = async (exp, strike) => {
+        const k = `${exp}|${strike}`;
+        if (next[k] || cancelled) return;
+        try {
+          const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${exp}&strike=${strike}&type=call`);
+          const q = r.ok ? await r.json() : null;
+          if (q && q.found && q.mid > 0) next[k] = q;
+        } catch {}
+      };
       for (const sc of shortCalls) {
         // Current short call value
-        const k = `${sc.expiration}|${sc.strike}`;
-        try {
-          const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${sc.expiration}&strike=${sc.strike}&type=call`);
-          if (r?.found) next[k] = r;
-        } catch {}
-        // Roll candidates: compute next-week date and fetch a few strikes
-        const nextWeek = (() => {
-          const d = new Date(sc.expiration + "T12:00:00");
-          d.setDate(d.getDate() + 7);
-          return d.toISOString().slice(0, 10);
-        })();
+        await quote(sc.expiration, sc.strike);
         // Same strike +1wk, $5 higher +1wk, $10 higher +1wk
-        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) {
-          const k2 = `${nextWeek}|${sk}`;
-          if (next[k2]) continue;
-          try {
-            const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${nextWeek}&strike=${sk}&type=call`);
-            if (r?.found) next[k2] = r;
-          } catch {}
-        }
+        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) await quote(weeklyExpiryAfter(sc.expiration, 1), sk);
         // v1.16: 4-week roll-out at same strike for the P/L modeling card.
-        const fourWeek = (() => {
-          const d = new Date(sc.expiration + "T12:00:00");
-          d.setDate(d.getDate() + 28);
-          return d.toISOString().slice(0, 10);
-        })();
-        const k4 = `${fourWeek}|${sc.strike}`;
-        if (!next[k4]) {
-          try {
-            const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${fourWeek}&strike=${sc.strike}&type=call`);
-            if (r?.found) next[k4] = r;
-          } catch {}
-        }
+        await quote(weeklyExpiryAfter(sc.expiration, 4), sc.strike);
       }
       if (!cancelled) {
         setQuotes(next);
@@ -10524,26 +10602,15 @@ function RollManagerCard({
     const k = `${sc.expiration}|${sc.strike}`;
     const q = quotes[k];
     const currentMid = q?.mid ?? null;
-    const entryCredit = sc.premium || 0;
-    const currentPL = currentMid != null ? (entryCredit - currentMid) * Math.abs(sc.qty) * 100 : null;
+    const entryCredit = sc.premium; // null when none was saved
+    const currentPL = currentMid != null && entryCredit != null ? (entryCredit - currentMid) * sc.shares : null;
     const intrinsic = live > sc.strike ? Math.max(0, live - sc.strike) : 0;
     const extrinsic = currentMid != null ? Math.max(0, currentMid - intrinsic) : null;
-    const dte = (() => {
-      try {
-        const d = new Date(sc.expiration + "T16:00:00");
-        return Math.max(0, Math.ceil((d - new Date()) / 86400000));
-      } catch {
-        return null;
-      }
-    })();
+    const dte = Math.max(0, daysUntil(sc.expiration));
     const itm = live > sc.strike;
 
     // Roll choices
-    const nextWeek = (() => {
-      const d = new Date(sc.expiration + "T12:00:00");
-      d.setDate(d.getDate() + 7);
-      return d.toISOString().slice(0, 10);
-    })();
+    const nextWeek = weeklyExpiryAfter(sc.expiration, 1);
     const nextWeekLabel = (() => {
       try {
         const d = new Date(nextWeek + "T12:00:00");
@@ -10574,14 +10641,14 @@ function RollManagerCard({
         label,
         strike,
         exp: nextWeekLabel,
-        netCredit: netCredit * Math.abs(sc.qty) * 100,
+        netCredit: netCredit * sc.shares,
         netCreditPerShare: netCredit,
         newDelta: r.delta,
         available: true
       };
     };
     const choices = [buildChoice("Same strike", sc.strike), buildChoice("+$5 strike", sc.strike + 5), buildChoice("+$10 strike", sc.strike + 10)];
-    const buyback = currentMid != null ? -currentMid * Math.abs(sc.qty) * 100 : null;
+    const buyback = currentMid != null ? -currentMid * sc.shares : null;
     return /*#__PURE__*/React.createElement("div", {
       className: "roll-item",
       key: `${sc.positionId}-${i}`
@@ -10591,7 +10658,7 @@ function RollManagerCard({
       className: "roll-strike"
     }, /*#__PURE__*/React.createElement("span", {
       className: "roll-qty"
-    }, Math.abs(sc.qty), "x"), /*#__PURE__*/React.createElement("span", {
+    }, sc.shares / 100, "x"), /*#__PURE__*/React.createElement("span", {
       className: itm ? "roll-strike-itm" : ""
     }, "$", sc.strike.toFixed(2), " call"), /*#__PURE__*/React.createElement("span", {
       className: "muted"
@@ -10603,11 +10670,11 @@ function RollManagerCard({
       className: "roll-pl"
     }, currentPL != null && /*#__PURE__*/React.createElement("span", {
       className: currentPL >= 0 ? "up" : "down"
-    }, currentPL >= 0 ? "+" : "", "$", currentPL.toFixed(0)))), /*#__PURE__*/React.createElement("div", {
+    }, money(currentPL)))), /*#__PURE__*/React.createElement("div", {
       className: "roll-stats"
     }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
       className: "muted"
-    }, "Entry"), " ", /*#__PURE__*/React.createElement("b", null, "$", entryCredit.toFixed(2))), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
+    }, "Entry"), " ", /*#__PURE__*/React.createElement("b", null, entryCredit != null ? "$" + entryCredit.toFixed(2) : "—")), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
       className: "muted"
     }, "Now"), " ", /*#__PURE__*/React.createElement("b", null, currentMid != null ? "$" + currentMid.toFixed(2) : "—")), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
       className: "muted"
@@ -10626,7 +10693,7 @@ function RollManagerCard({
       className: "roll-choice-strike"
     }, "$", c.strike.toFixed(2)), c.available ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
       className: `roll-choice-credit ${c.netCredit >= 0 ? "up" : "down"}`
-    }, c.netCredit >= 0 ? "+" : "", "$", c.netCredit.toFixed(0)), /*#__PURE__*/React.createElement("div", {
+    }, money(c.netCredit)), /*#__PURE__*/React.createElement("div", {
       className: "muted",
       style: {
         fontSize: 10.5
@@ -10643,23 +10710,19 @@ function RollManagerCard({
     }, "Buy back \xB7 close"), /*#__PURE__*/React.createElement("div", {
       className: "roll-choice-strike"
     }, "\u2014"), buyback != null ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
-      className: `roll-choice-credit ${buyback >= 0 ? "up" : "down"}`
-    }, buyback >= 0 ? "+" : "", "$", buyback.toFixed(0)), /*#__PURE__*/React.createElement("div", {
+      className: "roll-choice-credit down"
+    }, money(buyback)), /*#__PURE__*/React.createElement("div", {
       className: "muted",
       style: {
         fontSize: 10.5
       }
-    }, "realize P/L")) : /*#__PURE__*/React.createElement("div", {
+    }, "cost to close")) : /*#__PURE__*/React.createElement("div", {
       className: "muted",
       style: {
         fontSize: 11
       }
     }, "\u2014"))), (() => {
-      const fourWeek = (() => {
-        const d = new Date(sc.expiration + "T12:00:00");
-        d.setDate(d.getDate() + 28);
-        return d.toISOString().slice(0, 10);
-      })();
+      const fourWeek = weeklyExpiryAfter(sc.expiration, 4);
       const fourWeekLabel = (() => {
         try {
           const d = new Date(fourWeek + "T12:00:00");
@@ -10673,11 +10736,10 @@ function RollManagerCard({
       })();
       const fwQuote = quotes[`${fourWeek}|${sc.strike}`];
       const oneWeekRoll = choices[0]; // same strike +1wk
-      const qtyAbs = Math.abs(sc.qty);
       // Scenario 1: roll out 1 week same strike
       const sc1 = oneWeekRoll.available ? {
         label: "Roll +1 week",
-        detail: `Roll same strike to ${oneWeekRoll.exp}. Buy back current, sell new. Net ${oneWeekRoll.netCredit >= 0 ? "credit" : "debit"} ${oneWeekRoll.netCredit >= 0 ? "+" : ""}$${oneWeekRoll.netCredit.toFixed(0)}.`,
+        detail: `Roll same strike to ${oneWeekRoll.exp}. Buy back current, sell new. Net ${oneWeekRoll.netCredit >= 0 ? "credit" : "debit"} ${money(oneWeekRoll.netCredit)}.`,
         pnl: oneWeekRoll.netCredit,
         positive: oneWeekRoll.netCredit >= 0,
         available: true,
@@ -10690,10 +10752,10 @@ function RollManagerCard({
       // Scenario 2: roll out 4 weeks same strike
       const sc2 = fwQuote && currentMid != null ? (() => {
         const netCreditPerShare = fwQuote.mid - currentMid;
-        const netCredit = netCreditPerShare * qtyAbs * 100;
+        const netCredit = netCreditPerShare * sc.shares;
         return {
           label: "Roll +4 weeks",
-          detail: `Roll same strike to ${fourWeekLabel}. Net ${netCredit >= 0 ? "credit" : "debit"} ${netCredit >= 0 ? "+" : ""}$${netCredit.toFixed(0)}. New delta ${fwQuote.delta != null ? fwQuote.delta.toFixed(2) : "—"}.`,
+          detail: `Roll same strike to ${fourWeekLabel}. Net ${netCredit >= 0 ? "credit" : "debit"} ${money(netCredit)}. New delta ${fwQuote.delta != null ? fwQuote.delta.toFixed(2) : "—"}.`,
           pnl: netCredit,
           positive: netCredit >= 0,
           available: true,
@@ -10705,19 +10767,18 @@ function RollManagerCard({
         available: false
       };
       // Scenario 3: accept assignment at expiration
-      // Per-share P/L if assigned: (strike - current price) * 100 + (entry credit) * 100
-      // For a covered call, assignment means selling 100 shares at strike. The
-      // "P/L" here is on the option itself (entry credit kept since you're called away),
-      // ignoring stock cost basis since the user controls that elsewhere.
-      const assignmentPL = (entryCredit + Math.max(0, sc.strike - live)) * qtyAbs * 100;
-      // Wait: for a SHORT call, if the stock is at $X above strike at expiry,
+      // For a SHORT call, if the stock is at $X above strike at expiry,
       // you are called away at strike. You keep the entire entry credit. The
       // "lost upside" is (current price - strike) per share, but that is
       // your stock leg, not the option. The OPTION P/L on the short is
       // simply +entry_credit (you sold for entryCredit, expires worthless to you).
-      const optionAssignmentPL = entryCredit * qtyAbs * 100;
-      const lostUpside = itm ? (live - sc.strike) * qtyAbs * 100 : 0;
-      const sc3 = {
+      const optionAssignmentPL = (entryCredit || 0) * sc.shares;
+      const lostUpside = itm ? (live - sc.strike) * sc.shares : 0;
+      const sc3 = entryCredit == null ? {
+        label: "Accept assignment",
+        detail: "No entry price saved",
+        available: false
+      } : {
         label: "Accept assignment",
         detail: itm ? `Stock called away at $${sc.strike.toFixed(2)} on ${sc.expiration}. Option P/L: +$${optionAssignmentPL.toFixed(0)} (full credit kept). Lost upside on shares: $${lostUpside.toFixed(0)} vs current price.` : `Currently OTM. If price stays below $${sc.strike.toFixed(2)} at expiration, the option expires worthless and you keep the full $${optionAssignmentPL.toFixed(0)} credit.`,
         pnl: optionAssignmentPL,
@@ -10725,14 +10786,15 @@ function RollManagerCard({
         available: true,
         reasoning: itm ? "Acceptable if you wanted to exit the stock at this price anyway. Otherwise the lost upside cost may make rolling more attractive." : "Often the best outcome for OTM short calls. No additional action required."
       };
-      // Scenario 4: close at current debit (buyback realized P/L)
-      const sc4 = currentMid != null ? {
+      // Scenario 4: close at the current mid. The P/L is what came in
+      // at entry less what it costs now, not the cost by itself.
+      const sc4 = currentPL != null ? {
         label: "Close now",
-        detail: `Buy back at $${currentMid.toFixed(2)} mid. Realized P/L $${buyback >= 0 ? "+" : ""}${buyback.toFixed(0)}.`,
-        pnl: buyback,
-        positive: buyback >= 0,
+        detail: `Buy back at $${currentMid.toFixed(2)} mid. Realized P/L ${money(currentPL)}.`,
+        pnl: currentPL,
+        positive: currentPL >= 0,
         available: true,
-        reasoning: buyback >= 0 ? "Locks in profit. Frees the short for a fresh setup at a different strike or expiration." : "Locks in a loss. Only worth it when the trade thesis has clearly broken and rolling would compound the risk."
+        reasoning: currentPL >= 0 ? "Locks in profit. Frees the short for a fresh setup at a different strike or expiration." : "Locks in a loss. Only worth it when the trade thesis has clearly broken and rolling would compound the risk."
       } : {
         label: "Close now",
         detail: "Quote unavailable",
@@ -10746,7 +10808,7 @@ function RollManagerCard({
         className: "roll-pl-head"
       }, /*#__PURE__*/React.createElement("span", {
         className: "roll-pl-kicker"
-      }, "Decision support \xB7 per contract option P/L")), /*#__PURE__*/React.createElement("div", {
+      }, "Decision support \xB7 option P/L, all ", sc.shares / 100, " contract", sc.shares === 100 ? "" : "s")), /*#__PURE__*/React.createElement("div", {
         className: "roll-pl-grid"
       }, scenarios.map((s, idx) => /*#__PURE__*/React.createElement("div", {
         key: idx,
@@ -10756,7 +10818,7 @@ function RollManagerCard({
         className: "roll-pl-label"
       }, s.label), s.available ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
         className: `roll-pl-pnl ${s.positive ? "up" : "down"}`
-      }, s.pnl >= 0 ? "+" : "", "$", s.pnl.toFixed(0)), /*#__PURE__*/React.createElement("div", {
+      }, money(s.pnl)), /*#__PURE__*/React.createElement("div", {
         className: "roll-pl-detail"
       }, s.detail)) : /*#__PURE__*/React.createElement("div", {
         className: "muted",
@@ -10780,6 +10842,20 @@ function FlowScoreCard({
   const [showFlow, setShowFlow] = useState(false);
   const [flowTrades, setFlowTrades] = useState(null);
   const [flowTradesLoading, setFlowTradesLoading] = useState(false);
+  const [flowTradesError, setFlowTradesError] = useState(null);
+  const still = useStillOn(ticker);
+  const loadFlowTrades = async () => {
+    setFlowTradesLoading(true);
+    setFlowTradesError(null);
+    try {
+      const j = await okJson(await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`));
+      if (still()) setFlowTrades(j.data || []);
+    } catch (e) {
+      if (still()) setFlowTradesError(e.message); // not an empty list (v5.51)
+    } finally {
+      if (still()) setFlowTradesLoading(false);
+    }
+  };
 
   // Market-hours check — same logic the rest of the app uses informally.
   // 9:30am-4:00pm ET, Mon-Fri.
@@ -10816,9 +10892,7 @@ function FlowScoreCard({
       try {
         setLoading(true);
         const url = `/api/uw/flow_score?symbol=${encodeURIComponent(ticker)}` + (scorePriceRef.current ? `&price=${scorePriceRef.current}` : "");
-        const r = await apiFetch(url);
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const j = await r.json();
+        const j = await okJson(await apiFetch(url));
         if (cancelled) return;
         if (j.error) {
           setError(j.error);
@@ -10827,7 +10901,7 @@ function FlowScoreCard({
           setError(null);
         }
       } catch (e) {
-        if (!cancelled) setError(String(e));
+        if (!cancelled) setError(e.message);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -10848,6 +10922,8 @@ function FlowScoreCard({
   useEffect(() => {
     setScore(null);
     setFlowTrades(null);
+    setFlowTradesLoading(false);
+    setFlowTradesError(null);
     setShowFlow(false);
     setError(null);
   }, [ticker]);
@@ -10880,7 +10956,22 @@ function FlowScoreCard({
       kind: "loading"
     }, "Loading flow data\u2026"));
   }
+  if (!score && error) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "card flow-score-card"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "card-head"
+    }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+      className: "kicker"
+    }, "Unusual Whales \xB7 real-time options flow"), /*#__PURE__*/React.createElement("div", {
+      className: "card-title"
+    }, "Flow Score \xB7 ", ticker))), /*#__PURE__*/React.createElement(CardNote, {
+      kind: "error"
+    }, "The flow of ", ticker, " did not load: ", error));
+  }
   if (!score) return null;
+  // Before the open, "today's" flow is the last session's: name the day.
+  const flowDay = score.session && score.session !== etTodayISO() ? `on ${fmtUSDate(score.session)}` : "today";
   if (!score.data_available) {
     return /*#__PURE__*/React.createElement("div", {
       className: "card flow-score-card"
@@ -10935,8 +11026,10 @@ function FlowScoreCard({
     className: "card-title"
   }, "Flow Score \xB7 ", ticker)), /*#__PURE__*/React.createElement("div", {
     className: "kicker",
-    title: `${score.stats.alert_count} unusual flow alerts in today's session`
-  }, score.stats.alert_count, " alerts today")), /*#__PURE__*/React.createElement("div", {
+    title: `${score.stats.alert_count} unusual flow alerts in the session shown`
+  }, score.stats.alert_count, " alerts ", flowDay)), error && /*#__PURE__*/React.createElement(CardNote, {
+    kind: "error"
+  }, "The last refresh failed, so this is an earlier read: ", error), /*#__PURE__*/React.createElement("div", {
     className: `flow-verdict ${score.verdict_class}`
   }, /*#__PURE__*/React.createElement("div", {
     className: "flow-verdict-label",
@@ -10958,14 +11051,14 @@ function FlowScoreCard({
     className: "flow-overall-stats"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flow-stat-row",
-    title: "Total call premium traded today across all unusual flow alerts"
+    title: `Total call premium traded ${flowDay} across all unusual flow alerts`
   }, /*#__PURE__*/React.createElement("span", {
     className: "flow-stat-lbl"
   }, "Call premium"), /*#__PURE__*/React.createElement("span", {
     className: "flow-stat-val up"
   }, fmt$M(score.stats.total_call_premium))), /*#__PURE__*/React.createElement("div", {
     className: "flow-stat-row",
-    title: "Total put premium traded today across all unusual flow alerts"
+    title: `Total put premium traded ${flowDay} across all unusual flow alerts`
   }, /*#__PURE__*/React.createElement("span", {
     className: "flow-stat-lbl"
   }, "Put premium"), /*#__PURE__*/React.createElement("span", {
@@ -11010,24 +11103,11 @@ function FlowScoreCard({
     className: "flow-trades-section"
   }, /*#__PURE__*/React.createElement("button", {
     className: "flow-trades-toggle",
-    onClick: async () => {
-      const next = !showFlow;
-      setShowFlow(next);
-      if (next && !flowTrades) {
-        try {
-          setFlowTradesLoading(true);
-          const r = await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`);
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const j = await r.json();
-          setFlowTrades(j.data || []);
-        } catch (_) {
-          setFlowTrades([]);
-        } finally {
-          setFlowTradesLoading(false);
-        }
-      }
+    onClick: () => {
+      if (!showFlow && !flowTrades) loadFlowTrades();
+      setShowFlow(!showFlow);
     },
-    title: "Show or hide the trade-by-trade flow list. Each row is one unusual options trade detected by Unusual Whales today."
+    title: "Show or hide the trade-by-trade flow list. Each row is one unusual options trade detected by Unusual Whales in the session shown."
   }, showFlow ? "▾" : "▸", " ", showFlow ? "Hide" : "Show", " flow trades (", score.stats.alert_count, ")"), showFlow && /*#__PURE__*/React.createElement("div", {
     className: "flow-trades-list"
   }, flowTradesLoading && (!flowTrades || flowTrades.length === 0) && /*#__PURE__*/React.createElement("div", {
@@ -11040,9 +11120,12 @@ function FlowScoreCard({
     style: {
       padding: "10px 0"
     }
-  }, "No trades returned."), flowTrades && flowTrades.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, "No unusual trades ", flowDay, "."), flowTradesError && !flowTradesLoading && /*#__PURE__*/React.createElement(CardNote, {
+    kind: "error",
+    onRetry: loadFlowTrades
+  }, "The trades did not load: ", flowTradesError), flowTrades && flowTrades.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "flow-trades-head",
-    title: "Each row is one unusual options trade today. Sort is most-recent-first (UW default)."
+    title: `Each row is one unusual options trade ${flowDay}. Sort is most-recent-first (UW default).`
   }, /*#__PURE__*/React.createElement("span", {
     title: "Time of execution"
   }, "Time"), /*#__PURE__*/React.createElement("span", {
@@ -11139,6 +11222,7 @@ function PullbackBacktest({
       }));
     } catch {}
   }, [targetStr, minGapStr, days]);
+  const still = useStillOn(ticker, direction);
   const runBacktest = async () => {
     const tgt = parseFloat(targetStr);
     if (!isFinite(tgt) || tgt <= 0) {
@@ -11153,6 +11237,7 @@ function PullbackBacktest({
       const r = await apiFetch(url);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
+      if (!still()) return;
       if (j.error) {
         setError(j.error);
         setResult(null);
@@ -11161,16 +11246,19 @@ function PullbackBacktest({
         setError(null);
       }
     } catch (e) {
+      if (!still()) return;
       setError(String(e));
       setResult(null);
     } finally {
-      setLoading(false);
+      if (still()) setLoading(false);
     }
   };
 
   // Re-run when direction changes — different math, different sample
   useEffect(() => {
     setResult(null);
+    setError(null);
+    setLoading(false);
   }, [direction, ticker]);
   const hitRateColor = result?.hit_rate != null ? result.hit_rate >= 70 ? "up" : result.hit_rate >= 50 ? "" : "down" : "";
   return /*#__PURE__*/React.createElement("div", {
@@ -11376,8 +11464,10 @@ function TradeBuilderCard({
   useEffect(() => {
     setMultiExp(null);
     setMultiExpError(null);
+    setMultiExpLoading(false);
     setMultiExpExpanded(false);
   }, [ticker]);
+  const still = useStillOn(ticker);
   const fetchMultiExp = async () => {
     if (!apiFetch || multiExpLoading) return;
     setMultiExpLoading(true);
@@ -11386,6 +11476,7 @@ function TradeBuilderCard({
       const r = await apiFetch(`/api/trade_builder/multi_exp?symbol=${encodeURIComponent(ticker)}&max_weeks=8`);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
+      if (!still()) return;
       if (j.error) {
         setMultiExpError(j.error);
         setMultiExp(null);
@@ -11393,9 +11484,9 @@ function TradeBuilderCard({
         setMultiExp(j);
       }
     } catch (e) {
-      setMultiExpError(String(e));
+      if (still()) setMultiExpError(String(e));
     } finally {
-      setMultiExpLoading(false);
+      if (still()) setMultiExpLoading(false);
     }
   };
   // Mid prices — same logic as the rest of the dashboard
@@ -11405,13 +11496,14 @@ function TradeBuilderCard({
 
   // Math for the call-side trade (selling covered calls)
   const callStrike = callAtSug?.strike || 0;
-  const callDelta = Math.abs(callAtSug?.delta ?? 0.20);
+  // No delta quoted, no odds (v5.51): it stood in as 0.20, an invented 80%.
+  const callDelta = callAtSug?.delta ? Math.abs(callAtSug.delta) : null;
   const callBreakeven = callStrike + callMid; // assignment-adjusted breakeven
   const callPctOfStock = currentPrice > 0 ? callMid / currentPrice * 100 : 0;
   const callAnnualizedPct = FRONT_DTE > 0 && currentPrice > 0 ? callMid / currentPrice * (365 / FRONT_DTE) * 100 : 0;
   // Probability of profit: stock stays below strike at expiration.
   // Approximation: 1 - delta. (Standard short-options PoP heuristic.)
-  const callPoP = (1 - callDelta) * 100;
+  const callPoP = callDelta != null ? (1 - callDelta) * 100 : null;
   // Max profit if stock stays below strike: just the premium collected
   const callMaxProfit = callMid * 100; // per contract
   // Max upside if assigned: gain to strike + premium
@@ -11419,11 +11511,12 @@ function TradeBuilderCard({
 
   // Math for the put-side trade (selling cash-secured puts)
   const putStrike = putAtSug?.strike || 0;
-  const putDelta = Math.abs(putAtSug?.delta ?? 0.20);
+  const putDelta = putAtSug?.delta ? Math.abs(putAtSug.delta) : null;
   const putBreakeven = putStrike - putMid; // effective cost basis if assigned
   const putPctOfStock = currentPrice > 0 ? putMid / currentPrice * 100 : 0;
   const putAnnualizedPct = FRONT_DTE > 0 && putStrike > 0 ? putMid / putStrike * (365 / FRONT_DTE) * 100 : 0;
-  const putPoP = (1 - putDelta) * 100;
+  const putPoP = putDelta != null ? (1 - putDelta) * 100 : null;
+  const oddsText = (d, pop) => d != null ? `delta ${d.toFixed(2)}, PoP ${pop.toFixed(0)}%` : "no delta quoted";
   const putMaxProfit = putMid * 100;
   const putCapitalRequired = putStrike * 100; // 1 contract = 100 shares
   const putBreakevenDiscount = currentPrice > 0 ? (currentPrice - putBreakeven) / currentPrice * 100 : 0;
@@ -11530,7 +11623,7 @@ function TradeBuilderCard({
       detail: `Sell the $${callStrike.toFixed(2)} call expiring ${activeExpDate.toLocaleDateString("en-US", {
         month: "short",
         day: "numeric"
-      })} for $${callMid.toFixed(2)} (delta ${callDelta.toFixed(2)}, PoP ${callPoP.toFixed(0)}%, $${callMaxProfit.toFixed(0)} per contract).`
+      })} for $${callMid.toFixed(2)} (${oddsText(callDelta, callPoP)}, $${callMaxProfit.toFixed(0)} per contract).`
     };
   } else if (_cspEligible && putScore >= 30 && (!_ccEligible || putScore > callScore)) {
     frontRunner = {
@@ -11541,7 +11634,7 @@ function TradeBuilderCard({
       detail: `Sell the $${putStrike.toFixed(2)} put expiring ${activeExpDate.toLocaleDateString("en-US", {
         month: "short",
         day: "numeric"
-      })} for $${putMid.toFixed(2)} (delta ${putDelta.toFixed(2)}, PoP ${putPoP.toFixed(0)}%, $${putMaxProfit.toFixed(0)} per contract). Effective cost basis if assigned: $${putBreakeven.toFixed(2)}.`
+      })} for $${putMid.toFixed(2)} (${oddsText(putDelta, putPoP)}, $${putMaxProfit.toFixed(0)} per contract). Effective cost basis if assigned: $${putBreakeven.toFixed(2)}.`
     };
   } else if (_ccEligible && _cspEligible && callScore >= 30 && putScore >= 30) {
     // Both pass threshold and tied on score — pick whichever has higher annualized.
@@ -11631,7 +11724,7 @@ function TradeBuilderCard({
     title: "Strike picked by the dashboard's 0.20-delta target. The call you'd sell."
   }, "$", callStrike.toFixed(2), " ", /*#__PURE__*/React.createElement("span", {
     className: "trade-side-strike-meta"
-  }, ((callStrike / currentPrice - 1) * 100).toFixed(1), "% OTM \xB7 ", callDelta.toFixed(2), "\u0394")), /*#__PURE__*/React.createElement("div", {
+  }, ((callStrike / currentPrice - 1) * 100).toFixed(1), "% OTM \xB7 ", callDelta != null ? callDelta.toFixed(2) : "—", "\u0394")), /*#__PURE__*/React.createElement("div", {
     className: "trade-side-rows"
   }, /*#__PURE__*/React.createElement("div", {
     className: "trade-row",
@@ -11663,7 +11756,7 @@ function TradeBuilderCard({
     className: "trade-lbl"
   }, "PoP"), /*#__PURE__*/React.createElement("span", {
     className: `trade-val ${callPoP > 70 ? "up" : ""}`
-  }, callPoP.toFixed(0), "%")), /*#__PURE__*/React.createElement("div", {
+  }, callPoP != null ? callPoP.toFixed(0) + "%" : "—")), /*#__PURE__*/React.createElement("div", {
     className: "trade-row",
     title: "Stock price at which the trade breaks even on assignment. = strike + premium collected. Above this, you start losing on the underlying."
   }, /*#__PURE__*/React.createElement("span", {
@@ -11698,7 +11791,7 @@ function TradeBuilderCard({
     title: "Strike picked by the dashboard's 0.20-delta target. The put you'd sell."
   }, "$", putStrike.toFixed(2), " ", /*#__PURE__*/React.createElement("span", {
     className: "trade-side-strike-meta"
-  }, ((1 - putStrike / currentPrice) * 100).toFixed(1), "% OTM \xB7 ", putDelta.toFixed(2), "\u0394")), /*#__PURE__*/React.createElement("div", {
+  }, ((1 - putStrike / currentPrice) * 100).toFixed(1), "% OTM \xB7 ", putDelta != null ? putDelta.toFixed(2) : "—", "\u0394")), /*#__PURE__*/React.createElement("div", {
     className: "trade-side-rows"
   }, /*#__PURE__*/React.createElement("div", {
     className: "trade-row",
@@ -11730,7 +11823,7 @@ function TradeBuilderCard({
     className: "trade-lbl"
   }, "PoP"), /*#__PURE__*/React.createElement("span", {
     className: `trade-val ${putPoP > 70 ? "up" : ""}`
-  }, putPoP.toFixed(0), "%")), /*#__PURE__*/React.createElement("div", {
+  }, putPoP != null ? putPoP.toFixed(0) + "%" : "—")), /*#__PURE__*/React.createElement("div", {
     className: "trade-row",
     title: "Effective cost basis if assigned: strike - premium. The price per share you'd own the stock at if put to you."
   }, /*#__PURE__*/React.createElement("span", {
@@ -12201,6 +12294,10 @@ function PullbackProfileCard({
   // Historical pullback profile — fetch once per ticker
   useEffect(() => {
     let cancelled = false;
+    // The last symbol's statistics and session go at once (v5.51).
+    setData(null);
+    setBasingData(null);
+    setError(null);
     (async () => {
       setLoading(true);
       try {
@@ -12690,6 +12787,8 @@ function BasingCard({
   };
   useEffect(() => {
     let cancelled = false;
+    setData(null);
+    setError(null); // the last symbol's levels go at once (v5.51)
     const tick = async () => {
       // Outside market hours: still fetch once on mount so we can show
       // a snapshot, but don't keep polling.
@@ -13283,22 +13382,19 @@ function PositionsCard({
   // pnlPct, dte, status }. Status is "live" if we can value via chain,
   // "estimate" if we used Black-Scholes, "stale" if we have no data.
   function valuate(p) {
+    // A P/L needs both ends (v5.51): with either price missing it is null.
     if (p.closed) {
-      const pnl = p.qty * ((p.closedPremium ?? 0) - (p.entryPremium ?? 0));
+      const known = p.closedPremium != null && p.entryPremium != null;
+      const pnl = known ? p.qty * (p.closedPremium - p.entryPremium) : null;
       return {
         currentPremium: p.closedPremium,
         pnl,
-        pnlPct: pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100,
+        pnlPct: known ? pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100 : null,
         dte: 0,
         status: "closed"
       };
     }
-    const today = new Date();
-    let dte = 0;
-    if (p.expiration) {
-      const exp = new Date(p.expiration + "T16:00:00");
-      dte = Math.max(0, Math.round((exp - today) / 86400000));
-    }
+    const dte = Math.max(0, daysUntil(p.expiration) || 0);
     const onActiveTicker = (p.ticker || "").toUpperCase() === ticker.toUpperCase();
     let currentPremium = null;
     let status = "stale";
@@ -13309,11 +13405,12 @@ function PositionsCard({
       }
     } else if (onActiveTicker) {
       // Try chain match first (same expiration)
-      const expMatches = p.expiration === activeExpDate.toISOString().slice(0, 10);
+      const expMatches = p.expiration === isoDay(activeExpDate);
       const map = p.type === "call" ? callMap : putMap;
       const row = map[skey(p.strike)];
       if (expMatches && row) {
-        const mid = row.bid > 0 ? (row.bid + row.ask) / 2 : row.last || row.ask || 0;
+        // No bid under a live ask is half the ask, never the last trade (v5.51).
+        const mid = row.ask > 0 ? ((row.bid || 0) + row.ask) / 2 : row.bid || row.last || 0;
         currentPremium = mid;
         status = "live";
       } else if (bsPrice && p.iv && dte > 0) {
@@ -13322,11 +13419,11 @@ function PositionsCard({
         status = "estimate";
       }
     }
-    let pnl = 0,
-      pnlPct = 0;
-    if (currentPremium != null) {
-      pnl = p.qty * (currentPremium - (p.entryPremium ?? 0));
-      const cost = Math.abs(p.qty * (p.entryPremium ?? 0));
+    let pnl = null,
+      pnlPct = null;
+    if (currentPremium != null && p.entryPremium != null) {
+      pnl = p.qty * (currentPremium - p.entryPremium);
+      const cost = Math.abs(p.qty * p.entryPremium);
       pnlPct = cost > 0 ? pnl / cost * 100 : 0;
     }
     // Pull live delta from chain row when available — used for roll
@@ -13407,19 +13504,19 @@ function PositionsCard({
   const aggPnl = visible.reduce((acc, p) => {
     if (p.closed) return acc;
     const v = valuate(p);
-    if (v.status === "live" || v.status === "estimate") acc.total += v.pnl;
+    if (v.pnl != null) acc.total += v.pnl;
     return acc;
   }, {
     total: 0
   });
   function addPosition(p) {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    setPositions(list => [...list, {
+    setPositions(list => [...list, window.JournalUtil.readPosition({
       ...p,
       id,
       closed: false,
       entryDate: p.entryDate || new Date().toISOString().slice(0, 10)
-    }]);
+    })]);
     setShowAdd(false);
   }
   function deletePosition(id) {
@@ -13427,6 +13524,7 @@ function PositionsCard({
     setPositions(list => list.filter(p => p.id !== id));
   }
   function closePosition(p) {
+    if (sending.current.has(p.id)) return; // the second click of a double click
     const v = valuate(p);
     const suggested = v.currentPremium != null ? v.currentPremium.toFixed(2) : "";
     const promptMsg = `Closing ${p.ticker} ${p.type} ${p.strike ? "$" + p.strike : ""}\n\nClose price ($/share or $/contract):`;
@@ -13437,11 +13535,48 @@ function PositionsCard({
       alert("Invalid number.");
       return;
     }
+    const done = {
+      ...p,
+      closed: true,
+      status: "closed",
+      closedPremium,
+      closedDate: mcEtToday(),
+      closedAt: new Date().toISOString(),
+      journaled: p.type === "stock" ? undefined : false
+    };
+    setPositions(list => list.map(x => x.id === p.id ? done : x));
+    journal(done);
+  }
+
+  // Writes a closed option to the trade journal, which is what the win rate
+  // counts (v5.51: nothing ever did). The row says it is missing there, and
+  // why, until the server has it. A second click finds the first one here;
+  // sending it again later is the same trade to the server.
+  const sending = React.useRef(new Set());
+  async function journal(p) {
+    const trade = window.JournalUtil.closedTrade(p);
+    if (!trade || sending.current.has(p.id)) return;
+    sending.current.add(p.id);
+    let why = null;
+    try {
+      await okJson(await apiFetch("/api/trade_journal", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(trade)
+      }));
+      window.dispatchEvent(new CustomEvent("jerry:position-closed", {
+        detail: trade
+      }));
+    } catch (e) {
+      why = String(e.message || e);
+    }
+    sending.current.delete(p.id);
     setPositions(list => list.map(x => x.id === p.id ? {
       ...x,
-      closed: true,
-      closedPremium,
-      closedDate: new Date().toISOString().slice(0, 10)
+      journaled: !why,
+      journalError: why
     } : x));
   }
   return /*#__PURE__*/React.createElement("div", {
@@ -13524,16 +13659,22 @@ function PositionsCard({
       className: "pos-qty"
     }, Math.abs(p.qty / (p.type === "stock" ? 1 : 100)), "\xD7 ", p.type === "stock" ? "shares" : "ctr")), /*#__PURE__*/React.createElement("div", {
       className: "pos-line2"
-    }, /*#__PURE__*/React.createElement("span", null, "Entry ", /*#__PURE__*/React.createElement("b", null, "$", (p.entryPremium ?? 0).toFixed(2))), v.currentPremium != null && /*#__PURE__*/React.createElement("span", null, "Now ", /*#__PURE__*/React.createElement("b", null, "$", v.currentPremium.toFixed(2))), v.currentDelta != null && /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, "Entry ", /*#__PURE__*/React.createElement("b", null, p.entryPremium != null ? `$${p.entryPremium.toFixed(2)}` : "—")), v.currentPremium != null && /*#__PURE__*/React.createElement("span", null, "Now ", /*#__PURE__*/React.createElement("b", null, "$", v.currentPremium.toFixed(2))), v.currentDelta != null && /*#__PURE__*/React.createElement("span", {
       title: "Live |delta| of the position. For short OTM options 0.20-0.30 is the entry zone; > 0.40 with low DTE is a roll trigger."
     }, "|\u0394| ", /*#__PURE__*/React.createElement("b", null, Math.abs(v.currentDelta).toFixed(2))), /*#__PURE__*/React.createElement("span", {
       className: "pos-status"
     }, v.status === "live" ? "● live" : v.status === "estimate" ? "○ estimate" : v.status === "closed" ? "✓ closed" : "load " + p.ticker)), v.rollFlag && /*#__PURE__*/React.createElement("div", {
       className: "pos-roll-flag",
       title: "Position is approaching in-the-money near expiration. Common short-options heuristic: roll out (and possibly down for puts, up for calls) when DTE < 7 and |\u0394| > 0.40 to defer assignment and collect more premium."
-    }, "\u26A0 ", v.rollFlag)), /*#__PURE__*/React.createElement("div", {
+    }, "\u26A0 ", v.rollFlag), p.closed && p.journaled === false && !sending.current.has(p.id) && /*#__PURE__*/React.createElement("div", {
+      className: "pos-roll-flag",
+      title: "The win rate, the P/L chart and the CSV export count only what is in the trade journal."
+    }, "Not saved to the trade journal: ", window.JournalUtil.closedTrade(p) ? /*#__PURE__*/React.createElement(React.Fragment, null, p.journalError || "the page was closed first", " ", /*#__PURE__*/React.createElement("button", {
+      className: "pos-action",
+      onClick: () => journal(p)
+    }, "Save again")) : "its entry price is missing")), /*#__PURE__*/React.createElement("div", {
       className: "pos-row-pnl"
-    }, v.currentPremium != null ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    }, v.pnl != null ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
       className: `pos-pnl ${v.pnl >= 0 ? "up" : "down"}`
     }, v.pnl >= 0 ? "+" : "", "$", v.pnl.toFixed(2)), /*#__PURE__*/React.createElement("div", {
       className: `pos-pnl-pct ${v.pnl >= 0 ? "up" : "down"}`
@@ -13567,10 +13708,10 @@ function AddPositionForm({
     side: "short",
     // long | short
     qty: 1,
-    // number of contracts (or 100-share blocks for stock)
+    // number of contracts (or shares of stock)
     strike: "",
     entryPremium: "",
-    expiration: activeExpDate.toISOString().slice(0, 10),
+    expiration: isoDay(activeExpDate),
     iv: ""
   });
   function setField(k, v) {
@@ -13588,7 +13729,7 @@ function AddPositionForm({
         qty: 1,
         strike: sugCall.toFixed(2),
         entryPremium: ((callAtSug.bid + callAtSug.ask) / 2 || callAtSug.last || 0).toFixed(2),
-        expiration: activeExpDate.toISOString().slice(0, 10),
+        expiration: isoDay(activeExpDate),
         iv: callAtSug.iv ? callAtSug.iv.toFixed(3) : ""
       }));
     } else {
@@ -13599,7 +13740,7 @@ function AddPositionForm({
         qty: 1,
         strike: sugPut.toFixed(2),
         entryPremium: ((putAtSug.bid + putAtSug.ask) / 2 || putAtSug.last || 0).toFixed(2),
-        expiration: activeExpDate.toISOString().slice(0, 10),
+        expiration: isoDay(activeExpDate),
         iv: putAtSug.iv ? putAtSug.iv.toFixed(3) : ""
       }));
     }
@@ -13656,7 +13797,7 @@ function AddPositionForm({
     value: "short"
   }, "Short / Sold"), /*#__PURE__*/React.createElement("option", {
     value: "long"
-  }, "Long / Bought"))), /*#__PURE__*/React.createElement("label", null, /*#__PURE__*/React.createElement("span", null, "Qty (", form.type === "stock" ? "shares × 100" : "contracts", ")"), /*#__PURE__*/React.createElement("input", {
+  }, "Long / Bought"))), /*#__PURE__*/React.createElement("label", null, /*#__PURE__*/React.createElement("span", null, "Qty (", form.type === "stock" ? "shares" : "contracts", ")"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "1",
     step: "1",
@@ -13932,7 +14073,8 @@ function MarketEarningsCard({
   }, "Implied move"), /*#__PURE__*/React.createElement("span", {
     className: "mc-stat-v accent"
   }, extra ? extra.implied_move_pct == null ? "—" : `±${extra.implied_move_pct}%` : "…")), /*#__PURE__*/React.createElement("div", {
-    className: "mc-stat"
+    className: "mc-stat",
+    title: "Average move on the recent reports (up to 8), up or down: from the close before each one to the close after it."
   }, /*#__PURE__*/React.createElement("span", {
     className: "mc-stat-k"
   }, "Avg post-ER"), /*#__PURE__*/React.createElement("span", {
@@ -13956,6 +14098,7 @@ function MarketCalendarCard({
   const [loadingE, setLoadingE] = useState(false);
   const [loadingM, setLoadingM] = useState(false);
   const [err, setErr] = useState(null);
+  const [econErr, setEconErr] = useState(null);
   const [extras, setExtras] = useState({}); // symbol -> {implied_move_pct, ...}
   const [liveQ, setLiveQ] = useState({}); // symbol -> {last, open, chg}
   const [expanded, setExpanded] = useState({}); // symbol -> bool
@@ -13973,15 +14116,18 @@ function MarketCalendarCard({
   const loadEarn = () => {
     setLoadingE(true);
     setErr(null);
-    apiFetch("/api/market_calendar/earnings?days=35").then(r => r.json()).then(d => {
+    apiFetch("/api/market_calendar/earnings?days=35").then(okJson).then(d => {
       setEarn(d);
-    }).catch(e => setErr(String(e))).finally(() => setLoadingE(false));
+      setErr(d.error || null);
+    }).catch(e => setErr(e.message || String(e))).finally(() => setLoadingE(false));
   };
   const loadEcon = () => {
     setLoadingM(true);
-    apiFetch("/api/market_calendar/economic?days=28").then(r => r.json()).then(d => {
+    setEconErr(null);
+    apiFetch("/api/market_calendar/economic?days=28").then(okJson).then(d => {
       setEcon(d);
-    }).catch(() => {}).finally(() => setLoadingM(false));
+      setEconErr(d.error || null);
+    }).catch(e => setEconErr(e.message || String(e))).finally(() => setLoadingM(false));
   };
   useEffect(() => {
     loadEarn();
@@ -14307,7 +14453,7 @@ function MarketCalendarCard({
     }, /*#__PURE__*/React.createElement("i", null), /*#__PURE__*/React.createElement("i", null)) : /*#__PURE__*/React.createElement("div", {
       className: "mc-col-empty"
     }, "\u2014")));
-  })), !loadingE && entries.length === 0 ? /*#__PURE__*/React.createElement("div", {
+  })), !loadingE && !err && entries.length === 0 ? /*#__PURE__*/React.createElement("div", {
     className: "mc-empty-all"
   }, "No watchlist earnings found in the next 4 weeks.") : null), /*#__PURE__*/React.createElement("div", {
     className: "card mc-card mc-econ"
@@ -14335,9 +14481,9 @@ function MarketCalendarCard({
     onClick: loadEcon,
     disabled: loadingM,
     title: "Reload events"
-  }, loadingM ? "…" : "↻"))), econ && econ.error ? /*#__PURE__*/React.createElement("div", {
+  }, loadingM ? "…" : "↻"))), econErr ? /*#__PURE__*/React.createElement("div", {
     className: "mc-error"
-  }, "Economic data unavailable: ", econ.error) : null, econByDate.length === 0 && !loadingM ? /*#__PURE__*/React.createElement("div", {
+  }, "Economic data unavailable: ", econErr) : null, econByDate.length === 0 && !loadingM && !econErr ? /*#__PURE__*/React.createElement("div", {
     className: "mc-empty-all"
   }, "No events at this importance level.") : null, /*#__PURE__*/React.createElement("div", {
     className: "mc-econ-list"
@@ -15695,6 +15841,7 @@ function ExtremeRail({
   // a loading rail empty would collapse it on every page load and snap the
   // frame open again a second later.
   const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
   const vpRef = useRef(null);
 
   // Data source. Scan kinds: candidate set from the shared watchlist board,
@@ -15712,14 +15859,15 @@ function ExtremeRail({
             if (d) setLoaded(true);
           }
         } else {
-          const r = await apiFetch(cfg.source);
-          const d = await r.json();
+          const d = await okJson(await apiFetch(cfg.source));
           if (!stop) {
             setSrvRows(d && d.rows || []);
             if (d && Array.isArray(d.rows)) setLoaded(true);
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        if (!stop) setFailed(true);
+      } // the rows already here stay
       if (!stop) t = setTimeout(load, isScan ? 60000 : 30000);
     };
     load();
@@ -15856,6 +16004,7 @@ function ExtremeRail({
     return () => document.body.classList.remove(cls);
   }, [kind, railEmpty]);
   if (!rows.length) {
+    const note = loaded ? cfg.emptyNote || "No names on this list right now." : failed ? "This list did not load. Trying again shortly." : "Loading this list…";
     // Daily rails keep their frame with a note (pre-open nothing qualifies —
     // vanishing read as a missing feature); 52W rails simply hide. In panel
     // form nothing may vanish: the tab you picked must answer, even if the
@@ -15864,7 +16013,7 @@ function ExtremeRail({
       return /*#__PURE__*/React.createElement("div", {
         className: "hlc-list hlc-empty",
         title: cfg.emptyTip || cfg.headTip
-      }, cfg.emptyNote || "No names on this list right now.");
+      }, note);
     }
     if (!cfg.emptyNote) return null;
     return /*#__PURE__*/React.createElement("div", {
@@ -15876,7 +16025,7 @@ function ExtremeRail({
     }, cfg.heading), /*#__PURE__*/React.createElement("div", {
       className: "lrail-empty",
       title: cfg.emptyTip
-    }, cfg.emptyNote));
+    }, note));
   }
   const colH = Math.max(vpH || 0, rows.length * 62);
   const dur = Math.max(16, Math.round(colH / 35)); // ~35 px/s scroll
@@ -16020,6 +16169,7 @@ function HighLowCard({
     className: "hlc-body",
     title: cur.tip
   }, /*#__PURE__*/React.createElement(ExtremeRail, {
+    key: kind,
     kind: kind,
     variant: "panel",
     apiFetch: apiFetch,
@@ -16578,6 +16728,7 @@ function MarketContextBar({
   onOpenBreadth
 }) {
   const [ctx, setCtx] = useState(null);
+  const [ctxFailed, setCtxFailed] = useState(false);
   const [board, setBoard] = useState(null);
   useEffect(() => {
     let stop = false,
@@ -16587,7 +16738,9 @@ function MarketContextBar({
       try {
         const d = await sharedJson(apiFetch, u, Math.min(ms / 2, 30000));
         if (!stop) set(d);
-      } catch (_) {}
+      } catch (_) {
+        if (!stop && set === setCtx) setCtxFailed(true);
+      }
       if (!stop) ref.id = setTimeout(() => grab(u, set, ms, ref), document.hidden ? ms * 3 : ms);
     };
     const r1 = {},
@@ -16621,7 +16774,9 @@ function MarketContextBar({
   const gamma = ctx && ctx.gamma;
   const macro = ctx && ctx.macro || [];
   const earn = ctx && ctx.earnings_soon || [];
-  const quiet = !macro.length && !earn.length;
+  // "Nothing today" is only said by an answer that looked (v5.51).
+  const looked = !!ctx && !ctx.error && Array.isArray(ctx.macro);
+  const quiet = looked && !macro.length && !earn.length;
   const maxNet = Math.max(1, ...rotation.map(r => Math.abs(r.net)));
   return /*#__PURE__*/React.createElement("div", {
     className: "mctx"
@@ -16639,7 +16794,10 @@ function MarketContextBar({
     className: "mctx-events"
   }, quiet && /*#__PURE__*/React.createElement("span", {
     className: "mctx-quiet"
-  }, "No major catalysts today"), macro.map((e, i) => /*#__PURE__*/React.createElement("span", {
+  }, "No major catalysts today"), !looked && /*#__PURE__*/React.createElement("span", {
+    className: "mctx-quiet",
+    title: "Macro events and watchlist earnings could not be read. It is asked for again every two minutes."
+  }, ctx || ctxFailed ? "Today's catalysts did not load" : "Reading today's catalysts…"), macro.map((e, i) => /*#__PURE__*/React.createElement("span", {
     key: i,
     className: "mctx-ev",
     title: `${e.event} — ${e.today ? "today " + (e.time || "") : "tomorrow"}. High-impact macro; expect a volatility spike.`
@@ -16855,13 +17013,17 @@ function PicksJournalCard({
   onSwitchTicker
 }) {
   const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
   const load = React.useCallback(async () => {
     try {
-      const r = await apiFetch("/api/pick_journal");
-      const d = await r.json();
-      setData(d);
-    } catch (_) {}
+      setData(await okJson(await apiFetch("/api/pick_journal", {
+        noCache: true
+      })));
+      setErr(null);
+    } catch (e) {
+      setErr("Your picks did not load: " + e.message);
+    }
     setLoading(false);
   }, [apiFetch]);
   useEffect(() => {
@@ -16884,14 +17046,16 @@ function PicksJournalCard({
   }, [load]);
   const del = async id => {
     try {
-      await apiFetch("/api/pick_journal/delete", {
+      await okJson(await apiFetch("/api/pick_journal/delete", {
         method: "POST",
         body: JSON.stringify({
           id
         })
-      });
+      }));
       load();
-    } catch (_) {}
+    } catch (e) {
+      setErr("Not removed: " + e.message);
+    }
   };
   const picks = data && data.picks || [];
   const stats = useMemo(() => {
@@ -16925,12 +17089,19 @@ function PicksJournalCard({
     className: stats.hit >= 50 ? "up" : "down"
   }, stats.hit, "%")) : null, stats.avg != null ? /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 avg ", /*#__PURE__*/React.createElement("b", {
     className: stats.avg >= 0 ? "up" : "down"
-  }, stats.avg > 0 ? "+" : "", stats.avg, "%"), " toward thesis") : null)), !picks.length ? /*#__PURE__*/React.createElement(CardNote, {
+  }, stats.avg > 0 ? "+" : "", stats.avg, "%"), " toward thesis") : null)), err && /*#__PURE__*/React.createElement(CardNote, {
+    kind: "error",
+    onRetry: load
+  }, err), !picks.length ? !err && /*#__PURE__*/React.createElement(CardNote, {
     kind: "empty"
   }, "No picks logged yet. On the Market Posture card up top, hit the \uFF0B on an early mover to snapshot it here \u2014 price, time, the ticket and the full reasoning.") : /*#__PURE__*/React.createElement("div", {
     className: "pj-list"
   }, picks.map(p => {
     const t = p.pct_toward;
+    // A radar signal has a plan instead of a ticket, and said which
+    // way in `side` alone until v5.51.
+    const radar = p.kind === "radar",
+      dir = p.dir || p.side || "?";
     return /*#__PURE__*/React.createElement("div", {
       key: p.id,
       className: "pj-entry"
@@ -16945,7 +17116,7 @@ function PicksJournalCard({
       title: "When you logged it"
     }, pjWhen(p.saved_at)), /*#__PURE__*/React.createElement("span", {
       className: `pj-tkt ${p.action === "buy" ? "buy" : "sell"}`
-    }, p.ticket), t != null && /*#__PURE__*/React.createElement("span", {
+    }, radar ? `Radar ${dir} · stop $${pj2(p.stop)} · T1 $${pj2(p.t1)} · T2 $${pj2(p.t2)}` : p.ticket), t != null && /*#__PURE__*/React.createElement("span", {
       className: `pj-move ${t >= 0 ? "up" : "down"}`,
       title: "Move toward the pick's thesis since you logged it (long \u2192 up is good, short \u2192 down is good)"
     }, t > 0 ? "+" : "", t, "%"), /*#__PURE__*/React.createElement("button", {
@@ -16955,9 +17126,9 @@ function PicksJournalCard({
       "aria-label": "Delete"
     }, "\u2715")), /*#__PURE__*/React.createElement("div", {
       className: "pj-row2"
-    }, "logged @ ", /*#__PURE__*/React.createElement("b", null, "$", pj2(p.price)), p.now_price != null && /*#__PURE__*/React.createElement(React.Fragment, null, " \u2192 now ", /*#__PURE__*/React.createElement("b", null, "$", pj2(p.now_price))), " · ", p.dir || "?", " \xB7 ", p.swing_pct != null ? Math.round(p.swing_pct) : "?", "% into a ", p.swing_med_pct != null ? Math.round(p.swing_med_pct) : "?", "% move", p.edge != null && /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 edge ", p.edge > 0 ? "+" : "", p.edge), p.posture ? /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 ", p.posture, p.score != null ? ` (${p.score})` : "") : null, p.regime ? ` · ${p.regime}` : ""), p.why && /*#__PURE__*/React.createElement("div", {
+    }, "logged @ ", /*#__PURE__*/React.createElement("b", null, "$", pj2(p.price)), p.now_price != null && /*#__PURE__*/React.createElement(React.Fragment, null, " \u2192 now ", /*#__PURE__*/React.createElement("b", null, "$", pj2(p.now_price))), " · ", dir, " \xB7 ", radar ? `score ${p.score ?? "?"}` : /*#__PURE__*/React.createElement(React.Fragment, null, p.swing_pct != null ? Math.round(p.swing_pct) : "?", "% into a ", p.swing_med_pct != null ? Math.round(p.swing_med_pct) : "?", "% move"), p.edge != null && /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 edge ", p.edge > 0 ? "+" : "", p.edge), p.posture ? /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 ", p.posture, p.score != null ? ` (${p.score})` : "") : null, p.regime ? ` · ${p.regime}` : ""), (p.why || p.note) && /*#__PURE__*/React.createElement("div", {
       className: "pj-why"
-    }, p.why));
+    }, p.why || p.note));
   })));
 }
 
@@ -17527,7 +17698,7 @@ function ShortcutsSheet({
   onClose
 }) {
   if (!open) return null;
-  const rows = [["⌘K  or  /", "Open the command palette (tickers, tabs, actions)"], ["[  and  ]", "Previous / next tab"], ["F", "Focus — shrink the top frame to one strip of numbers; press again to restore it"], ["?", "This shortcuts sheet"], ["esc", "Close any dialog"]];
+  const rows = [["⌘K  or  /", "Open the command palette (tickers, tabs, actions)"], ["A – Z", "Start typing a ticker"], ["[  and  ]", "Previous / next tab"], ["{  and  }", "Previous / next expiration"], ["1 – 9", "Select the strategy of that rank"], ["F", "Focus — shrink the top frame to one strip of numbers; press again to restore it"], ["?", "This shortcuts sheet"], ["esc", "Close any dialog"]];
   return /*#__PURE__*/React.createElement("div", {
     className: "cp-backdrop",
     onClick: onClose
@@ -17946,7 +18117,7 @@ function PfComponentDetail({
   return /*#__PURE__*/React.createElement("div", {
     className: "pf-detail"
   }, k === "execution_hurdle" && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(PfKv, {
-    items: [["Market cap", pfBig(cur.market_cap)], ["Enterprise value", pfBig(cur.enterprise_value)], ["Revenue (TTM)", pfBig(cur.revenue_ttm)], ["Implied revenue CAGR", pfFmt(cur.implied_rev_cagr_pct, 1, "%"), "Revenue growth the current EV requires under the assumptions below (reverse DCF, bisection-solved)."], ["Consensus growth (FY0/FY1 blend)", pfFmt(cur.consensus_rev_growth_pct, 1, "%")], ["Delivered 3y CAGR", pfFmt(cur.revenue_cagr_3y_pct, 1, "%")], ["Gap vs consensus", pfSign(bm.gap_vs_consensus_pp, 1, "pp"), "Positive = the price demands MORE than analysts model."], ["Gap vs history", pfSign(bm.gap_vs_history_pp, 1, "pp")], ["Required FCF margin", pfFmt(cur.required_fcf_margin_pct, 1, "%")], ["FCF margin now / best-3y", `${pfFmt(cur.fcf_margin_ttm_pct, 1, "%")} / ${pfFmt(cur.fcf_margin_best_pct, 1, "%")}`]]
+    items: [["Market cap", pfBig(cur.market_cap)], ["Enterprise value", pfBig(cur.enterprise_value)], ["Revenue (TTM)", pfBig(cur.revenue_ttm)], ["Implied revenue CAGR", `${cur.implied_edge || ""}${pfFmt(cur.implied_rev_cagr_pct, 1, "%")}`, "Revenue growth the current EV requires under the assumptions below (reverse DCF, bisection-solved)."], ["Consensus growth (FY0/FY1 blend)", pfFmt(cur.consensus_rev_growth_pct, 1, "%")], ["Delivered 3y CAGR", pfFmt(cur.revenue_cagr_3y_pct, 1, "%")], ["Gap vs consensus", pfSign(bm.gap_vs_consensus_pp, 1, "pp"), "Positive = the price demands MORE than analysts model."], ["Gap vs history", pfSign(bm.gap_vs_history_pp, 1, "pp")], ["Required FCF margin", `${cur.required_edge || ""}${pfFmt(cur.required_fcf_margin_pct, 1, "%")}`], ["FCF margin now / best-3y", `${pfFmt(cur.fcf_margin_ttm_pct, 1, "%")} / ${pfFmt(cur.fcf_margin_best_pct, 1, "%")}`]]
   }), /*#__PURE__*/React.createElement("div", {
     className: "pf-asm"
   }, /*#__PURE__*/React.createElement("span", {
@@ -18013,7 +18184,7 @@ function PfComponentDetail({
     key: i,
     className: "pf-check-item"
   }, "\u2610 ", t)))), k === "valuation_stretch" && /*#__PURE__*/React.createElement(PfKv, {
-    items: [["Forward P/E", pfFmt(cur.forward_pe, 1, "×")], ["EV/Revenue", pfFmt(cur.ev_to_revenue, 1, "×")], ["EV/EBITDA", pfFmt(cur.ev_to_ebitda, 1, "×")], ["PEG", pfFmt(cur.peg, 2)], ["Price/FCF", pfFmt(cur.price_to_fcf, 1, "×")], ["FCF yield", pfFmt(cur.fcf_yield_pct, 2, "%")], ["EV/S percentile (own 3y, trailing)", pfFmt(bm.evs_hist_pctile, 0)], ["P/E percentile (own 3y, trailing)", pfFmt(bm.pe_hist_pctile, 0)], ["vs peers (fwd P/E pctile)", bm.peer_fwd_pe_pctile != null ? `${Math.round(bm.peer_fwd_pe_pctile)} (median ${pfFmt(bm.peer_median_fwd_pe, 1, "×")})` : null], ["Multiple expansion 30/90/180d", bm.evs_expansion_pct ? `${pfSign(bm.evs_expansion_pct.d30, 0)} / ${pfSign(bm.evs_expansion_pct.d90, 0)} / ${pfSign(bm.evs_expansion_pct.d180, 0)}` : null]]
+    items: [["Forward P/E", pfFmt(cur.forward_pe, 1, "×")], ["EV/Revenue", pfFmt(cur.ev_to_revenue, 1, "×")], ["EV/EBITDA", pfFmt(cur.ev_to_ebitda, 1, "×")], ["PEG", pfFmt(cur.peg, 2)], ["Price/FCF", pfFmt(cur.price_to_fcf, 1, "×")], ["FCF yield", pfFmt(cur.fcf_yield_pct, 2, "%")], [`EV/S percentile (own ${bm.evs_hist_years || 3}y, trailing)`, pfFmt(bm.evs_hist_pctile, 0), "Needs a year of daily multiples from SEC filings; a foreign filer without them shows none."], [`P/E percentile (own ${bm.evs_hist_years || 3}y, trailing)`, pfFmt(bm.pe_hist_pctile, 0)], ["vs peers (fwd P/E pctile)", bm.peer_fwd_pe_pctile != null ? `${Math.round(bm.peer_fwd_pe_pctile)} (median ${pfFmt(bm.peer_median_fwd_pe, 1, "×")})` : null], ["Multiple expansion 30/90/180d", bm.evs_expansion_pct ? `${pfSign(bm.evs_expansion_pct.d30, 0)} / ${pfSign(bm.evs_expansion_pct.d90, 0)} / ${pfSign(bm.evs_expansion_pct.d180, 0)}` : null]]
   }), k === "expectations_gap" && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(PfKv, {
     items: [["Consensus EPS (this qtr)", cur.consensus_eps != null ? `$${Number(cur.consensus_eps).toFixed(2)} (${cur.consensus_eps_analysts || "?"} analysts)` : null], ["Consensus revenue", pfBig(cur.consensus_revenue)], ["EPS revisions 7/30/90d", cur.eps_rev_pct ? `${pfSign(cur.eps_rev_pct.d7)} / ${pfSign(cur.eps_rev_pct.d30)} / ${pfSign(cur.eps_rev_pct.d90)}` : null], ["Up / down revisions (30d)", cur.revisions_up_30d != null ? `${cur.revisions_up_30d} / ${cur.revisions_down_30d}` : null], ["Estimate dispersion", pfFmt(cur.eps_dispersion_pct, 1, "%"), "(high − low) / |avg|. TIGHT dispersion = a crowded single-point consensus."], ["Required acceleration", pfSign(cur.required_accel_pp, 1, "pp"), "Consensus quarter growth minus the growth actually delivered last quarter."]]
   }), /*#__PURE__*/React.createElement("div", {
@@ -18119,15 +18290,20 @@ function PerfectionCard({
     if (bust) u += `&_r=${bust}`;
     return u;
   };
+  const still = useStillOn(ticker);
   const load = (withAsm, bust) => {
     setLoading(true);
     setErr(null);
     sharedJson(apiFetch, url(withAsm, bust), 10 * 60 * 1000).then(x => {
-      setD(x);
-      setLoading(false);
+      if (still()) {
+        setD(x);
+        setLoading(false);
+      }
     }).catch(e => {
-      setErr(String(e));
-      setLoading(false);
+      if (still()) {
+        setErr(String(e));
+        setLoading(false);
+      }
     });
   };
   useEffect(() => {
@@ -18727,7 +18903,7 @@ function ExpectedMoveCard({
     className: `emx-chip ${prevDelta > 0 ? "warn" : "up"}`
   }, prevDelta > 0 ? "+" : "", prevDelta, " pts since ", fmtUSDate(cmp.prev.date))), cmp.post_earnings_avg_pct != null && /*#__PURE__*/React.createElement("div", {
     className: "emx-cmp-row",
-    title: `Average absolute move the stock ACTUALLY made the day after its recent earnings reports. Earnings in ${cmp.days_to_earnings} day${cmp.days_to_earnings === 1 ? "" : "s"} (${fmtUSDate(cmp.next_earnings)}). If the EM is far below this, the market may be underpricing the event.`
+    title: `Average move the stock ACTUALLY made on its recent earnings reports (up to 8), up or down: from the close before each report to the close after it. Earnings in ${cmp.days_to_earnings} day${cmp.days_to_earnings === 1 ? "" : "s"} (${fmtUSDate(cmp.next_earnings)}). If the EM is far below this, the market may be underpricing the event.`
   }, /*#__PURE__*/React.createElement("span", {
     className: "emx-cmp-lbl"
   }, "Avg post-earnings move"), /*#__PURE__*/React.createElement("b", null, "\xB1", Number(cmp.post_earnings_avg_pct).toFixed(2), "%"), /*#__PURE__*/React.createElement("span", {
@@ -18813,11 +18989,15 @@ function RRRow({
   apiFetch
 }) {
   const [logged, setLogged] = useState(false);
+  const [logErr, setLogErr] = useState(null);
   const scoreCls = r.score >= 80 ? "rr-hot" : r.score >= 70 ? "rr-warm" : "rr-cool";
   const tk = r.ticket || {};
   const logPick = async () => {
+    setLogErr(null);
     try {
-      await apiFetch("/api/pick_journal", {
+      // `dir` is what the server scores by (v5.51): without it a short that
+      // worked was counted as a miss.
+      await okJson(await apiFetch("/api/pick_journal", {
         method: "POST",
         headers: {
           "Content-Type": "application/json"
@@ -18826,6 +19006,7 @@ function RRRow({
           symbol: r.symbol,
           kind: "radar",
           side: r.side,
+          dir: r.side,
           score: r.score,
           price: tk.entry,
           stop: tk.stop,
@@ -18833,10 +19014,10 @@ function RRRow({
           t2: tk.t2,
           note: `Radar ${r.side} ${r.score}: ${(r.reasons || []).join("; ")}`
         })
-      });
+      }));
       setLogged(true);
     } catch (e) {
-      console.warn("radar log failed", e);
+      setLogErr("Not saved: " + e.message);
     }
   };
   return /*#__PURE__*/React.createElement("div", {
@@ -18899,7 +19080,10 @@ function RRRow({
     onClick: logPick,
     disabled: logged,
     title: "Write this signal + plan into the Picks Journal. (Signals scoring 70+ are also auto-logged server-side for the hit-rate report.)"
-  }, logged ? "Logged ✓" : "Log pick"))));
+  }, logged ? "Logged ✓" : "Log pick"), logErr && /*#__PURE__*/React.createElement("span", {
+    className: "down",
+    role: "alert"
+  }, logErr))));
 }
 function ReversalRadarCard({
   apiFetch,
@@ -21173,6 +21357,7 @@ function DebtRatesCard({
 const _memo = React.memo;
 Object.assign(window, {
   TickerLogo,
+  CardNote,
   MarketBreadthCard: _memo(MarketBreadthCard),
   FridayCard: _memo(FridayCard),
   WeeklySellSetupCard: _memo(WeeklySellSetupCard),
@@ -21544,7 +21729,14 @@ function WeeklySellSetupCard({
     }, fmt$(p.strike, p.strike >= 1000 ? 0 : 2))), p.relaxed && /*#__PURE__*/React.createElement("div", {
       className: "wos-relaxed",
       title: S.note || ""
-    }, "best available \u2014 see note"), /*#__PURE__*/React.createElement(Row, {
+    }, "best available \u2014 see note"), p.quote_est ? /*#__PURE__*/React.createElement(Row, {
+      l: "Last trade \xB7 not live",
+      tone: "bad",
+      v: /*#__PURE__*/React.createElement("span", {
+        className: "num"
+      }, fmt$(p.mid, 2)),
+      tip: "There is no bid or ask on this strike right now, so this is its last trade. It may be old. Check the live bid before you sell."
+    }) : /*#__PURE__*/React.createElement(Row, {
       l: "Credit \xB7 bid/mid",
       v: /*#__PURE__*/React.createElement("span", {
         className: "num"
@@ -21701,7 +21893,9 @@ function WeeklySellSetupCard({
   }, plan ? "Sell where history and the option market both say it is safe" : "Sell puts near the lows · calls near the highs")), dte != null && expiration && /*#__PURE__*/React.createElement("span", {
     className: "wos-dte",
     title: `Selected weekly expiration ${expiration} — ${dte} days away${plan ? `, ${plan.sessions} trading session${plan.sessions === 1 ? "" : "s"} of risk` : ""}.`
-  }, "EXP FRI ", expiration.slice(5).replace("-", "/"), " \xB7 ", /*#__PURE__*/React.createElement("b", null, dte, "d")), plan && plan.earnings && plan.earnings.inside && /*#__PURE__*/React.createElement("span", {
+  }, "EXP ", new Date(expiration + "T12:00:00").toLocaleDateString("en-US", {
+    weekday: "short"
+  }).toUpperCase(), " ", expiration.slice(5).replace("-", "/"), " \xB7 ", /*#__PURE__*/React.createElement("b", null, dte, "d")), plan && plan.earnings && plan.earnings.inside && /*#__PURE__*/React.createElement("span", {
     className: "wos-earn-warn",
     title: `Earnings are due ${plan.earnings.date}, inside this expiry. The history behind these numbers is mostly ordinary weeks, so it understates the risk here.`
   }, "EARNINGS INSIDE"), /*#__PURE__*/React.createElement("span", {
@@ -21729,10 +21923,13 @@ function WeeklySellSetupCard({
     return /*#__PURE__*/React.createElement("div", {
       className: "wos-plain",
       title: "The same numbers as the column on the right, said once in plain words."
-    }, "Sell the ", /*#__PURE__*/React.createElement("b", null, fmt$(p.strike, p.strike >= 1000 ? 0 : 2), " ", lead), " for about ", /*#__PURE__*/React.createElement("b", null, fmt$(p.mid, 2)), ".", " ", "Over ", /*#__PURE__*/React.createElement("b", null, p.sample), " matching ", plan.sessions, "-session stretches ", ticker, " closed ", word, " it", " ", /*#__PURE__*/React.createElement("b", null, pct0(p.itm_pct)), " of the time", mkt != null ? /*#__PURE__*/React.createElement(React.Fragment, null, ", and the option market puts it at ", /*#__PURE__*/React.createElement("b", null, pct0(mkt))) : null, ".", p.ev_ann_pct != null && /*#__PURE__*/React.createElement(React.Fragment, null, " ", "Counting the times it went wrong, that trade averaged", " ", /*#__PURE__*/React.createElement("b", {
+    }, "Sell the ", /*#__PURE__*/React.createElement("b", null, fmt$(p.strike, p.strike >= 1000 ? 0 : 2), " ", lead), " for about ", /*#__PURE__*/React.createElement("b", null, fmt$(p.mid, 2)), p.quote_est ? " (its last trade, not a live quote)" : "", ".", " ", "Over ", /*#__PURE__*/React.createElement("b", null, p.sample), " matching ", plan.sessions, "-session stretches ", ticker, " closed ", word, " it", " ", /*#__PURE__*/React.createElement("b", null, pct0(p.itm_pct)), " of the time", mkt != null ? /*#__PURE__*/React.createElement(React.Fragment, null, ", and the option market puts it at ", /*#__PURE__*/React.createElement("b", null, pct0(mkt))) : null, ".", p.ev_ann_pct != null && /*#__PURE__*/React.createElement(React.Fragment, null, " ", "Counting the times it went wrong, that trade averaged", " ", /*#__PURE__*/React.createElement("b", {
       className: p.ev_ann_pct >= 0 ? "cu" : "cd"
     }, p.ev_ann_pct >= 0 ? "+" : "", p.ev_ann_pct.toFixed(0), "% a year"), lead === "call" ? " against just holding the shares" : " on the cash it ties up", "."), p.relaxed ? " Nothing cleared the usual line this week, so this is the best available." : "", plan.earnings && plan.earnings.inside ? " Earnings land inside this expiry, so the history behind these odds understates the risk." : "");
-  })(), plan && !plan.ok && plan.note && /*#__PURE__*/React.createElement("div", {
+  })(), plan && plan.quote_note && /*#__PURE__*/React.createElement("div", {
+    className: "wos-plan-note",
+    title: "The option market is shut, so there is nothing live to price against."
+  }, plan.quote_note), plan && !plan.ok && plan.note && /*#__PURE__*/React.createElement("div", {
     className: "wos-plan-note",
     title: "The engine ran and found nothing it would sell. That is an answer."
   }, plan.note)), /*#__PURE__*/React.createElement("div", {
@@ -21786,8 +21983,9 @@ function LegacySide({
   emFromBand
 }) {
   const col = side === "put" ? "var(--up)" : "var(--down)";
-  const chainOK = o => o && o.strike != null && ((o.bid || 0) > 0 || (o.ask || 0) > 0);
-  const midOf = o => o.bid > 0 && o.ask > 0 ? (o.bid + o.ask) / 2 : o.bid || o.ask || null;
+  // No bid, no credit: the ask is not what a seller gets (v5.51).
+  const chainOK = o => o && o.strike != null && (o.bid || 0) > 0;
+  const midOf = o => o.ask > 0 ? (o.bid + o.ask) / 2 : o.bid;
   const NA = /*#__PURE__*/React.createElement("span", {
     className: "wos-na"
   }, "Data unavailable");
@@ -21804,7 +22002,7 @@ function LegacySide({
       style: {
         padding: "8px 0"
       }
-    }, "Data unavailable"));
+    }, c && c.strike != null && c.ask > 0 ? `No bid on the ${fmt$(c.strike, 2)}, so nothing to sell it for` : "Data unavailable"));
   }
   const mid = midOf(c);
   const breakeven = side === "put" ? c.strike - mid : c.strike + mid;
@@ -21924,9 +22122,6 @@ function FridayCard({
   if (!et) return null;
   const CLOSE = 16 * 60; // 4:00pm ET
   const OPEN = 9 * 60 + 30;
-  const isFriday = et.wd === "Fri";
-  const afterClose = et.mins >= CLOSE;
-  const zeroDte = isFriday && !afterClose;
   // v5.25 (Codex on #412): WHICH Friday comes from the one shared Eastern
   // definition, the same call the timing card's expiry picker makes. The
   // two sit on this tab together, and a head card that names one Friday
@@ -21934,13 +22129,11 @@ function FridayCard({
   // Days out is then derived from that date rather than computed a second
   // time, so there is nothing for the two to disagree about.
   const fridayISO = etNextFridayISO(now);
-  const daysOut = (() => {
-    if (!fridayISO) return null;
-    const today = etTodayISO(now);
-    if (!today) return null;
-    return Math.round((Date.parse(fridayISO + "T00:00:00Z") - Date.parse(today + "T00:00:00Z")) / 86400000);
-  })();
+  const daysOut = daysUntil(fridayISO, now);
   if (daysOut == null) return null;
+  // v5.51: expiry day, not "Friday": a holiday Friday's weeklies die Thursday.
+  const zeroDte = daysOut === 0 && et.mins < CLOSE;
+  const expDay = new Date(fridayISO + "T00:00:00Z").getUTCDay() === 4 ? "Thursday" : "Friday";
   const minsLeft = zeroDte ? Math.max(0, CLOSE - et.mins) : null;
   const preOpen = zeroDte && et.mins < OPEN;
   const when = daysOut === 0 ? "today" : daysOut === 1 ? "tomorrow" : `in ${daysOut} days`;
@@ -21955,7 +22148,7 @@ function FridayCard({
     className: "card-title"
   }, zeroDte ? "The weeklies expire today" : `The weeklies expire ${when}`), /*#__PURE__*/React.createElement("p", {
     className: "card-sub"
-  }, "The names that have reached their usual weekly high or low, priced for the option that dies at Friday\u2019s close."))), /*#__PURE__*/React.createElement("div", {
+  }, "The names that have reached their usual weekly high or low, priced for the option that dies at ", expDay, "\u2019s close."))), /*#__PURE__*/React.createElement("div", {
     className: "fri-state"
   }, /*#__PURE__*/React.createElement("div", {
     className: `fri-pill ${zeroDte ? "on" : ""}`
@@ -21963,11 +22156,11 @@ function FridayCard({
     className: "fri-pill-k"
   }, "Expiry"), /*#__PURE__*/React.createElement("span", {
     className: "fri-pill-v"
-  }, "Fri ", fridayLabel(fridayISO))), /*#__PURE__*/React.createElement("div", {
+  }, expDay.slice(0, 3), " ", fridayLabel(fridayISO))), /*#__PURE__*/React.createElement("div", {
     className: "fri-pill"
   }, /*#__PURE__*/React.createElement("span", {
     className: "fri-pill-k"
-  }, zeroDte ? "Today" : "Sessions out"), /*#__PURE__*/React.createElement("span", {
+  }, zeroDte ? "Today" : "Days out"), /*#__PURE__*/React.createElement("span", {
     className: "fri-pill-v"
   }, zeroDte ? left || "0DTE" : String(daysOut))), /*#__PURE__*/React.createElement("div", {
     className: `fri-pill ${zeroDte ? "on" : ""}`
@@ -21977,29 +22170,12 @@ function FridayCard({
     className: "fri-pill-v"
   }, zeroDte ? "yes — today is the day" : "not today"))), /*#__PURE__*/React.createElement("p", {
     className: `fri-note ${zeroDte ? "" : "warn"}`
-  }, zeroDte ? "Today is Friday, so the premium board below is reading this same expiry." : "The premium board below reads the nearest expiry within three days — " + "that is not Friday's until Friday."), /*#__PURE__*/React.createElement("p", {
+  }, zeroDte ? `Today is ${expDay}, so the premium board below is reading this same expiry.` : "The premium board below reads the nearest expiry within three days — " + `that is not ${expDay}'s until ${expDay}.`), /*#__PURE__*/React.createElement("p", {
     className: "fri-note"
-  }, "A market holiday can move an expiry; this reads the calendar\u2019s Friday, not the exchange\u2019s. ", onOpenTab ? /*#__PURE__*/React.createElement("button", {
+  }, expDay === "Thursday" ? "That Friday is a market holiday, so the weeklies expire on Thursday. " : "", onOpenTab ? /*#__PURE__*/React.createElement("button", {
     className: "fri-link",
     onClick: () => onOpenTab("trade")
   }, "The per-symbol strike lives on Trade") : null));
-}
-
-// Today, on New York's calendar — the other half of the day count, and the
-// same shape as etNextFridayISO so the two subtract cleanly.
-function etTodayISO(now) {
-  try {
-    const p = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit"
-    }).formatToParts(now || new Date());
-    const get = t => (p.find(x => x.type === t) || {}).value;
-    return `${get("year")}-${get("month")}-${get("day")}`;
-  } catch (_) {
-    return null;
-  }
 }
 
 // "Sep 25" from an ISO date, read as a calendar date rather than an instant

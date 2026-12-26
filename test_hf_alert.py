@@ -32,10 +32,13 @@ def funds(*rows):
     return {"new_filings": list(rows)}
 
 
-def filing(form="SC 13D", accession="0001", manager="Elliott Management",
-           key="elliott", company="ACME Corp", filed="2026-09-04"):
+def filing(form="SCHEDULE 13D", accession="0001", manager="Elliott Management",
+           key="elliott", issuer="ACME Corp", filed="2026-09-04", **more):
+    """A row as the EDGAR sweep hands it over. `company` is the manager's own
+    name in the daily index; `issuer` is read from the filing itself."""
     return {"form": form, "accession": accession, "manager": manager, "key": key,
-            "company": company, "filed": filed, "cik": 1}
+            "company": "ELLIOTT INVESTMENT MANAGEMENT L.P.", "issuer": issuer,
+            "filed": filed, "cik": 1, **more}
 
 
 class AChangeNeverAState(unittest.TestCase):
@@ -117,7 +120,7 @@ class TheFirstRunPrimes(unittest.TestCase):
     def test_and_a_genuine_change_after_priming_does_send(self):
         rows = A.candidates(funds=funds(filing()), today=TODAY)
         primed_run = A.select(rows, primed=False)
-        later = A.candidates(funds=funds(filing(), filing(accession="NEW", company="Beta Inc")),
+        later = A.candidates(funds=funds(filing(), filing(accession="NEW", issuer="Beta Inc")),
                              today=TODAY)
         out = A.select(later, sent_keys=primed_run["remember"], primed=True)
         self.assertEqual(out["n_send"], 1)
@@ -168,9 +171,42 @@ class Attribution(unittest.TestCase):
 class WhichFilingsCount(unittest.TestCase):
     def test_a_13g_is_never_an_alert(self):
         # A passive notice is not activity; the fund cards already say so.
-        f = funds(filing(form="SC 13G", accession="9"))
-        self.assertEqual(A.activist_filings(f, TODAY), [])
-        self.assertEqual(A.new_filings(f, TODAY), [])
+        for form in ("SC 13G", "SCHEDULE 13G", "SCHEDULE 13G/A"):
+            f = funds(filing(form=form, accession="9"))
+            self.assertEqual(A.activist_filings(f, TODAY), [])
+            self.assertEqual(A.new_filings(f, TODAY), [], form)
+
+    def test_edgar_s_name_for_the_form_since_2024_is_the_same_form(self):
+        # EDGAR has written "SCHEDULE 13D" since December 2024. The alert
+        # looked for "SC 13D", so no activist filing ever raised it.
+        for form in ("SC 13D", "SCHEDULE 13D", "SCHEDULE 13D/A"):
+            f = funds(filing(form=form))
+            self.assertEqual([r["kind"] for r in A.candidates(funds=f, today=TODAY)], [A.ACTIVIST], form)
+
+    def test_the_push_names_the_company_and_not_the_filer_s_own_legal_name(self):
+        r = A.activist_filings(funds(filing()), TODAY)[0]
+        msg = A.render(r)["message"]
+        self.assertIn("on ACME Corp", msg)
+        self.assertNotIn("ELLIOTT INVESTMENT", msg)
+
+    def test_a_filing_not_read_yet_waits_and_then_goes_without_a_name(self):
+        # The company is in the filing itself; until that is read there is
+        # nothing true to say about whom it is about.
+        self.assertEqual(A.activist_filings(funds(filing(issuer=None, filed="2026-09-06")), TODAY), [])
+        late = A.activist_filings(funds(filing(issuer=None, filed="2026-09-04")), TODAY)
+        self.assertEqual(len(late), 1)
+        self.assertIn("could not read", A.render(late[0])["message"])
+
+    def test_one_already_seen_under_the_old_reading_is_not_news_again(self):
+        rows = A.candidates(funds=funds(filing()), today=TODAY)
+        self.assertEqual(A.select(rows, sent_keys=["filing:0001:elliott"])["n_send"], 0)
+
+    def test_an_amendment_says_so_and_gives_the_stake(self):
+        r = A.activist_filings(funds(filing(form="SCHEDULE 13D/A", percent=3.2)), TODAY)[0]
+        msg = A.render(r)["message"]
+        self.assertIn("3.2%", msg)
+        self.assertIn("amendment", msg)
+        self.assertNotIn("more than 5%", msg, "an amendment can report a stake that was sold down")
 
     def test_a_13d_amendment_still_counts_as_activist(self):
         self.assertEqual(len(A.activist_filings(funds(filing(form="SC 13D/A")), TODAY)), 1)
@@ -278,6 +314,24 @@ class TheCap(unittest.TestCase):
                             today=TODAY)
         out = A.select(rows, cap=3)
         self.assertEqual(len(out["remember"]), 10)
+
+    def test_the_last_push_says_how_many_were_left_out(self):
+        f = funds(*[filing(accession=str(i)) for i in range(10)])
+        out = A.build(funds=f, cap=3, today=TODAY)
+        self.assertIn("7 more", out["send"][-1]["rendered"]["message"])
+        self.assertNotIn("more are", out["send"][0]["rendered"]["message"])
+        self.assertFalse([h for h in out["held"] if "next run" in h["held"]],
+                         "it does not go out on the next run")
+
+
+class CrowdingMemory(unittest.TestCase):
+    def test_a_read_with_no_futures_data_keeps_the_last_known_state(self):
+        # One failed CFTC pull used to empty the memory, and the market that
+        # became crowded while it was empty was never announced.
+        out = A.build(board={}, last_crowding={"sec_financials": "NORMAL"}, today=TODAY)
+        self.assertEqual(out["crowding_state"], {"sec_financials": "NORMAL"})
+        then = A.build(board=board(sec_financials="CROWDED"), last_crowding=out["crowding_state"], today=TODAY)
+        self.assertEqual(then["n_send"], 1)
 
 
 class Purity(unittest.TestCase):

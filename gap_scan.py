@@ -31,6 +31,7 @@ from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 
 import gap_engine as ge
+import market_calendar as _mktcal
 
 try:
     from zoneinfo import ZoneInfo
@@ -127,6 +128,16 @@ _CTX_ETFS = ["SPY", "QQQ", "XLK", "XLF", "XLV", "XLE", "XLY", "XLP", "XLI",
 
 _MINUTE_RETENTION_DAYS = 175   # stay inside the source's ~6-month window
 
+# (symbol, date) -> when the broker last gave no answer for that minute day
+_REFUSED: dict = {}
+
+
+def _finished(d: str, now: datetime) -> bool:
+    """Has that day's regular session closed? Until then its bars are a
+    piece of a day and belong in no history (v5.51)."""
+    today = now.date().isoformat()
+    return d < today or (d == today and now.time() >= _mktcal.close_time(now.date()))
+
 
 # ── event store ──────────────────────────────────────────────────────────────
 
@@ -143,12 +154,32 @@ def load_store(sym: str) -> dict:
         try:
             d = json.loads(p.read_text())
             if isinstance(d, dict) and isinstance(d.get("events"), list):
-                return d
+                return _recheck(d)
         except Exception:
             pass
     return {"schema": ge.SCHEMA_VERSION, "symbol": sym.upper(), "events": [],
             "minute_scanned": {}, "daily_through": None, "daily_source": None,
-            "updated": None}
+            "updated": None, "rechecked": True}
+
+
+def _recheck(store: dict) -> dict:
+    """Until v5.51 a day looked at while it was trading was filed as whole,
+    and a minute call the broker refused as a day with no trades. Nothing on
+    file tells those from the true ones, so each is asked for once more, as
+    far back as the broker still has it."""
+    if store.get("rechecked"):
+        return store
+    store["rechecked"] = True
+    cutoff = (_now_et().date() - timedelta(days=_MINUTE_RETENTION_DAYS)).isoformat()
+    paths = {e["date"]: e.get("outcomes") or {} for e in store["events"]}
+    scanned = store.get("minute_scanned") or {}
+    for d in [d for d in scanned if d >= cutoff]:
+        path = paths.get(d, {}).get("minute")
+        whole = 200 if _mktcal.is_early_close(date.fromisoformat(d)) else 380
+        if scanned[d] == "empty" or (path and (path.get("n_bars") or 0) < whole):
+            del scanned[d]
+            paths.get(d, {}).pop("minute", None)
+    return store
 
 
 def _save_store(sym: str, store: dict) -> None:
@@ -166,15 +197,20 @@ def _save_store(sym: str, store: dict) -> None:
         print(f"[gap] store write failed {sym}: {exc}")
 
 
-def refresh_daily_events(sym: str, store: dict, now_d: date | None = None) -> dict:
+def refresh_daily_events(sym: str, store: dict, now: datetime | None = None) -> dict:
     """(Re)extract official-gap events from daily history and merge them in.
-    Existing events keep their minute enrichment; new dates are added."""
+    Existing events keep their minute enrichment; new dates are added. A
+    session still trading is not history yet."""
+    now = now or _now_et()
+    store["events"] = [e for e in store["events"] if _finished(e["date"], now)]
+    for d in [d for d in store.get("minute_scanned") or {} if not _finished(d, now)]:
+        del store["minute_scanned"][d]
     if not _DAILY_FN:
         return store
     cfg = _cfg()
     days = int(cfg.get("event", {}).get("daily_history_days", 900))
     pack = _daily(sym, days)
-    bars = pack.get("bars") or []
+    bars = [b for b in pack.get("bars") or [] if _finished(ge._bar_date(b), now)]
     if len(bars) < 40:
         return store
     acts = (_ACTIONS_FN(sym) if _ACTIONS_FN else None) or {}
@@ -219,7 +255,8 @@ def refresh_daily_events(sym: str, store: dict, now_d: date | None = None) -> di
     return store
 
 
-def _minute_hint_dates(sym: str, store: dict, cfg: dict, today: date) -> list:
+def _minute_hint_dates(sym: str, store: dict, cfg: dict, today: date,
+                       now: datetime | None = None) -> list:
     """Dates worth spending a minute-history call on, newest first:
     event dates without minute enrichment, plus daily days whose range
     hints a possible PM-only qualifier (§6 discovery limit: days with no
@@ -227,6 +264,7 @@ def _minute_hint_dates(sym: str, store: dict, cfg: dict, today: date) -> list:
     ev = cfg.get("event", {})
     lo_gate = float(ev.get("minute_hint_gap_pct", 2.0))
     pm_gate = float(ev.get("pm_gap_min_pct", 5.0))
+    now = now or _now_et()
     cutoff = (today - timedelta(days=_MINUTE_RETENTION_DAYS)).isoformat()
     scanned = store.get("minute_scanned") or {}
     want = []
@@ -239,7 +277,7 @@ def _minute_hint_dates(sym: str, store: dict, cfg: dict, today: date) -> list:
     have = {e["date"] for e in store["events"]}
     for i in range(1, len(bars)):
         d = ge._bar_date(bars[i])
-        if d < cutoff or d in have or d in scanned:
+        if d < cutoff or d in have or d in scanned or not _finished(d, now):
             continue
         pc = bars[i - 1].get("close")
         b = bars[i]
@@ -258,7 +296,7 @@ def _minute_hint_dates(sym: str, store: dict, cfg: dict, today: date) -> list:
 
 
 def enrich_minutes(sym: str, store: dict, budget: int,
-                   today: date | None = None) -> int:
+                   today: date | None = None, now: datetime | None = None) -> int:
     """Spend up to `budget` minute-history calls enriching this symbol's
     events with real premarket + session paths. Resumable: every scanned
     date is marked, so coverage accumulates across mornings."""
@@ -266,16 +304,24 @@ def enrich_minutes(sym: str, store: dict, budget: int,
     if not sc or budget <= 0:
         return 0
     cfg = _cfg()
-    today = today or _now_et().date()
+    now = now or _now_et()
+    today = today or now.date()
     used = 0
-    for d in _minute_hint_dates(sym, store, cfg, today):
+    for d in _minute_hint_dates(sym, store, cfg, today, now):
         if used >= budget:
             break
+        if time.time() - _REFUSED.get((sym, d), 0) < 1800:
+            continue
         if hasattr(sc, "rate_usage") and sc.rate_usage() >= int(
                 cfg.get("scan", {}).get("budget_req_per_min", 70)):
             break
         used += 1
         bars = sc.get_intraday_day(sym, d, extended=True)
+        if bars is None:
+            # no answer (refused, or the broker is down) is not an empty
+            # day: ask again in half an hour, the other days first (v5.51)
+            _REFUSED[(sym, d)] = time.time()
+            continue
         store.setdefault("minute_scanned", {})[d] = "ok" if bars else "empty"
         if not bars:
             continue
@@ -422,9 +468,9 @@ def analyze_symbol(sym: str, q: dict, etf_gaps: dict | None = None,
     # event store: refresh daily qualifiers + budgeted minute enrichment
     with _STORE_LOCK:
         store = load_store(sym)
-        store = refresh_daily_events(sym, store, now.date())
+        store = refresh_daily_events(sym, store, now)
         if backfill_budget:
-            enrich_minutes(sym, store, backfill_budget, now.date())
+            enrich_minutes(sym, store, backfill_budget, now.date(), now)
         else:
             _save_store(sym, store)
 
@@ -451,8 +497,10 @@ def analyze_symbol(sym: str, q: dict, etf_gaps: dict | None = None,
         if atr:
             gap_vs_atr = abs(gap) / atr
 
-    cohort = ge.select_cohort(store["events"], direction, gap, gap_vs_atr,
-                              is_earn, cfg)
+    # the gap being judged is no part of its own base rate, once filed
+    live_d = now.date() if _mktcal.is_session(now.date()) else _mktcal.previous_session(now.date())
+    cohort = ge.select_cohort([e for e in store["events"] if e["date"] < live_d.isoformat()],
+                              direction, gap, gap_vs_atr, is_earn, cfg)
     stats = ge.outcome_stats(cohort["events"], cfg)
     live_ok = bool(fresh and pmf)
     sig = ge.signal_for(direction, stats, cohort, live_ok, is_earn, cfg)
@@ -611,7 +659,7 @@ def _stage1(cfg: dict) -> tuple[list, dict]:
     board_rows = {}
     if _BOARD_FN:
         try:
-            board_rows = {(r.get("ticker") or "").upper(): r
+            board_rows = {(r.get("symbol") or "").upper(): r
                           for r in ((_BOARD_FN() or {}).get("rows") or [])}
         except Exception:
             board_rows = {}
@@ -935,8 +983,8 @@ def record_today() -> dict:
     if not sc:
         return {"recorded": 0, "reason": "schwab unavailable"}
     now = _now_et()
-    if now.weekday() >= 5:
-        return {"recorded": 0, "reason": "weekend"}
+    if not _mktcal.is_session(now):
+        return {"recorded": 0, "reason": "market closed"}
     today = now.date().isoformat()
     with _LOCK:
         syms = [r["symbol"] for r in _STATE["rows"] if r.get("data_ok")]
@@ -950,7 +998,7 @@ def record_today() -> dict:
                 continue
             with _STORE_LOCK:
                 store = load_store(s)
-                store = refresh_daily_events(s, store, now.date())
+                store = refresh_daily_events(s, store, now)
                 _apply_minute_day(s, store, today, bars, cfg)
                 store.setdefault("minute_scanned", {})[today] = "ok"
                 _save_store(s, store)
@@ -1011,7 +1059,7 @@ def _tick() -> None:
     cfg = _cfg()
     sn = cfg.get("scan", {})
     now = _now_et()
-    if now.weekday() >= 5:
+    if not _mktcal.is_session(now):
         return
     t = now.time()
     start = dtime(*_hm(sn.get("start_et", "07:00"), (7, 0)))

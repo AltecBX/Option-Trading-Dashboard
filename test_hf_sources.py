@@ -20,6 +20,23 @@ import hf_sources as S
 FX = Path(__file__).resolve().parent / "fixtures" / "hf"
 
 
+# v5.51: these tests inject their own fetchers, so the offline flag has to be
+# off for them, and back as it was for the next file. They used to rely on
+# another test having cleared it, and left it cleared for everyone after.
+_NO_NET = None
+
+
+def setUpModule():
+    global _NO_NET
+    _NO_NET = os.environ.pop("JERRY_NO_NET", None)
+
+
+def tearDownModule():
+    os.environ.pop("JERRY_NO_NET", None)
+    if _NO_NET is not None:
+        os.environ["JERRY_NO_NET"] = _NO_NET
+
+
 def _b(name: str) -> bytes:
     return (FX / name).read_bytes()
 
@@ -183,6 +200,7 @@ class ThirteenD(unittest.TestCase):
         self.assertEqual(d["event_date"], "2026-08-31")
         self.assertEqual(len(d["reporting_persons"]), 4)
         self.assertEqual(d["filer_cik"], 906134)
+        self.assertEqual(d["issuer_cik"], 77543, "EDGAR writes the tag issuerCIK")
         self.assertTrue(d["purpose"])
 
     def test_garbage_is_none_not_a_crash(self):

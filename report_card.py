@@ -60,15 +60,26 @@ def _path(data_dir) -> Optional[Path]:
     return Path(data_dir) / "report_card" / "picks.json" if data_dir else None
 
 
+def _copy(p: Path) -> Path:
+    return p.with_name("picks.copy.json")
+
+
 def load(data_dir) -> list:
+    """Every pick on file. A damaged file is not an empty one (v5.51): read
+    as empty, the next pick was saved over all the others. The second copy
+    answers for it; with neither readable this raises, so nothing is saved."""
     p = _path(data_dir)
     if p is None or not p.exists():
         return []
     try:
         v = json.loads(p.read_text())
-        return v if isinstance(v, list) else []
-    except Exception:  # noqa: BLE001
-        return []
+    except ValueError:
+        v = None
+    if not isinstance(v, list):
+        v = json.loads(_copy(p).read_text())
+        if not isinstance(v, list):
+            raise ValueError("the picks file is damaged")
+    return v
 
 
 def save(data_dir, picks: list) -> None:
@@ -76,9 +87,11 @@ def save(data_dir, picks: list) -> None:
     if p is None:
         return
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(picks[-KEEP:]))
-    tmp.replace(p)
+    text = json.dumps(picks[-KEEP:])
+    for f in (p, _copy(p)):
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(text)
+        tmp.replace(f)
 
 
 def _key(sym, kind, expiry, legs) -> str:
@@ -241,12 +254,17 @@ def report(data_dir, history: Callable[[str], Optional[list]], today: Optional[d
            budget: int = FETCH_BUDGET) -> dict:
     """Grade what is due and return the summary. Never raises."""
     today = today or date.today()
+    try:
+        on_file = load(data_dir)
+    except Exception as exc:  # noqa: BLE001
+        return {**summary([]), "error": str(exc)[:200],
+                "text": "The record of past picks could not be read, so there is nothing to grade. It was left as it is."}
     # The network calls happen outside the lock; the grades are merged into
     # whatever is on file by then, so a pick recorded meanwhile is kept.
     try:
-        graded, fetched = grade(load(data_dir), history, today, budget=budget)
+        graded, fetched = grade(on_file, history, today, budget=budget)
     except Exception as exc:  # noqa: BLE001
-        out = summary(load(data_dir))
+        out = summary(on_file)
         out["error"] = str(exc)[:200]
         return out
     by = {p["key"]: p["grade"] for p in graded if p.get("grade")}

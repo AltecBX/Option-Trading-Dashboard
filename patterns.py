@@ -53,8 +53,11 @@ import re
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import market_calendar as _mktcal
 
 _schwab_getter = lambda: None
 _universe_fn = lambda: {"starred": [], "all": []}
@@ -74,6 +77,10 @@ def configure(schwab_getter, universe_fn, data_dir, notify_fn=None,
         _board_getter = board_getter
     if minute_day_fn:
         _minute_day_fn = minute_day_fn
+
+def _now_et() -> datetime:
+    """New York time: the server's own clock is UTC."""
+    return datetime.now(ZoneInfo("America/New_York"))
 
 HIST_DAYS = 3650          # ~10 years of adjusted daily bars
 MIN_OCC = 15              # minimum occurrences for any claim
@@ -253,8 +260,10 @@ _SHAPE_W = 5
 _SHAPE_THETA = 2.1
 
 def _det_shape(bars, i, p, _dvol_cache={}):
-    key = id(bars)
-    dvol = _dvol_cache.get(key)
+    # The list itself is kept beside its volatility: once a list is freed,
+    # the next stock's can get the same id (v5.51).
+    hit = _dvol_cache.get(id(bars))
+    dvol = hit[1] if hit and hit[0] is bars else None
     if dvol is None:
         closes = [b["close"] for b in bars]
         rets = [(closes[k] - closes[k - 1]) / closes[k - 1] for k in range(1, len(closes)) if closes[k - 1] > 0]
@@ -262,7 +271,7 @@ def _det_shape(bars, i, p, _dvol_cache={}):
         dvol = math.sqrt(sum((r - m) ** 2 for r in rets) / max(1, len(rets) - 1)) or 0.02
         if len(_dvol_cache) > 8:
             _dvol_cache.clear()
-        _dvol_cache[key] = dvol
+        _dvol_cache[id(bars)] = (bars, dvol)
     v = _shape_vec(bars, i, _SHAPE_W, dvol)
     if v is None:
         return False
@@ -961,9 +970,13 @@ def discover(symbol: str) -> dict:
                 sim = 0.85 if cur == bc["label"] else 0.35
         ft = p["first_touch"]
         dirn = p["claim"]["dir"]
-        up_amt = ft["target_pct"] if dirn == "up" else ft["stop_pct"]
-        dn_amt = ft["stop_pct"] if dirn == "up" else ft["target_pct"]
-        invalidation = last_close * (1 + (p["mae_avg"] if dirn == "up" else -p["mfe_avg"]) / 100.0 * 1.25)
+        # The target is on the claimed side and the stop on the other; the
+        # setup is invalid past 1.25x the usual move AGAINST it. mfe_avg and
+        # mae_avg are the average high and low, so for a fall that is mfe_avg,
+        # above the price (v5.51: a fall had all three on the wrong side).
+        way = 1 if dirn == "up" else -1
+        against = p["mae_avg"] if dirn == "up" else p["mfe_avg"]
+        invalidation = last_close * (1 + against / 100.0 * 1.25)
         active.append({
             "id": p["id"], "sentence": p["sentence"], "label": p["label"],
             "kind": p["kind"], "window": p["window"],
@@ -974,9 +987,9 @@ def discover(symbol: str) -> dict:
                          "p25_pct": p["move"]["p25"] if dirn == "up" else -p["move"]["p25"],
                          "p75_pct": p["move"]["p75"] if dirn == "up" else -p["move"]["p75"]},
             "levels": {
-                "target_px": round(last_close * (1 + (up_amt if dirn == "up" else -up_amt) / 100.0), 2),
+                "target_px": round(last_close * (1 + way * ft["target_pct"] / 100.0), 2),
                 "target_prob": ft["p_target_first"],
-                "stop_px": round(last_close * (1 - (dn_amt if dirn == "up" else -dn_amt) / 100.0), 2),
+                "stop_px": round(last_close * (1 - way * ft["stop_pct"] / 100.0), 2),
                 "stop_prob": ft["p_stop_first"],
                 "invalidation_px": round(invalidation, 2),
             },
@@ -1173,6 +1186,17 @@ _TOK_WORDS = {
     "power_hour_up": "rallies into the close", "power_hour_down": "sells off into the close",
 }
 
+def _settled_day(dt: str, v: dict | None) -> bool:
+    """Is this archived session final? Until v5.51 a refused call was filed
+    as an empty day and a session still trading as a whole one, and nothing
+    on file tells them apart, so both are asked for once more."""
+    if not v:
+        return False
+    if v.get("done"):
+        return True
+    whole = 200 if _mktcal.is_early_close(date.fromisoformat(dt)) else 380
+    return not v.get("skip") and (v.get("n_minutes") or 0) >= whole
+
 def mine_intraday(symbol: str, progress_cb=None) -> dict:
     c = _schwab_getter()
     if c is None:
@@ -1192,17 +1216,38 @@ def mine_intraday(symbol: str, progress_cb=None) -> dict:
     # Fetch + tokenize sessions not yet archived (minute data ~6mo back; the
     # archive keeps everything ever mined, so coverage grows over time).
     days = [(daily[i]["date"][:10], daily[i - 1]["close"]) for i in range(1, len(daily))]
-    days = days[-130:]
-    todo = [(dt, pc) for dt, pc in days if dt not in archive]
+    # today is still being written (v5.51)
+    today = _now_et().date().isoformat()
+    days = [x for x in days if x[0] < today][-130:]
+    todo = [(dt, pc) for dt, pc in days if not _settled_day(dt, archive.get(dt))]
+    missed = in_a_row = 0
     for idx, (dt, pc) in enumerate(todo):
         if progress_cb:
             progress_cb("fetching minute bars", idx + 1, len(todo))
+        # The broker client refuses calls past 110 a minute; wait for room
+        # rather than run into it.
+        for _ in range(12):
+            if not hasattr(c, "rate_usage") or c.rate_usage() < 90:
+                break
+            time.sleep(5)
         try:
             minutes = _minute_day_fn(symbol, dt)
-            tk = _tokenize_day(minutes, pc)
-            archive[dt] = tk or {"skip": True}
         except Exception:
-            archive[dt] = {"skip": True}
+            minutes = None
+        if minutes is None:
+            # No answer is not an empty day: leave it off file, to be asked
+            # again next time. Five in a row and the broker is down.
+            missed, in_a_row = missed + 1, in_a_row + 1
+            if in_a_row >= 5:
+                missed += len(todo) - idx - 1
+                break
+            continue
+        in_a_row = 0
+        try:
+            tk = _tokenize_day(minutes, pc)
+        except Exception:
+            tk = None
+        archive[dt] = {**(tk or {"skip": True}), "done": True}
     if arch_path:
         try:
             tmp = arch_path.with_suffix(".tmp")
@@ -1212,6 +1257,9 @@ def mine_intraday(symbol: str, progress_cb=None) -> dict:
             pass
 
     sessions = {dt: v for dt, v in archive.items() if v and not v.get("skip")}
+    if len(sessions) < 25 and missed:
+        return {"error": f"The broker did not answer for {missed} sessions of {symbol}, and only "
+                         f"{len(sessions)} are on file (25 needed). Try again in a few minutes."}
     if len(sessions) < 25:
         return {"error": f"Only {len(sessions)} usable minute sessions for {symbol} — need ≥25. "
                          "Minute data reaches back ~6 months; the archive grows as the app keeps running."}
@@ -1276,7 +1324,9 @@ def mine_intraday(symbol: str, progress_cb=None) -> dict:
             "notes": ["Sequence order is EXACT (minute bars), including VWAP and morning-high mechanics.",
                       "Outcomes = move from the minute the sequence completed to that day's close.",
                       f"Minute data reaches ~6 months back; every mined session is archived, so coverage grows ({len(sessions)} sessions so far).",
-                      "Sequences are FDR-corrected across everything mined; 'likely random' means exactly that."]}
+                      "Sequences are FDR-corrected across everything mined; 'likely random' means exactly that."]
+            + ([f"{missed} sessions could not be read from the broker this time; run it again to fill them in."]
+               if missed else [])}
 
 
 # ── scan / compare across symbols ───────────────────────────────────────────
@@ -1441,6 +1491,42 @@ def check_watches() -> dict:
 _PINGER_STARTED = False
 _PUSHED: dict[str, str] = {}
 
+def _load_pushed() -> dict:
+    """{watch id: the bar date last pushed}, on disk as well so a restart
+    does not push the same bar again (v5.51)."""
+    try:
+        return {**json.loads((_data_dir / "pattern_pushed.json").read_text()), **_PUSHED}
+    except Exception:
+        return dict(_PUSHED)
+
+def _ping_once(now: datetime) -> None:
+    """Push each watch that is true on the latest daily bar, once per bar,
+    while the market is open (New York time; the UTC server's own clock kept
+    4 AM to noon, v5.51)."""
+    if not _mktcal.is_open(now) or not _load_watches():
+        return
+    pushed = _load_pushed()
+    for wt in check_watches()["watches"]:
+        day = wt.get("checked") or now.date().isoformat()
+        if not wt.get("triggered") or pushed.get(wt["id"]) == day:
+            continue
+        try:
+            sent = _notify_fn(f"Pattern triggered: {wt['symbol']}",
+                              (wt.get("sentence") or wt["id"])[:230])
+        except Exception:
+            continue
+        if isinstance(sent, dict) and not sent.get("ok"):
+            continue                    # not delivered: try again next time
+        pushed[wt["id"]] = _PUSHED[wt["id"]] = day
+        if _data_dir:
+            p = _data_dir / "pattern_pushed.json"
+            tmp = p.with_suffix(".tmp")
+            try:
+                tmp.write_text(json.dumps(pushed, separators=(",", ":")))
+                tmp.replace(p)
+            except OSError:
+                pass
+
 def ensure_pinger():
     global _PINGER_STARTED
     if _PINGER_STARTED or _notify_fn is None:
@@ -1450,20 +1536,7 @@ def ensure_pinger():
     def _loop():
         while True:
             try:
-                now = datetime.now()
-                if now.weekday() < 5 and 9 <= now.hour <= 16 and _load_watches():
-                    for wt in check_watches()["watches"]:
-                        if not wt.get("triggered"):
-                            continue
-                        day = wt.get("checked") or now.date().isoformat()
-                        if _PUSHED.get(wt["id"]) == day:
-                            continue
-                        _PUSHED[wt["id"]] = day
-                        try:
-                            _notify_fn(f"Pattern triggered: {wt['symbol']}",
-                                       (wt.get("sentence") or wt["id"])[:230])
-                        except Exception:
-                            pass
+                _ping_once(_now_et())
             except Exception:
                 pass
             time.sleep(1800)

@@ -1,3 +1,8 @@
-yfinance>=0.2.40
-lxml>=5.0.0
+# Upper bounds (v5.51): Railway installs whatever is newest on the day it
+# builds, so a breaking major release would otherwise reach the live site
+# without a single test having run against it.
+yfinance>=1.0,<2
+pandas>=2.0,<4
+numpy>=1.26,<3
+lxml>=5.0.0,<7
 tzdata>=2024.1

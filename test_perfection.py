@@ -164,6 +164,26 @@ class TestReverseValuation(unittest.TestCase):
         g_high = pf.implied_growth_solve(ev, 10e9, 0.15, 0.25, 5, 0.11, 0.025)
         self.assertLess(g_low, g_high)
 
+    def test_a_negative_end_margin_implies_no_growth_rate(self):
+        # Oracle, December 2026 (v5.51): free cash flow is minus 37% of
+        # revenue, so more growth means more losses, and the search stopped
+        # at its edge: "150%/yr implied", hurdle score 100.
+        for end in (-0.10, 0.0):
+            self.assertIsNone(pf.implied_growth_solve(700e9, 60e9, -0.40, end))
+        out = pf.assemble(rich_inputs(fcf_margin_ttm=-0.40, fcf_margin_best=0.20))
+        self.assertIn("execution_hurdle", out["missing_components"])
+        # The reader's own end margin still solves.
+        out = pf.assemble(rich_inputs(fcf_margin_ttm=-0.40, fcf_margin_best=0.20), {"margin_target": 0.20})
+        self.assertLess(out["components"]["execution_hurdle"]["current"]["implied_rev_cagr_pct"], 100)
+
+    def test_an_answer_past_the_search_range_says_over(self):
+        eh = pf.assemble(rich_inputs(revenue_ttm=0.02e9))["components"]["execution_hurdle"]
+        self.assertEqual(("over ", "over "), (eh["current"]["implied_edge"], eh["current"]["required_edge"]))
+        self.assertIn("requires over 150.0%/yr", eh["explain"])
+        self.assertIsNone(eh["detail"]["sensitivity_implied_cagr_pct"]["dr+1"])
+        eh = pf.assemble(rich_inputs())["components"]["execution_hurdle"]
+        self.assertEqual("", eh["current"]["implied_edge"])
+
     def test_guards(self):
         self.assertIsNone(pf.implied_growth_solve(None, 10e9, 0.2, 0.2))
         self.assertIsNone(pf.implied_growth_solve(-5, 10e9, 0.2, 0.2))

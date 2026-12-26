@@ -212,8 +212,10 @@ function StEmpty({ children }) {
 // Shared polling loader. One place so all three tabs behave identically:
 // fetch on mount, refetch on an interval, skip the refetch while the tab is
 // hidden, and never let a slow response from an old request overwrite a new
-// one (the sequence guard).
-function useStFeed(apiFetch, url, refreshMs) {
+// one (the sequence guard). `about` is what the page puts its name on: when
+// it changes, the old answer is taken off at once, so one symbol's figures
+// never stand under another's name while the new ones load or fail (v5.51).
+function useStFeed(apiFetch, url, refreshMs, about) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -225,7 +227,7 @@ function useStFeed(apiFetch, url, refreshMs) {
       const r = await apiFetch(url);
       const d = await r.json();
       if (mine !== seq.current) return null;     // a newer request won
-      setData(d); setErr(d && d.error && d.ok === false ? d.error : null);
+      setData(d); setErr(d && d.error && (d.ok === false || !r.ok) ? d.error : null);
       return d;
     } catch (e) {
       if (mine === seq.current) setErr(String(e && e.message ? e.message : e));
@@ -234,6 +236,7 @@ function useStFeed(apiFetch, url, refreshMs) {
       if (mine === seq.current) setBusy(false);
     }
   }, [apiFetch, url]);
+  useEffect(() => { setData(null); setErr(null); }, [about]);
   useEffect(() => {
     load(false);
     if (!refreshMs) return undefined;
@@ -884,7 +887,7 @@ function GexBars({ strikes, spot, flip, mode }) {
                title={isSpot ? `Closest listed strike to the last price of $${stNum(spot, 2)}.` : undefined}>
             <div className="gx-strike" role="cell"
                  title={spot ? `${stNum(((r.strike / spot) - 1) * 100, 1)}% from the last price of $${stNum(spot, 2)}.` : ""}>
-              {stNum(r.strike, r.strike >= 100 ? 0 : 2)}
+              {stNum(r.strike, r.strike >= 100 && Number.isInteger(r.strike) ? 0 : 2)}
             </div>
             <div className="gx-track" role="cell"
                  title={mode === "oi"
@@ -1179,7 +1182,7 @@ function GexTab({ apiFetch, ticker, onOpenTicker }) {
   const [exp, setExp] = useState("");
   const [mode, setMode] = useState("gex");
   const url = `/api/gex?symbol=${encodeURIComponent(symbol)}${exp ? `&expiration=${encodeURIComponent(exp)}` : ""}`;
-  const { data, err, busy, reload } = useStFeed(apiFetch, url, 60000);
+  const { data, err, busy, reload } = useStFeed(apiFetch, url, 60000, symbol);
 
   // A new underlying invalidates the expiry: last week's Friday does not
   // exist on every chain, and asking for it silently returns the nearest.

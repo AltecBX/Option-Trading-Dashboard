@@ -6974,3 +6974,161 @@ search now still runs. An X post, whether from search or the public
 timeline, always replaces StockTwits' copy of the same week, because it
 carries the X link. Test:
 `TestWithAKeyXSearchStillRuns.test_search_runs_and_the_x_post_replaces_stocktwits`.
+
+## v5.51 — The whole app audited: what was wrong, and what it shows now
+
+Jerry: "fix the runbook and alarm. And fix anything else that might be wrong
+with the app." Seven areas were read end to end. Each bug below was
+reproduced before it was fixed, and its test fails on the old code.
+
+**The alarm and the runbook (the December 26 outage, Cloudflare error 526).**
+- The site was down because Railway's certificate had expired while
+  Cloudflare was on Full (strict). It could not renew: Cloudflare Access
+  answered the renewal's own check path with the login page.
+- `OPERATIONS.md` said "keep Full (strict)". It now says **Full**, and gives
+  the clicks that open `/.well-known/acme-challenge/*` and `/healthz`.
+- The GitHub watchman had never been set up, so it said nothing. It works
+  without a secret now, and says when it is only half on.
+- The app also checks its own front door and pushes to the phone
+  (`front_door.py`). The push card says whether that alarm is on.
+- Reminders no longer stop after twelve failed runs. A certificate that is
+  going to expire is a warning once a day, so it cannot hide an outage.
+
+**The clock and the calendar.**
+- The server runs on UTC and about fifty places read its date as New York's:
+  from 7 or 8 PM Eastern it was already tomorrow. It keeps New York time now.
+- Weekly options expire on Thursday when that Friday is a holiday. The app
+  offered Friday, January 1. One rule for it: `market_calendar.weekly_expiry`.
+- A week counts in the statistics once its last session is over
+  (`week_finished`). It counted from Tuesday morning.
+- No readings, scans or pushes on a market holiday. Half days close at 1 PM.
+- 2027's inflation and jobs report dates come from the BLS schedule. The
+  economic calendar is US only.
+
+**Prices.**
+- The six default stocks (AAPL, TSLA, NVDA, SPY, MSFT, META) had made-up
+  prices in `data.js`, drawn as live whenever a load failed. They are gone.
+- Today's daily bar closes at the bell, not at the after-hours print.
+- With no live price, the page uses the last daily close.
+- The watchlist board shows a real 35% day; it had kept the old price.
+
+**Options.**
+- A strike with no bid was priced at its ask or an old trade, and could win.
+  No bid is no credit now.
+- Same-week sales are judged on the sessions left. Monday to Friday counted
+  as 2.8 sessions, so options sold too cheap showed a profit.
+- "When to sell" priced the call at up to four times what the chain charges.
+- An iron condor has to pass on both sides, not only the put side.
+- A condor's touch odds are "at most" (≤): its two sides are added, and one
+  week can touch both.
+- Schwab's -999 ("could not compute") was read as a volatility of -999%.
+- Worth Selling Today refuses names marked dangerous, and any report that
+  falls inside the option it picked.
+- IV rank compares 30-day volatility with 30-day volatility. The front
+  week's number went into the history, and was ranked against it.
+- Earnings vol crush works again, and is read from option prices.
+- Recorded sales are graded once, on the close that settles them.
+
+**Earnings.**
+- One measure of how far a report moved the stock, used by all three places
+  that show it. For Meta they said 7.8%, 1.7% and 0.6%.
+- The ladder is called **Earnings move ladder**. Its "sellers won" was the
+  stock's own volatility and never an option price, so it says USUAL or
+  BIGGER instead.
+- The earnings card compares a quarter with its own estimate. It had used
+  the next quarter's: Nike "+11%", Micron "−7%", neither real.
+- Earnings Opportunities prices an option that is still alive at the report,
+  and shows the reaction day's move, not today's.
+
+**Company numbers.**
+- Debt and cash are read off one balance sheet at a time. Oracle came out
+  with $25B of net cash; it has about $100B of net debt.
+- A company whose borrowings can't be told is N/A, not zero.
+
+**Scanners.**
+- Premium Edge and the Gap Scanner read the watchlist board again; they asked
+  for a field it does not have, so nothing was ranked.
+- Gap Scanner, Range Scanner, Best Setup, Sold Into Strength, Reversal Radar
+  and the pattern watches no longer count an unfinished day or week as a
+  finished one, or a refused call as "nothing happened".
+- A bearish pattern had its target, stop and invalid price on the wrong side.
+
+**Alerts and research.**
+- One analyst note is one push, and one the service refused is tried again.
+- **Ask AI turned ">" into "≤" without a word.** It reads such words now, and
+  says so when it can't. An alert saved before this may hold the turned rule:
+  read its line again.
+- A 13D raises the hedge-fund alert again (EDGAR renamed the form in
+  December 2024), names the right company, and comes with the tab closed.
+- "Palantir joins the S&P 500, replacing Etsy" no longer tags Etsy as joining.
+- An amended insider filing is not a second trade.
+- Korea Lead scores its Fridays too.
+
+**What you save.**
+- Two saves at once no longer lose one, a damaged file is kept aside, and a
+  save that failed says so.
+- Every saved position can be read, from whichever screen it came. One kind
+  left the page blank on every reload.
+- An open tab no longer writes its old watchlist over the one saved on the
+  phone.
+- The Schwab sign-in survives a restart, and counts its seven days from the
+  sign-in. The import reads options and ETFs; it had dropped every option.
+- A closed position reaches the trade journal, which is what the win rate
+  counts. Nothing ever did.
+
+**More company numbers.**
+- Splits are applied by the date of each filing (Netflix's ten for one), and
+  market cap uses the newest share count on file.
+- A figure a company stopped reporting is N/A, not its last value from years
+  ago. Return on equity counts common shareholders only.
+- When SEC's data does not have a company's last report yet (Citi, Duke,
+  NextEra), it says so and gives no rating.
+- A restatement, late report or reverse split is found again; the check never
+  looked at a single filing.
+- Insurance brokers are not valued as insurers, nor property managers as
+  property trusts.
+- Low confidence lowers the buy zone, as the page always said it did.
+- When even a company's slow years beat the 40% growth limit, bear, base and
+  bull were one case weighed three times (NVIDIA: "55.6% a year"). Its
+  expected return is N/A, with the reason, and no option is ranked by it.
+- Treasuries: inflation "over a year" is twelve months again (October 2025 was
+  never published, so it was thirteen), and last year's curve is not today's.
+
+**Backtests and flow.**
+- A stop fills at the open when the stock gaps through it. Covered calls count
+  the shares, the cash and the dividends. Most results come out lower.
+- Unusual Whales flow reads the fields the service really sends, and a failed
+  call says so instead of showing an empty list.
+- "When to sell" starts the next week at the closing bell.
+
+**The page.**
+- One stock that did not load hid every tab. Now only the tabs built from it
+  wait, and the Schwab sign-in stays on Manage.
+- An answer that arrives after you moved to another stock is dropped.
+- Refresh, auto refresh and Scan ask again; they often redrew the saved copy.
+- Text on the green buttons was near-black: forty styles asked for colours
+  that do not exist. A check now fails on any such name.
+- Blue was the 200-day average on the chart and the 21-day in its legend.
+- "]" changed the expiration and the tab at once. Shift with the bracket moves
+  the expiration.
+- A roll lands on a real expiry, including holiday weeks.
+- The Flow tab says why it is empty.
+- Monday to Friday is four days, not five. Yearly yields on the Trade tab were
+  up to a fifth too small.
+- The probability cone was a fifth too wide.
+- On a computer set to Pacific time, Friday's option was read as Saturday's, and
+  a position added by hand was saved that way.
+- "By buffer" used a strike that does not exist, at $0, when the chain had none
+  that far out. It uses the nearest real one and says so.
+- An unknown earnings date is not "Clean", and an economic calendar that did
+  not load is not "No major catalysts today".
+- A backtest the server lost in a restart ends with a message, not a spinner
+  for ever.
+- Korea's session is the stock market's date, not the currency's.
+- A missing delta or bid stays missing. The Trade tab filled in 0.20.
+
+**Live check.** The app was run here against real SEC, Yahoo and Treasury data
+and walked tab by tab, as a desktop and as a phone, light and dark: no page
+errors, nothing wider than the screen. Not checked live: Schwab and Unusual
+Whales, which need keys that only the server has. Their field names come from
+their own documentation.
