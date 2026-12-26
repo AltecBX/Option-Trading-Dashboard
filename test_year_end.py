@@ -213,6 +213,28 @@ class TheEconomicCalendarIsAmerican(unittest.TestCase):
         self.assertEqual("2026-12-28", out["events"][0]["date"], "it starts today, not three weeks out")
         self.assertEqual(21, sum(e["event"] == "Retail Sales MM" for e in out["events"]))
 
+    def test_paging_by_day_covers_the_whole_window_or_says_it_failed(self):
+        """It stopped after eight days, and called that three weeks."""
+        class Changed(self.Cal):
+            bad_day = None
+
+            def _get_data(self, calendar_type, query, limit=12, offset=0, force=False):
+                if "country_code" in str(query.to_dict()):
+                    raise AttributeError("yfinance changed under it")
+                if self.bad_day and self.bad_day in str(query.to_dict()):
+                    raise RuntimeError("Too Many Requests")
+                return super()._get_data(calendar_type, query, limit, offset, force)
+
+        with mock.patch.object(od.yf, "Calendars", Changed), \
+                mock.patch.object(od, "_et_today", return_value=date(2026, 12, 28)):
+            out = od.build_economic_calendar.__wrapped__(20)
+            self.assertEqual({"US"}, {e["country"] for e in out["events"]})
+            self.assertEqual(21, sum(e["event"] == "Retail Sales MM" for e in out["events"]))
+            with mock.patch.object(Changed, "bad_day", "2027-01-08"):
+                out = od.build_economic_calendar.__wrapped__(20)
+            self.assertEqual([], out["events"])
+            self.assertIn("Too Many Requests", out["error"])
+
 
 class TheCoveredCallStandIn(unittest.TestCase):
     def test_it_never_names_a_day_the_market_is_shut(self):

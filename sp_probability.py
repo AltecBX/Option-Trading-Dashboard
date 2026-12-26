@@ -416,8 +416,11 @@ def profit_path_stats(spot, strike, sigma_real, iv_entry, dte_calendar, side, cr
     except Exception:  # noqa: BLE001
         return None
     days = max(1, int(round(float(dte_calendar))))
-    steps = max(1, int(round(sessions or trading_days(days))))
-    dt = 1.0 / TD
+    # A step a session, each stretched so that together they last exactly the
+    # horizon: 1.4 sessions left was simulated as one (v5.51).
+    horizon = float(sessions or trading_days(days))
+    steps = max(1, int(round(horizon)))
+    dt = horizon / steps / TD
     rng = np.random.default_rng(seed)
     if model == "student_t":
         z = rng.standard_t(dof, size=(n_paths, steps)) * t_unit_scale(dof)

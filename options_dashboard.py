@@ -8004,7 +8004,7 @@ def _us_economic_events(start: date, end: date):
     except Exception as exc:  # noqa: BLE001
         print(f"[econ] filtered query failed, paging by day: {exc}", file=sys.stderr)
         pages = []
-        for d in range(min(8, (end - start).days + 1)):
+        for d in range((end - start).days + 1):
             day = str(start + timedelta(days=d))
             for i in range(3):
                 page = cals.get_economic_events_calendar(start=day, end=day + " 23:59", limit=100,
