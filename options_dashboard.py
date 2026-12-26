@@ -13589,7 +13589,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 try:
                     today_iso = _et_today().isoformat()
                     tom_iso = (_et_today() + timedelta(days=1)).isoformat()
-                    for e in (build_economic_calendar(3).get("events") or []):
+                    cal = build_economic_calendar(3)
+                    if cal.get("error"):
+                        raise RuntimeError(cal["error"])
+                    for e in cal.get("events") or []:
                         if str(e.get("importance")).lower() != "high":
                             continue
                         if e.get("date") not in (today_iso, tom_iso):
@@ -13597,8 +13600,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         macro.append({"event": e.get("event"), "date": e.get("date"),
                                       "time": e.get("time"), "today": e.get("date") == today_iso})
                     macro = macro[:4]
-                except Exception:
-                    macro = []
+                except Exception as exc:  # noqa: BLE001
+                    _log_warn("*", "market_context macro", exc)
+                    macro = None              # not read, which is not "none today" (v5.51)
                 # Watchlist names reporting earnings within 7 days (from the board).
                 earnings = []
                 if _WLTABLE_AVAILABLE:

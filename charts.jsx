@@ -228,9 +228,11 @@ function rsiColor(last, up = "#22c55e", down = "#ef4444", neutral = "rgb(150, 13
   return last == null ? neutral : last >= 70 ? down : last <= 30 ? up : neutral;
 }
 // The probability cone `tDays` out: [low, high] of the ±k·σ band around
-// `spot`, lognormal, σ a day = annualized IV / √252.
+// `spot`, lognormal. Implied volatility is quoted over a calendar year and
+// `tDays` are calendar days, so σ a day = IV / √365 (v5.51: √252 drew every
+// cone a fifth too wide).
 function coneBand(spot, ivAnnualized, tDays, k) {
-  const sigmaT = (ivAnnualized / Math.sqrt(252)) * Math.sqrt(Math.max(0, tDays));
+  const sigmaT = ivAnnualized * Math.sqrt(Math.max(0, tDays) / 365);
   return [spot * Math.exp(-k * sigmaT), spot * Math.exp(k * sigmaT)];
 }
 // The TradingView chart's cone colour. Not the theme's accent: that is an
@@ -2201,9 +2203,10 @@ function ThetaPanel({
   // the trading days remaining until expiration. If today is mid-week we
   // start there.
   const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri"];
-  const today = new Date();
-  const todayDow = today.getDay(); // 0=Sun ... 6=Sat
-  const expDow = expDate.getDay() || 5; // expiration day of week
+  // Noon of the New York day, so whole days are counted (v5.51): by the clock
+  // Monday was five days before Friday, and Friday itself went missing after 4.
+  const today = new Date(window.etTodayISO() + "T12:00:00"), expNoon = new Date(expDate);
+  expNoon.setHours(12, 0, 0, 0);
 
   // Compute per-day return estimate from historical rows. Each weekday gets
   // the median *close-vs-baseline* return on that day. If there's no data
@@ -2237,12 +2240,11 @@ function ThetaPanel({
   const startDay = nextWeekday(today);
   const days = [];
   let cursor = new Date(startDay);
-  while (cursor <= expDate) {
+  while (cursor <= expNoon) {
     if (cursor.getDay() >= 1 && cursor.getDay() <= 5) {
       const dowName = dayNames[cursor.getDay() - 1];
       // DTE in calendar days. BS gets 1/365 minimum to avoid div-by-zero.
-      const msToExp = expDate.getTime() - cursor.getTime();
-      const dte = Math.max(1, Math.ceil(msToExp / 86400000));
+      const dte = Math.max(1, Math.round((expNoon - cursor) / 86400000));
       // Spot estimate: baseline * (1 + median return for this day)
       const ret = dayMedianClose[dowName] || 0;
       const spot = baselinePrice * (1 + ret / 100);

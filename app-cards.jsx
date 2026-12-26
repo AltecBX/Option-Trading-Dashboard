@@ -10279,12 +10279,7 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
       const pnl = known ? p.qty * (p.closedPremium - p.entryPremium) : null;
       return { currentPremium: p.closedPremium, pnl, pnlPct: known ? pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100 : null, dte: 0, status: "closed" };
     }
-    const today = new Date();
-    let dte = 0;
-    if (p.expiration) {
-      const exp = new Date(p.expiration + "T16:00:00");
-      dte = Math.max(0, Math.round((exp - today) / 86400000));
-    }
+    const dte = Math.max(0, daysUntil(p.expiration) || 0);
     const onActiveTicker = (p.ticker || "").toUpperCase() === ticker.toUpperCase();
     let currentPremium = null;
     let status = "stale";

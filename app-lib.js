@@ -1410,6 +1410,32 @@ async function okJson(r) {
   throw new Error(d && (d.error || d.reason) || `the dashboard's server answered HTTP ${r.status}`);
 }
 
+// Follows a job on the server until it ends: onEnd(error, result), once. The
+// server keeps jobs in memory, so a restart loses them: "unknown job" was
+// asked for again for ever, under a spinner (v5.51). So was one that never
+// answered; ten failed reads in a row end it.
+function pollJob(ref, ask, ms, onEnd, onProgress) {
+  let failed = 0,
+    over = false;
+  if (ref.current) clearInterval(ref.current);
+  const id = ref.current = setInterval(async () => {
+    let s = null;
+    try {
+      s = await (await ask()).json();
+    } catch (_) {/* counted below */}
+    if (over || ref.current !== id) return;
+    if (s && s.status) {
+      failed = 0;
+      if (s.progress && onProgress) onProgress(s.progress);
+      if (s.status !== "done" && s.status !== "error") return;
+    } else if (!(s && s.error === "unknown job") && ++failed < 10) return;
+    over = true;
+    clearInterval(id);
+    ref.current = null;
+    if (!s || !s.status) onEnd(s && s.error === "unknown job" ? "The app restarted and this run was lost. Start it again." : "The app stopped answering. Start it again.");else onEnd(s.result && s.result.error || (s.status === "error" ? s.error || "the run failed" : null), s.result);
+  }, ms);
+}
+
 // Shared US date format (M-D-YYYY, e.g. 6-19-2026) used app-wide.
 function fmtUSDate(s) {
   if (!s) return "—";
@@ -1430,6 +1456,7 @@ Object.assign(window, {
   skipWhenHidden,
   useStillOn,
   okJson,
+  pollJob,
   ACCENT_PRESETS,
   fmt$M,
   fmtPct,

@@ -1324,6 +1324,7 @@ input, select, textarea {
 /* Sidebar sub-labels and hints */
 .sb-label-sub { font-size: 11px; color: var(--fg-2); font-weight: 500; }
 .sb-hint { font-size: 10.5px; color: var(--fg-3); margin-top: 4px; font-family: var(--font-mono); }
+.sb-hint.warn { color: var(--warn); }
 
 /* MA toggle buttons in chart toolbar */
 .ma-toggles button {
@@ -4436,7 +4437,7 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
 .catalyst-badge.cat-caution {
   background: rgba(255, 200, 60, 0.12);
   border-color: rgba(255, 200, 60, 0.5);
-  color: rgb(255, 200, 60);
+  color: var(--warn);
 }
 .pop-pot {
   display: inline-flex;

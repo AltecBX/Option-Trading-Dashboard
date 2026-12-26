@@ -13394,12 +13394,7 @@ function PositionsCard({
         status: "closed"
       };
     }
-    const today = new Date();
-    let dte = 0;
-    if (p.expiration) {
-      const exp = new Date(p.expiration + "T16:00:00");
-      dte = Math.max(0, Math.round((exp - today) / 86400000));
-    }
+    const dte = Math.max(0, daysUntil(p.expiration) || 0);
     const onActiveTicker = (p.ticker || "").toUpperCase() === ticker.toUpperCase();
     let currentPremium = null;
     let status = "stale";

@@ -206,18 +206,8 @@ function EdgeBacktestPanel({ apiFetch, sym }) {
       const d = await r.json();
       if (!d.job) { setErr(d.error || "could not start"); return; }
       setJob(d.job);
-      pollRef.current = setInterval(async () => {
-        try {
-          const jr = await apiFetch(`/api/edge/backtest?job=${d.job}`, { noCache: true });
-          const jd = await jr.json();
-          if (jd.status && jd.status !== "running") {
-            clearInterval(pollRef.current);
-            setJob(null);
-            if (jd.result && !jd.result.error) setRes(jd.result);
-            else setErr((jd.result && jd.result.error) || "backtest failed");
-          }
-        } catch (e) { /* keep polling */ }
-      }, 5000);
+      pollJob(pollRef, () => apiFetch(`/api/edge/backtest?job=${d.job}`, { noCache: true }), 5000,
+        (error, result) => { setJob(null); if (error) setErr(error); else setRes(result); });
     } catch (e) { setErr(String(e)); }
   };
   return (

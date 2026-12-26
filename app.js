@@ -3501,6 +3501,7 @@ function App() {
     return () => window.removeEventListener("mouseup", onUp);
   }, [drag]);
   let callAtSug, putAtSug;
+  const bufferShort = [];
   if (strikeMode === "delta" && calls.length && calls.some(c => c.delta != null)) {
     const callPool = calls.filter(c => c.delta != null && c.delta > 0.02 && c.delta < 0.50);
     const putPool = puts.filter(p => p.delta != null && p.delta < -0.02 && p.delta > -0.50);
@@ -3511,6 +3512,10 @@ function App() {
     const targetPut = expLow * (1 - bufferPct / 100);
     callAtSug = nearest(calls.filter(c => c.strike >= targetCall), targetCall) || nearest(calls, targetCall);
     putAtSug = nearest(puts.filter(p => p.strike <= targetPut), targetPut) || nearest(puts, targetPut);
+    // Nothing listed that far out: the nearest strike is INSIDE the buffer,
+    // and the slider says so (v5.51).
+    if (manualCallStrike == null && callAtSug && callAtSug.strike < targetCall) bufferShort.push(`call ${fmt$(callAtSug.strike)}, short of ${fmt$(targetCall)}`);
+    if (manualPutStrike == null && putAtSug && putAtSug.strike > targetPut) bufferShort.push(`put ${fmt$(putAtSug.strike)}, short of ${fmt$(targetPut)}`);
   }
   // Apply manual overrides if user clicked a specific strike from the chain.
   if (manualCallStrike != null) {
@@ -3588,8 +3593,9 @@ function App() {
   // Days to the active expiration. This used to read just nextFriday; now it
   // tracks whatever the user picks in the expiration dropdown.
   const FRONT_DTE = useMemo(() => {
-    const ms = activeExpDate.getTime() - Date.now();
-    return Math.max(1, Math.ceil(ms / 86400000));
+    // Calendar days in New York, as the server counts (v5.51): rounding the
+    // clock up made Monday to Friday five days, and every yield too small.
+    return Math.max(1, daysUntil(activeExpDate.toISOString()));
   }, [activeExpDate]);
 
   // Probabilities — % of historical weeks where the high stayed below the call strike
@@ -4865,7 +4871,11 @@ function App() {
     step: 0.5,
     onCommit: setBufferPct,
     fmtVal: v => v.toFixed(1) + "%"
-  })), /*#__PURE__*/React.createElement("div", {
+  }), !dataPending && strikeMode !== "delta" && bufferShort.length > 0 && /*#__PURE__*/React.createElement("div", {
+    className: "sb-hint warn",
+    role: "note",
+    title: "The chain lists no strike as far out as the buffer asks for, so the nearest one is used. It sits closer to the price than the buffer."
+  }, "No strike listed that far out. Using the ", bufferShort.join(" and the "), ".")), /*#__PURE__*/React.createElement("div", {
     className: "sb-section"
   }, /*#__PURE__*/React.createElement(Term, {
     k: "baseline",
@@ -4888,8 +4898,7 @@ function App() {
     onChange: e => setExpiration(e.target.value)
   }, liveExpirations.map(d => {
     const dt = new Date(d + "T16:00:00");
-    const dteMs = dt.getTime() - Date.now();
-    const dte = Math.max(0, Math.ceil(dteMs / 86400000));
+    const dte = Math.max(0, daysUntil(d));
     const label = dt.toLocaleDateString("en-US", {
       weekday: "short",
       month: "short",
@@ -6423,9 +6432,10 @@ function App() {
     // ── Catalyst check: does earnings fall inside expiration?
     const earnDateStr = current?.earningsDate;
     let earnInside = false;
-    let earnLabel = "Clean";
-    let earnCls = "cat-clean";
-    if (earnDateStr) {
+    // No date is not a clean calendar (v5.51), and neither is a past one.
+    let earnLabel = "No earnings date on file";
+    let earnCls = "";
+    if (earnDateStr && daysUntil(earnDateStr) >= 0) {
       try {
         const d = new Date(earnDateStr + "T12:00:00");
         if (!isNaN(d) && d <= activeExpDate) {
@@ -6438,6 +6448,7 @@ function App() {
         } else if (!isNaN(d)) {
           const days = daysUntil(earnDateStr);
           earnLabel = `Earnings in ${days}d · clean for this exp`;
+          earnCls = "cat-clean";
         }
       } catch {}
     }
@@ -6955,12 +6966,14 @@ function App() {
     id: "jump-basing",
     className: "jump-anchor",
     "aria-hidden": "true"
-  }), /*#__PURE__*/React.createElement(BasingCard, {
+  }), /*#__PURE__*/React.createElement(CardErrorBoundary, {
+    label: "Basing levels"
+  }, /*#__PURE__*/React.createElement(BasingCard, {
     ticker: ticker,
     weeks: weeks,
     apiFetch: apiFetch,
     livePrice: currentPrice
-  })), /*#__PURE__*/React.createElement(TabPanel, {
+  }))), /*#__PURE__*/React.createElement(TabPanel, {
     tab: "flow",
     active: activeTab
   }, /*#__PURE__*/React.createElement("div", {
@@ -7047,12 +7060,14 @@ function App() {
     active: activeTab,
     pending: dataPending,
     pendingLabel: ticker
+  }, /*#__PURE__*/React.createElement(CardErrorBoundary, {
+    label: "Pullback profile"
   }, /*#__PURE__*/React.createElement(PullbackProfileCard, {
     ticker: ticker,
     currentPrice: currentPrice,
     livePrice: getLivePrice(ticker) ?? currentPrice,
     apiFetch: apiFetch
-  }), /*#__PURE__*/React.createElement("div", {
+  })), /*#__PURE__*/React.createElement("div", {
     className: "row two"
   }, /*#__PURE__*/React.createElement("div", {
     className: "card"

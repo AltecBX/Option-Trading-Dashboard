@@ -766,6 +766,47 @@ class ThePageTellsTheTruth(unittest.TestCase):
                 self.shows(page.text(".earn-badge"), badge)
         self.assertFalse(page.errors, page.errors[:2])
 
+    # ── what the page helper saw last ─────────────────────────────────────
+    def test_monday_is_four_days_before_friday(self):
+        """The clock was rounded up to 4pm on Friday: five days, so every
+        yearly yield was a fifth too small, and the server said four."""
+        exp = "2027-01-08"
+
+        def edit(d):
+            d.update(expiration=exp, expirations=[exp])
+            d["current"]["earningsDate"] = None
+            for side in ("calls", "puts"):        # no strike 10% out
+                d["chain"][side] = [q for q in d["chain"][side] if 95 <= q["strike"] <= 105]
+        page = self.open(now=1799074800000, api={"/api/ticker?symbol=AAPL": self.payload(edit=edit)},   # Mon Jan 4, 10:00
+                         ls={SETTINGS: {"ticker": "AAPL", "weeks": 32, "baseline": "friday", "strikeMode": "buffer", "bufferPct": 10}})
+        page.wait(500)
+        side = page.text(".sidebar")
+        self.shows(side, "Fri, Jan 8 4d", "No strike listed that far out. Using the call $105.00, short of $")
+        trade = page.text(".tab-panel[data-tab=trade]")
+        self.shows(trade, "No earnings date on file")
+        # A year's implied move, in calendar days, is one sigma.
+        self.assertAlmostEqual(1.2214, page.p.evaluate("() => coneBand(1, 0.2, 365, 1)[1]"), places=4)
+        self.assertFalse(page.errors, page.errors[:2])
+
+    def test_a_job_the_server_lost_is_given_up(self):
+        """Jobs live in the server's memory. After a restart the backtest was
+        asked for for ever, under a spinner."""
+        page = self.open()
+        run = """answers => new Promise(done => { const ref = { current: null }, seen = []; let i = 0;
+            const say = a => a === null ? Promise.reject(new Error("down")) : Promise.resolve({ json: async () => a });
+            pollJob(ref, () => say(answers[Math.min(i++, answers.length - 1)]), 10,
+              (e, r) => { seen.push([e, r || null]); setTimeout(() => done({ seen, asked: i, ref: ref.current }), 150); }); })"""
+        going = {"status": "running", "progress": {"done": 1}}
+        for answers, error, result in (
+                ([going, {"error": "unknown job"}], "The app restarted and this run was lost. Start it again.", None),
+                ([going, None], "The app stopped answering. Start it again.", None),
+                ([going, {"status": "error", "result": {"error": "no bars"}}], "no bars", {"error": "no bars"}),
+                ([going, None, going, {"status": "done", "result": {"n": 3}}], None, {"n": 3})):
+            with self.subTest(error):
+                got = page.p.evaluate(run, answers)
+                self.assertEqual([[error, result]], got["seen"], "told once")
+                self.assertIsNone(got["ref"], "and not asked again")
+
     # ── 11. the timing card's shared shock ────────────────────────────────
     def test_the_shock_table_counts_open_contracts(self):
         """One short call went out as 100 contracts, so the weekly budget read

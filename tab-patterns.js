@@ -408,18 +408,13 @@ function PDIntraday({
         setErr(d.error || "could not start");
         return;
       }
-      pollRef.current = setInterval(() => {
-        apiFetch(`/api/patterns/intraday?job=${d.job}`).then(r => r.json()).then(s => {
-          if (!still()) return;
-          if (s.progress) setProgress(s.progress);
-          if (s.status === "done" || s.status === "error") {
-            clearInterval(pollRef.current);
-            pollRef.current = null;
-            setProgress(null);
-            if (s.result && s.result.error) setErr(s.result.error);else setRes(s.result);
-          }
-        }).catch(() => {});
-      }, 1500);
+      pollJob(pollRef, () => apiFetch(`/api/patterns/intraday?job=${d.job}`), 1500, (error, result) => {
+        if (!still()) return;
+        setProgress(null);
+        if (error) setErr(error);else setRes(result);
+      }, p => {
+        if (still()) setProgress(p);
+      });
     }).catch(e => {
       if (still()) {
         setProgress(null);
