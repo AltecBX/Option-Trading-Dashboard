@@ -1569,13 +1569,17 @@ def data_week(row: dict) -> str | None:
 
 
 def stored_readings() -> list[dict]:
-    """The weeks the board itself recorded, keyed by the data they describe."""
-    out = []
-    for h in history(400):
+    """The weeks the board itself recorded, keyed by the data they describe.
+
+    One reading a week (v5.51): until a new futures report is out, the next
+    week's board reads the same one again. The first of them is kept; the
+    later one also had what came out after that week."""
+    out: dict[str, dict] = {}
+    for h in history(400):             # newest first, so the earliest board wins
         wk = data_week(h)
         if wk:
-            out.append({"week": wk, "verdicts": h.get("verdicts") or {}})
-    return out
+            out[wk] = {"week": wk, "verdicts": h.get("verdicts") or {}}
+    return sorted(out.values(), key=lambda r: r["week"], reverse=True)
 
 
 def replayed_readings() -> list[dict]:

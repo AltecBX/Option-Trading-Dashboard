@@ -882,6 +882,18 @@ class TheWeekAReadingDescribes(Base):
         # The board built at NOW reads CFTC dated 2026-09-01 (2026-W36).
         self.assertIn("2026-W36", weeks)
 
+    def test_two_boards_that_read_one_futures_report_are_one_reading(self):
+        # Until Friday's report is out, Monday's board reads the same one as
+        # last week's. Both were graded, so that week counted twice (v5.51).
+        for week, as_of, verdict in (("2026-W36", "2026-09-01", "ADDING"), ("2026-W37", "2026-09-01", "REDUCING"),
+                                     ("2026-W38", "2026-09-15", "ADDING")):
+            SC._save_snapshot({"week": week, "as_of": "x", "cftc_as_of": as_of,  # noqa: SLF001
+                               "exposure": {"verdict": verdict}})
+        rows = SC.stored_readings()
+        self.assertEqual([r["week"] for r in rows], ["2026-W38", "2026-W36"])
+        self.assertEqual(rows[1]["verdicts"]["exposure"], "ADDING",
+                         "the board that was in hand first: a later one knows more than that week did")
+
 
 class TheReplayWiring(Base):
     def _cftc(self):
