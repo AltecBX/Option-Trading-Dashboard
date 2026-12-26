@@ -4441,8 +4441,9 @@ def build_credit_risk(symbol: str) -> dict:
                     vals = [(d, v * 100.0) for d, v in rows[-280:] if v is not None]
                     if vals:
                         cur = vals[-1][1]
-                        m_ago = next((v for d, v in reversed(vals)
-                                      if d <= vals[-1][0][:8] + "01"), None)
+                        # 30 days back, not the 1st of this month (v5.51).
+                        then = (date.fromisoformat(vals[-1][0][:10]) - timedelta(days=30)).isoformat()
+                        m_ago = next((v for d, v in reversed(vals) if d <= then), None)
                         market[key] = {"label": label, "series_id": sid,
                                        "bps": round(cur, 0),
                                        "spark": [round(v, 0) for _, v in vals[-120:]],

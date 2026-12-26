@@ -3,6 +3,7 @@ fixtures. Run:  python3 -m unittest test_credit_risk
 """
 import math
 import unittest
+from datetime import date, timedelta
 
 import credit_risk as cr
 from metrics import _norm_cdf
@@ -230,6 +231,23 @@ class _CreditBuild(unittest.TestCase):
         od._treasury._fred_series = self.saved_fred
         od._CREDIT_CACHE.clear()
         self.fnd.company_facts = self.saved_facts
+
+
+class TestMonthChange(_CreditBuild):
+    """v5.51: "bps/1m" was the change since the 1st of this month, so it
+    started again from nothing each month: +5 on January 4 after a month
+    that widened by 95."""
+
+    def test_it_is_a_month_not_this_month(self):
+        rows = [((date(2026, 11, 2) + timedelta(days=i)).isoformat(), round(2.0 + 0.01 * i, 2)) for i in range(64)]
+        self.assertEqual("2027-01-04", rows[-1][0])
+        self.od._treasury._fred_series = lambda *a, **k: rows
+        hy = self.od.build_credit_risk("TEST")["market"]["hy"]
+        self.assertEqual(30, hy["chg_1m_bps"], "1 bp a day for 30 days")
+
+    def test_too_short_a_series_has_none(self):
+        self.od._treasury._fred_series = lambda *a, **k: [("2026-12-31", 2.0), ("2027-01-04", 2.1)]
+        self.assertIsNone(self.od.build_credit_risk("TEST")["market"]["hy"]["chg_1m_bps"])
 
 
 class TestBuildUsesFiledCounts(_CreditBuild):
