@@ -914,9 +914,9 @@ def edge_score(parts: dict, cfg: dict) -> dict:
     breakdown = []
     total = 0.0
 
-    def add(key, frac, note, wkey=None, wdef=10):
+    def add(key, frac, note, wdef=10, weight=None):
         nonlocal total
-        weight = float(w.get(wkey or key, wdef))
+        weight = float(w.get(key, wdef)) if weight is None else weight
         frac = max(0.0, min(1.0, frac))
         pts = frac * weight
         total += pts
@@ -939,7 +939,7 @@ def edge_score(parts: dict, cfg: dict) -> dict:
             (f"IV {ratio:.2f}× expected RV — carrying the Z-score's weight too: "
              f"only {n} days of own-history (needs {hist.get('min_required', 60)})")
             if ratio else "no ratio",
-            wdef=z_weight + ratio_weight)
+            weight=z_weight + ratio_weight)      # the configured weight won before (v5.51)
     pct = hist.get("percentile") if hist.get("status") == "ok" else None
     if pct is not None:
         add("vrp_percentile", pct / 100.0, f"VRP at {pct:.0f}th own-history percentile", wdef=8)
