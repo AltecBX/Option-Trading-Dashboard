@@ -531,7 +531,9 @@ ok("a symbol with no payload yet gets an empty placeholder, not another's data",
         .test(app.slice(app.indexOf("const dataset = useMemo"),
                         app.indexOf("const dataPending"))));
 ok("the panels are not even built while that is true — JSX children are eager",
-   /\{dataPending \? \(/.test(app) && /\) : \(\(\) => \(<React\.Fragment>/.test(app));
+   app.split("{!dataPending && (() => (<React.Fragment>").length === 3
+   && app.split("</React.Fragment>))()}").length === 3
+   && /dataPending && STOCK_TABS\.has\(activeTab\) && \(/.test(app));
 ok("the sidebar's identity and price are gated on it too",
    /\{loadError \|\| dataPending/.test(app));
 ok("a failed fetch says so in the same place instead of drawing empty panels",

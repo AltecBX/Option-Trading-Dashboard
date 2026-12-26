@@ -285,6 +285,9 @@ const SliderTuner = React.memo(function SliderTuner({ label, labelClass = "sb-la
 // The sidebar's quick picks until the trader saves their own set.
 const DEFAULT_PRESETS = ["AAPL", "TSLA", "NVDA", "SPY", "MSFT", "META"];
 
+// The tabs whose panels are built from the selected symbol's own payload.
+const STOCK_TABS = new Set(["trade", "analyze", "flow", "manage"]);
+
 function App() {
   // Floating-point-safe strike key. yfinance can return strikes with
   // tiny FP drift (e.g., 317.5 vs 317.4999999998), so we round to cents
@@ -4066,15 +4069,11 @@ function App() {
             {marketBand}
           </React.Fragment>
         ))}
-        {/* Nothing below is drawn until the payload belongs to the SELECTED
-            symbol. Every panel here reads `rows`, `chain` and `current`, and
-            JSX children are evaluated eagerly — so a panel that is merely
-            hidden has still already computed itself from whatever was in
-            scope. What used to be in scope before the payload landed was
-            another company's made-up numbers (Apple's). This branch is the
-            only way to make "no data yet" mean no data, rather than another
-            company's. */}
-        {dataPending ? (
+        {/* The tabs built from the SELECTED symbol say so while its payload
+            is missing. The others do not need it and draw anyway (v5.51:
+            one stock that failed to load hid the scanners, the calendars,
+            the hedge funds and the watchlist manager too). */}
+        {dataPending && STOCK_TABS.has(activeTab) && (
           <div className={`card sym-pending${loadError ? " sym-pending-failed" : ""}`}
                aria-busy={loadError ? undefined : "true"}
                title={loadError
@@ -4109,7 +4108,7 @@ function App() {
                 </React.Fragment>
               )}
           </div>
-        ) : (() => (<React.Fragment>
+        )}
         <TabPanel tab="discover" active={activeTab}>
           <CardErrorBoundary label="Discovery screeners">
             <ScreenersHub
@@ -4370,6 +4369,15 @@ function App() {
             </div>
           </div>
         )}
+        {/* Nothing in this block is drawn until the payload belongs to the
+            SELECTED symbol. Its panels read `rows`, `chain` and `current`,
+            and JSX children are evaluated eagerly — so a panel that is merely
+            hidden has still already computed itself from whatever was in
+            scope. What used to be in scope before the payload landed was
+            another company's made-up numbers (Apple's). This branch is the
+            only way to make "no data yet" mean no data, rather than another
+            company's. */}
+        {!dataPending && (() => (<React.Fragment>
         {/* Loading progress bar — animates during fetch, fades when done */}
         <div className={`load-bar ${loading ? "loading" : ""}`}>
           <div className="load-bar-fill"></div>
@@ -6165,8 +6173,9 @@ function App() {
         )}
 
         </TabPanel>
+        </React.Fragment>))()}
 
-
+        {/* Tabs that do not read the selected symbol's payload, again. */}
         <TabPanel tab="finviz" active={activeTab}>
           <CardErrorBoundary label="Finviz companion">
             <FinvizPanel ticker={ticker} onSwitchTicker={switchTicker} apiFetch={apiFetch}
@@ -6259,7 +6268,7 @@ function App() {
             than from a search for every card that names Friday or 0DTE.
             test_ui_frame now does that search and fails on any card whose
             own title names either and is not mounted here. */}
-        <TabPanel tab="friday" active={activeTab} pending={dataPending} pendingLabel={ticker}>
+        <TabPanel tab="friday" active={activeTab} pending={dataPending} pendingLabel={ticker} pendingError={loadError}>
           <CardErrorBoundary label="0DTE timing">
             <TimingCard
               apiFetch={apiFetch}
@@ -7967,6 +7976,8 @@ function App() {
         </CardErrorBoundary>
         </TabPanel>
 
+        {/* From here on the selected symbol's own numbers again. */}
+        {!dataPending && (() => (<React.Fragment>
         {/* Dealer Gamma Exposure (GEX) */}
         <TabPanel tab="trade" active={activeTab} pending={dataPending} pendingLabel={ticker}>
         <CardErrorBoundary label="Dealer Gamma Exposure">

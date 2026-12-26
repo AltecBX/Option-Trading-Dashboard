@@ -7805,7 +7805,8 @@ function TabPanel({
   active,
   children,
   pending,
-  pendingLabel
+  pendingLabel,
+  pendingError
 }) {
   // Lazy-mount: render children only after the tab is first activated, then
   // keep them mounted (hidden) so they stay live. Avoids paying the mount /
@@ -7818,7 +7819,18 @@ function TabPanel({
   // symbol's name, which is what used to happen. One gate here covers every
   // card inside instead of auditing each one for a null it cannot survive.
   if (pending && active === tab) {
-    return /*#__PURE__*/React.createElement("div", {
+    return pendingError ? /*#__PURE__*/React.createElement("div", {
+      className: "tab-panel tp-in",
+      role: "tabpanel",
+      "data-tab": tab
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "card sym-pending sym-pending-failed",
+      title: `This card reads ${pendingLabel}'s own quote and option chain, and those did not load.`
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "kicker"
+    }, "No data for ", pendingLabel), /*#__PURE__*/React.createElement("div", {
+      className: "sym-pending-msg"
+    }, pendingError))) : /*#__PURE__*/React.createElement("div", {
       className: `tab-panel tp-in tp-pending`,
       role: "tabpanel",
       "data-tab": tab,

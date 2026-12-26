@@ -391,6 +391,9 @@ const SliderTuner = React.memo(function SliderTuner({
 
 // The sidebar's quick picks until the trader saves their own set.
 const DEFAULT_PRESETS = ["AAPL", "TSLA", "NVDA", "SPY", "MSFT", "META"];
+
+// The tabs whose panels are built from the selected symbol's own payload.
+const STOCK_TABS = new Set(["trade", "analyze", "flow", "manage"]);
 function App() {
   // Floating-point-safe strike key. yfinance can return strikes with
   // tiny FP drift (e.g., 317.5 vs 317.4999999998), so we round to cents
@@ -5011,7 +5014,7 @@ function App() {
   }, /*#__PURE__*/React.createElement(HighLowCard, {
     apiFetch: apiFetch,
     onSwitchTicker: switchTicker
-  }))) : /*#__PURE__*/React.createElement(React.Fragment, null, marketBand)), dataPending ? /*#__PURE__*/React.createElement("div", {
+  }))) : /*#__PURE__*/React.createElement(React.Fragment, null, marketBand)), dataPending && STOCK_TABS.has(activeTab) && /*#__PURE__*/React.createElement("div", {
     className: `card sym-pending${loadError ? " sym-pending-failed" : ""}`,
     "aria-busy": loadError ? undefined : "true",
     title: loadError ? `The fetch for ${ticker} failed, so there is nothing to draw. The panels below need this symbol's own history, quote and chain.` : `Waiting for ${ticker}. Nothing is drawn from another symbol's numbers while this loads.`
@@ -5038,7 +5041,7 @@ function App() {
     style: {
       width: "72%"
     }
-  }))) : (() => /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(TabPanel, {
+  }))), /*#__PURE__*/React.createElement(TabPanel, {
     tab: "discover",
     active: activeTab
   }, /*#__PURE__*/React.createElement(CardErrorBoundary, {
@@ -5442,7 +5445,7 @@ function App() {
     className: "hk-row"
   }, /*#__PURE__*/React.createElement("kbd", null, "Esc"), /*#__PURE__*/React.createElement("span", null, "Close help / exit search dropdown"))), /*#__PURE__*/React.createElement("div", {
     className: "hk-foot"
-  }, "Hot keys ignore inputs, so you can type freely in any text field."))), /*#__PURE__*/React.createElement("div", {
+  }, "Hot keys ignore inputs, so you can type freely in any text field."))), !dataPending && (() => /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: `load-bar ${loading ? "loading" : ""}`
   }, /*#__PURE__*/React.createElement("div", {
     className: "load-bar-fill"
@@ -7743,7 +7746,7 @@ function App() {
     style: {
       padding: "12px 0"
     }
-  }, "Market dashboard data unavailable. Some endpoints may not be on your plan.")))))), /*#__PURE__*/React.createElement(TabPanel, {
+  }, "Market dashboard data unavailable. Some endpoints may not be on your plan."))))))))(), /*#__PURE__*/React.createElement(TabPanel, {
     tab: "finviz",
     active: activeTab
   }, /*#__PURE__*/React.createElement(CardErrorBoundary, {
@@ -7852,7 +7855,8 @@ function App() {
     tab: "friday",
     active: activeTab,
     pending: dataPending,
-    pendingLabel: ticker
+    pendingLabel: ticker,
+    pendingError: loadError
   }, /*#__PURE__*/React.createElement(CardErrorBoundary, {
     label: "0DTE timing"
   }, /*#__PURE__*/React.createElement(TimingCard, {
@@ -9802,7 +9806,7 @@ function App() {
     className: "research-disclaimer"
   }, "Backtest uses synthetic option prices (Black-Scholes from HV20) and assumes hold-to-expiration. Real-world P/L will be ~3-8% lower per cycle due to bid/ask spread + slippage. Use this for relative strategy comparison and methodology validation, not absolute P/L expectations.")), backtest && backtest.trades && backtest.trades.length === 0 && /*#__PURE__*/React.createElement("div", {
     className: "research-empty"
-  }, "No valid weekly cycles in the selected window.")))), /*#__PURE__*/React.createElement(TabPanel, {
+  }, "No valid weekly cycles in the selected window.")))), !dataPending && (() => /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(TabPanel, {
     tab: "trade",
     active: activeTab,
     pending: dataPending,

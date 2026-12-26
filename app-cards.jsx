@@ -5388,7 +5388,7 @@ function TabBar({ active, onChange, ticker, earnDate, earnDays, tabs, onReorder,
   );
 }
 
-function TabPanel({ tab, active, children, pending, pendingLabel }) {
+function TabPanel({ tab, active, children, pending, pendingLabel, pendingError }) {
   // Lazy-mount: render children only after the tab is first activated, then
   // keep them mounted (hidden) so they stay live. Avoids paying the mount /
   // fetch cost for sections you never open — faster initial load on mobile.
@@ -5400,7 +5400,15 @@ function TabPanel({ tab, active, children, pending, pendingLabel }) {
   // symbol's name, which is what used to happen. One gate here covers every
   // card inside instead of auditing each one for a null it cannot survive.
   if (pending && active === tab) {
-    return (
+    return pendingError ? (
+      <div className="tab-panel tp-in" role="tabpanel" data-tab={tab}>
+        <div className="card sym-pending sym-pending-failed"
+             title={`This card reads ${pendingLabel}'s own quote and option chain, and those did not load.`}>
+          <div className="kicker">No data for {pendingLabel}</div>
+          <div className="sym-pending-msg">{pendingError}</div>
+        </div>
+      </div>
+    ) : (
       <div className={`tab-panel tp-in tp-pending`} role="tabpanel" data-tab={tab}
            aria-busy="true">
         <div className="card lz-loading"
