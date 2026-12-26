@@ -14352,7 +14352,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                                     "delta": row.get("delta"),
                                     "theta": row.get("theta"),
                                     "iv": row.get("iv"),
-                                    "open_interest": row.get("open_interest"),
+                                    "open_interest": row.get("openInterest"),
                                     "volume": row.get("volume"),
                                 }
             try:

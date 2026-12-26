@@ -210,6 +210,17 @@ def _load_env() -> dict:
     return env
 
 
+def _computed(v, lo: float, hi: float) -> float | None:
+    """A volatility or greek from the chain, or None when Schwab has none.
+    It writes -999 (sometimes NaN) for what it cannot compute, often outside
+    regular hours, and only one of the chain's readers knew that (v5.51)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if lo <= f <= hi else None
+
+
 class SchwabClient:
     """Thread-safe Schwab Market Data client with auto token refresh + cache."""
 
@@ -867,6 +878,7 @@ class SchwabClient:
                     # (ms epoch) — the 0DTE engine treats stale quotes as a
                     # hard block, so the age must ride along with the row.
                     qt_ms = c.get("quoteTimeInLong") or c.get("tradeTimeInLong")
+                    iv = _computed(c.get("volatility"), 0.0, 100_000.0)
                     result["chains"][exp_date][kind].append({
                         "strike": strike,
                         "bid": c.get("bid"),
@@ -876,11 +888,11 @@ class SchwabClient:
                         "ask_size": c.get("askSize"),
                         "volume": c.get("totalVolume", 0),
                         "openInterest": c.get("openInterest", 0),
-                        "iv": (c.get("volatility") or 0) / 100.0 if c.get("volatility") else None,
-                        "delta": c.get("delta"),
-                        "theta": c.get("theta"),
-                        "gamma": c.get("gamma"),
-                        "vega": c.get("vega"),
+                        "iv": iv / 100.0 if iv else None,
+                        "delta": _computed(c.get("delta"), -1.0, 1.0),
+                        "theta": _computed(c.get("theta"), -900.0, 900.0),
+                        "gamma": _computed(c.get("gamma"), -900.0, 900.0),
+                        "vega": _computed(c.get("vega"), -900.0, 900.0),
                         "occ": c.get("symbol"),
                         "quote_age_s": _stale_seconds_from_ms(qt_ms),
                     })
