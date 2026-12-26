@@ -457,6 +457,20 @@ def set_overrides(overrides: dict) -> None:
         _OVERRIDES = clean
 
 
+def _roll_earnings(row: dict) -> dict:
+    """Bring a row's earnings fields up to today, New York time (v5.51). The
+    board is rebuilt twice a day, so a report that has passed since then is
+    no longer the next one: it becomes the last."""
+    try:
+        days = (date.fromisoformat(row["next_earnings"]) - _now_et().date()).days
+    except (KeyError, TypeError, ValueError):
+        return row
+    if days < 0:
+        row["last_earnings"], row["next_earnings"], days = row["next_earnings"], None, None
+    row["days_to_earnings"] = days
+    return row
+
+
 def _fundamentals(symbol: str) -> dict:
     # Cache the slow yfinance .info + earnings lookup per symbol. This is the
     # dominant per-symbol cost of a full watchlist scan (with retries/backoff on
@@ -467,17 +481,10 @@ def _fundamentals(symbol: str) -> dict:
     now = time.time()
     hit = _FUND_CACHE.get(symbol)
     if hit is not None and (now - hit[0]) < _FUND_TTL:
-        cached = dict(hit[1])
-        ne = cached.get("next_earnings")
-        if ne:
-            try:
-                nd = datetime.strptime(ne, "%Y-%m-%d").date()
-                cached["days_to_earnings"] = (nd - date.today()).days
-            except Exception:
-                pass
-        return cached
+        return _roll_earnings(dict(hit[1]))
     out = {"company": None, "market_cap": None, "pe": None, "forward_pe": None,
-           "sector": None, "industry": None, "next_earnings": None, "days_to_earnings": None}
+           "sector": None, "industry": None, "next_earnings": None, "days_to_earnings": None,
+           "last_earnings": None}
     try:
         t = yf.Ticker(symbol)
     except Exception:
@@ -533,12 +540,17 @@ def _fundamentals(symbol: str) -> dict:
         try:
             ed = t.get_earnings_dates(limit=12)
             if ed is not None and len(ed):
-                today = date.today()
+                today = _now_et().date()
                 upcoming = [d.date() for d in ed.index if d.date() >= today]
                 if upcoming:
                     nd = min(upcoming)
                     out["next_earnings"] = nd.strftime("%Y-%m-%d")
                     out["days_to_earnings"] = (nd - today).days
+                # the report just past: Earnings Opportunities follows a
+                # stock for four days after it (v5.51)
+                gone = [d.date() for d in ed.index if d.date() < today]
+                if gone:
+                    out["last_earnings"] = max(gone).isoformat()
         except Exception:
             pass
     except Exception:
@@ -1148,7 +1160,7 @@ def settled_rows() -> list[dict]:
     with _LOCK:
         held = _STATE.get("settled")
         rows = list(held if held is not None else _STATE["rows"])
-    return [{k: v for k, v in r.items() if k != "strat"} for r in rows]
+    return [_roll_earnings({k: v for k, v in r.items() if k != "strat"}) for r in rows]
 
 
 def get_board(with_strat: bool = False) -> dict:
@@ -1163,8 +1175,7 @@ def get_board(with_strat: bool = False) -> dict:
     """
     with _LOCK:
         rows = list(_STATE["rows"])
-    if not with_strat:
-        rows = [{k: v for k, v in r.items() if k != "strat"} for r in rows]
+    rows = [_roll_earnings({k: v for k, v in r.items() if with_strat or k != "strat"}) for r in rows]
     with _LOCK:
         status = {
             "scanning": _STATE["scanning"], "scanned": _STATE["scanned"],

@@ -39,6 +39,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import market_calendar as _mktcal
+
 try:
     import yfinance as yf
     _YF_OK = True
@@ -182,7 +184,8 @@ def classify(row: dict) -> dict:
     measured fields; anything None simply disables the rules that need it."""
     days = row.get("days_to")                       # negative = already reported
     reported = days is not None and days <= 0 and row.get("reported_recently")
-    chg = row.get("change_pct")
+    # once reported, the move that matters is the reaction, not today's
+    chg = row.get("reaction_pct" if reported and "reaction_pct" in row else "change_pct")
     ivh = row.get("iv_vs_hist") or {}
     ave = row.get("actual_vs_expected") or {}
     vw = row.get("vwap") or {}
@@ -237,7 +240,7 @@ def classify(row: dict) -> dict:
             status, action = "confirmed_short", "confirmed_entry"
         else:
             status, action = "confirmation_pending", "enter_on_confirmation"
-    elif days is not None and 0 < days <= 8:
+    elif days is not None and (0 < days <= 8 or (days == 0 and row.get("timing") in ("AMC", "BMO"))):
         mom5 = row.get("mom5_pct")
         if ivh.get("label") == "rich" and liquid_opts:
             setup = "high_premium"
@@ -500,7 +503,9 @@ def _em_store_save(store: dict) -> None:
         return
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(store))
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(store))
+        tmp.replace(p)
     except Exception:
         pass
 
@@ -556,9 +561,23 @@ def _yf_daily(symbol: str, days: int = 400):
         return None
 
 
-def _hist_moves(symbol: str) -> tuple[dict | None, dict | None]:
-    """(hist stats, next event {date, timing}) from yfinance earnings dates +
-    daily closes. Reaction = close after the print vs close before it."""
+def _reaction_day(report_date: str, timing: str) -> date | None:
+    """The session that trades the news: the report day itself before the
+    open, the next session after the close. None when the hour is unknown."""
+    d = date.fromisoformat(report_date)
+    if timing == "BMO":
+        return d if _mktcal.is_session(d) else _mktcal.next_session(d)
+    return _mktcal.next_session(d) if timing == "AMC" else None
+
+
+def _hist_moves(symbol: str, report_date: str | None = None) -> tuple[dict | None, dict | None]:
+    """(hist stats, event {date, timing}) from yfinance earnings dates +
+    daily closes. Reaction = close after the print vs close before it.
+
+    The event is the one on `report_date` when the row has one (v5.51: it was
+    always the one after today, so a stock reporting tonight took its hour
+    from next quarter). That report is left out of the history it is judged
+    against."""
     if not _YF_OK:
         return None, None
     try:
@@ -570,26 +589,41 @@ def _hist_moves(symbol: str) -> tuple[dict | None, dict | None]:
         if daily is not None:
             closes = {str(k.date()): float(v) for k, v in daily["Close"].dropna().items()}
         today = _et_now().date()
-        moves = [m["move_pct"] for m in earnings_reactions(ed.index, closes or {})]
-        next_ev = next(({"date": ts.date().isoformat(), "timing": _earnings_timing(ts)}
-                        for ts in sorted(ed.index) if ts.date() > today), None)
+        moves = [m["move_pct"] for m in earnings_reactions(ed.index, closes or {}) if m["date"] != report_date]
+        events = [{"date": ts.date().isoformat(), "timing": _earnings_timing(ts)} for ts in sorted(ed.index)]
+        next_ev = next((e for e in events if e["date"] == report_date), None)
+        if next_ev is None and not report_date:
+            next_ev = next((e for e in events if e["date"] > today.isoformat()), None)
         return hist_earnings_stats(moves), next_ev
     except Exception as exc:  # noqa: BLE001
         print(f"[earnscan] hist {symbol}: {exc}", file=sys.stderr)
         return None, None
 
 
-def _chain_snapshot(symbol: str, spot: float) -> dict:
-    """Implied move + options liquidity from the existing chain loader."""
-    out: dict[str, Any] = {"implied": None, "options_volume": None, "open_interest": None,
+def _chain_snapshot(symbol: str, spot: float, report_date: str | None = None,
+                    timing: str = "unknown") -> dict:
+    """Implied move + options liquidity from the existing chain loader.
+
+    A straddle only holds the earnings move if it is still alive when the
+    report comes out (v5.51: this Friday's was priced for a report next
+    week). `report_date` is given while the report is still ahead."""
+    out: dict[str, Any] = {"implied": None, "implied_expiry": None, "options_volume": None, "open_interest": None,
                            "spread": None, "weekly_options": None, "atm_iv": None,
                            "options_available": False}
     if not _CHAIN_LOADER or not spot:
         return out
     try:
         from datetime import date as _date
-        today = _et_now().date()
-        fri = today + timedelta(days=(4 - today.weekday()) % 7 or 7) if today.weekday() >= 4 else today + timedelta(days=(4 - today.weekday()))
+        # The first day the option has to live to: past the report, or past
+        # today once it is out. After the close or at an unknown hour, an
+        # option expiring on the report day itself is gone too early.
+        if report_date:
+            need = _date.fromisoformat(report_date) + timedelta(days=0 if timing == "BMO" else 1)
+        else:
+            need = _et_now().date() + timedelta(days=1)
+        fri = _mktcal.expiry_friday(need)
+        if _mktcal.weekly_expiry(fri) < need:
+            fri += timedelta(days=7)
         calls, puts, exp, expirations = _CHAIN_LOADER(symbol, fri, None)
         if not calls or not puts:
             return out
@@ -605,7 +639,9 @@ def _chain_snapshot(symbol: str, spot: float) -> dict:
         atm_p = min(puts, key=lambda p: abs(p["strike"] - spot))
         def mid(c):
             return (c["bid"] + c["ask"]) / 2 if c.get("bid") and c.get("ask") else None
-        out["implied"] = implied_move(spot, mid(atm_c), mid(atm_p))
+        if exp and exp >= need.isoformat():
+            out["implied"] = implied_move(spot, mid(atm_c), mid(atm_p))
+            out["implied_expiry"] = exp
         out["options_volume"] = int(sum((c.get("volume") or 0) for c in calls + puts))
         out["open_interest"] = int(sum((c.get("openInterest") or 0) for c in calls + puts))
         out["spread"] = spread_quality(atm_c.get("bid"), atm_c.get("ask"))
@@ -661,7 +697,7 @@ def _quote(symbol: str) -> dict:
         try:
             q = sc.get_quote(symbol)
             if q and q.get("last"):
-                return {"price": q["last"], "change_pct": q.get("change_pct")}
+                return {"price": q["last"], "change_pct": q.get("change_pct"), "raw": q}
         except Exception:
             pass
     d = _yf_daily(symbol, 10)
@@ -669,6 +705,45 @@ def _quote(symbol: str) -> dict:
         last, prev = float(d["Close"].iloc[-1]), float(d["Close"].iloc[-2])
         return {"price": round(last, 2), "change_pct": round((last / prev - 1) * 100, 2)}
     return {"price": None, "change_pct": None}
+
+
+def _with_today(bars: list, q: dict, now: datetime) -> list:
+    """The broker's daily bars usually end with yesterday until well after
+    the bell; without today's, the morning after a report shows the gap of
+    the day before it. Built from the quote once the stock has opened."""
+    today = now.date()
+    if str(bars[-1].get("date"))[:10] >= today.isoformat() or not _mktcal.is_session(today) \
+            or now.time() < _mktcal.SESSION_OPEN or not q.get("trade_time_ms"):
+        return bars
+    if datetime.fromtimestamp(q["trade_time_ms"] / 1000.0, now.tzinfo).date() != today:
+        return bars
+    px = q.get("regular_last") or q.get("last")
+    if not (q.get("open") and q.get("high") and q.get("low") and px):
+        return bars
+    return bars + [{"date": today.isoformat(), "open": q["open"], "high": q["high"], "low": q["low"],
+                    "close": px, "volume": q.get("volume"), "live": True}]
+
+
+def _reaction_pct(row: dict, bars: list | None, daily, today: date) -> float | None:
+    """What the stock did in the session that traded the report: today's live
+    move when that is today, that day's closes when it is past, None when it
+    has not come yet or the report's hour is unknown (v5.51: this was always
+    today's move, three days later as well)."""
+    react = _reaction_day(row["report_date"], row["timing"])
+    if react is None or react > today:
+        return None
+    if react == today:
+        return row.get("change_pct")
+    if bars:
+        closes = [(str(b.get("date"))[:10], b.get("close")) for b in bars]
+    elif daily is not None:
+        closes = [(str(k.date()), float(v)) for k, v in daily["Close"].dropna().items()]
+    else:
+        return None
+    for (_d0, before), (d1, after) in zip(closes, closes[1:]):
+        if d1 == react.isoformat() and before and after:
+            return (float(after) / float(before) - 1) * 100
+    return None
 
 
 def _build_row(wl: dict, spy_chg: float | None, em_store: dict) -> dict | None:
@@ -683,7 +758,9 @@ def _build_row(wl: dict, spy_chg: float | None, em_store: dict) -> dict | None:
         "report_date": wl.get("next_earnings"), "days_to": days_to,
         "price": price, "change_pct": q["change_pct"],
     }
-    hist, next_ev = _hist_moves(sym)
+    now = _et_now()
+    today = now.date()
+    hist, next_ev = _hist_moves(sym, row["report_date"])
     row["hist"] = hist
     row["timing"] = (next_ev or {}).get("timing", "unknown")
     if next_ev and not row["report_date"]:
@@ -698,6 +775,8 @@ def _build_row(wl: dict, spy_chg: float | None, em_store: dict) -> dict | None:
             bars = sc.get_price_history(sym, days=30)
         except Exception:
             bars = None
+    if bars:
+        bars = _with_today(bars, q.get("raw") or {}, now)
     if bars and len(bars) >= 3:
         row["prev_high"] = round(float(bars[-2]["high"]), 2)
         row["prev_low"] = round(float(bars[-2]["low"]), 2)
@@ -705,7 +784,9 @@ def _build_row(wl: dict, spy_chg: float | None, em_store: dict) -> dict | None:
         row["gap"] = gap_info(float(bars[-1]["open"]), prev_close, float(bars[-1]["low"]), float(bars[-1]["high"]))
         if len(bars) >= 7 and bars[-6]["close"]:
             row["mom5_pct"] = round((float(bars[-1]["close"]) / float(bars[-6]["close"]) - 1) * 100, 2)
-        vol_today = float(bars[-1].get("volume") or 0)
+        # still the last full day's volume here; a reported name gets the
+        # session's own below
+        vol_today = float((bars[-2] if bars[-1].get("live") else bars[-1]).get("volume") or 0)
         if wl.get("avg_volume"):
             row["rel_volume"] = round(vol_today / wl["avg_volume"], 2) if vol_today else None
     elif daily is not None and len(daily) >= 3:
@@ -720,28 +801,37 @@ def _build_row(wl: dict, spy_chg: float | None, em_store: dict) -> dict | None:
         if wl.get("avg_volume") and vol_today:
             row["rel_volume"] = round(vol_today / wl["avg_volume"], 2)
 
-    row.update(_chain_snapshot(sym, price))
-    row["iv_vs_hist"] = implied_vs_hist((row.get("implied") or {}).get("pct"), hist)
-
     reported_recently = days_to is not None and -4 <= days_to <= 0 and row.get("report_date")
-    # "reported" requires the report datetime to be in the past
+    # "reported" requires the report datetime to be in the past. On the day
+    # itself with no hour published nobody can say, so it is not claimed.
     if reported_recently and days_to == 0:
-        now = _et_now()
         if row["timing"] == "AMC" and now.hour < 16:
             reported_recently = False
         if row["timing"] == "BMO" and now.hour < 8:
             reported_recently = False
+        if row["timing"] == "unknown":
+            reported_recently = False
     row["reported_recently"] = bool(reported_recently)
 
-    # persist pre-print implied move; read it back post-print
+    row.update(_chain_snapshot(sym, price, None if reported_recently else row.get("report_date"),
+                               row["timing"]))
+    row["iv_vs_hist"] = implied_vs_hist((row.get("implied") or {}).get("pct"), hist)
+
+    # persist pre-print implied move; read it back post-print. Each reading
+    # replaces the one before, so the last one before the report stands: a
+    # week out the straddle still holds a week of ordinary days (v5.51).
+    # Quotes frozen overnight only fill a blank, and on the report day only a
+    # stock known to report after the close is still certain to be before it.
     key = f"{sym}|{row.get('report_date')}"
-    if not row["reported_recently"] and (row.get("implied") or {}).get("pct") and row.get("report_date"):
-        if key not in em_store:
-            em_store[key] = row["implied"]["pct"]
+    if not row["reported_recently"] and (row.get("implied") or {}).get("pct") and row.get("report_date") \
+            and (days_to != 0 or row["timing"] == "AMC") \
+            and (key not in em_store or _mktcal.is_open(now)):
+        em_store[key] = row["implied"]["pct"]
     expected_pre = em_store.get(key)
     if row["reported_recently"]:
+        row["reaction_pct"] = _reaction_pct(row, bars, daily, today)
         row["actual_vs_expected"] = actual_vs_expected(
-            row.get("change_pct"), expected_pre, (hist or {}).get("avg_abs"))
+            row["reaction_pct"], expected_pre, (hist or {}).get("avg_abs"))
         intr = _intraday_snapshot(sym)
         row.update(intr)
         if row.get("day_volume") and wl.get("avg_volume"):
@@ -856,21 +946,32 @@ def _scan_worker(symbols_meta: list[dict]) -> None:
             _STATE["scanning"] = False
 
 
+def _candidates(rows: list) -> list[dict]:
+    """The names inside the −4…+8 day window, nearest report first. The
+    board's next report is never in the past, so the days after one come
+    from its last report (v5.51)."""
+    today = _et_now().date()
+    cands = []
+    for r in rows:
+        report, d = r.get("next_earnings"), r.get("days_to_earnings")
+        if (d is None or d > 8) and r.get("last_earnings"):
+            report = r["last_earnings"]
+            d = (date.fromisoformat(report) - today).days
+        if d is not None and -4 <= d <= 8:
+            cands.append({"symbol": r["symbol"], "company": r.get("company"),
+                          "sector": r.get("sector"), "industry": r.get("industry"),
+                          "market_cap": r.get("market_cap"), "avg_volume": r.get("avg_volume"),
+                          "next_earnings": report, "days_to_earnings": d})
+    cands.sort(key=lambda c: (abs(c["days_to_earnings"]), -(c["market_cap"] or 0)))
+    return cands[:80]
+
+
 def trigger_scan(force: bool = False) -> dict:
     with _LOCK:
         if _STATE["scanning"] and not force:
             return {"started": False, "reason": "already scanning"}
     board = _WLBOARD_GETTER() if _WLBOARD_GETTER else None
-    cands = []
-    for r in (board or {}).get("rows", []):
-        d = r.get("days_to_earnings")
-        if d is not None and -4 <= d <= 8:
-            cands.append({"symbol": r["symbol"], "company": r.get("company"),
-                          "sector": r.get("sector"), "industry": r.get("industry"),
-                          "market_cap": r.get("market_cap"), "avg_volume": r.get("avg_volume"),
-                          "next_earnings": r.get("next_earnings"), "days_to_earnings": d})
-    cands.sort(key=lambda c: (abs(c["days_to_earnings"]), -(c["market_cap"] or 0)))
-    cands = cands[:80]
+    cands = _candidates((board or {}).get("rows", []))
     with _LOCK:
         _STATE.update({"scanning": True, "scanned": 0, "total": len(cands)})
     threading.Thread(target=_scan_worker, args=(cands,), daemon=True).start()
