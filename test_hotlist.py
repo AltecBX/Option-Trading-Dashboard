@@ -79,6 +79,17 @@ class Oddities(unittest.TestCase):
                       "anomaly score 2.10).", iova["text"])
         self.assertEqual("Options unusually EXPENSIVE: a seller's candidate.", r[2]["text"], "nothing known, nothing said")
 
+    def test_the_whole_list_says_whether_it_is_in_percent(self):
+        # Value by value, 3.4 (340%) was read as 3% beside a neighbour's 95%
+        # (v5.51).
+        r = HL.oddities([{"ticker": "XYZ", "iv": 3.4, "rv": 1.2}, {"ticker": "ABC", "iv": 0.95, "rv": 0.6}],
+                        "short_vol", set())
+        self.assertEqual([(340.0, 120.0), (95.0, 60.0)], [(x["iv"], x["rv"]) for x in r])
+        self.assertIn("a 340% move against 120% realized", r[0]["text"])
+        r = HL.oddities([{"ticker": "BIL", "iv": 1.1, "rv": 0.9}, {"ticker": "KO", "iv": 12.0, "rv": 18.0},
+                         {"ticker": "PEP", "iv": 15.0, "rv": 14.0}], "long_vol", set())
+        self.assertEqual((1.1, 0.9), (r[0]["iv"], r[0]["rv"]), "a bill fund at 1% is 1%, not 110%")
+
     def test_cheap_takes_other_field_names_and_percent_values(self):
         c = HL.build(FakeUW())["cheap"]
         self.assertEqual("KO", c[0]["symbol"])

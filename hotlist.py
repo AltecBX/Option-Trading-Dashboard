@@ -124,21 +124,28 @@ def _first(r: dict, keys) -> Optional[float]:
     return None
 
 
-def _pct(v: Optional[float]) -> Optional[float]:
-    if v is None:
-        return None
-    return round(v * 100, 1) if abs(v) <= 3 else round(v, 1)
+def _to_percent(rows: list) -> float:
+    """100 when the list writes 95% as 0.95, else 1. The whole list says it,
+    not each number (v5.51): one stock at 3.4 (340%) was printed as 3%. A
+    list whose middle volatility is under 5% does not exist."""
+    vals = sorted(abs(v) for r in rows for v in (_first(r, _IV_KEYS), _first(r, _RV_KEYS)) if v is not None)
+    return 100.0 if vals and vals[len(vals) // 2] < 5 else 1.0
 
 
 def oddities(rows, direction: str, watch: set) -> list:
     out = []
     rich = direction == "short_vol"
-    for r in _rows(rows):
+    rows = _rows(rows)
+    scale = _to_percent(rows)
+
+    def pct(v):
+        return None if v is None else round(v * scale, 1)
+    for r in rows:
         sym = next((str(r[k]).upper() for k in _SYM_KEYS if r.get(k)), None)
         if not sym:
             continue
         score = _first(r, _SCORE_KEYS)
-        iv, rv, rank = _pct(_first(r, _IV_KEYS)), _pct(_first(r, _RV_KEYS)), _first(r, _RANK_KEYS)
+        iv, rv, rank = pct(_first(r, _IV_KEYS)), pct(_first(r, _RV_KEYS)), _first(r, _RANK_KEYS)
         bits = []
         if iv is not None and rv is not None:
             bits.append(f"options price a {iv:.0f}% move against {rv:.0f}% realized")
