@@ -5169,6 +5169,7 @@ from storage import (  # noqa: F401
     _TRADE_JOURNAL_PATH,
     _load_trade_journal,
     _save_trade_journal,
+    _same_closed_trade,
     _PICK_JOURNAL_PATH,
     _load_pick_journal,
     _save_pick_journal,
@@ -9603,16 +9604,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         raise ValueError(f"missing field: {k}")
                 # Idempotency: the same trade posted twice (double-click on
                 # close) updates the existing entry instead of duplicating.
-                # Premiums, size and plan are part of "the same" (v5.51): the
-                # plan form sends no strike or expiry, so without them a second
-                # put on the same dates replaced the first.
-                same = ("ticker", "type", "strike", "expiration", "opened_at", "closed_at",
-                        "qty", "entry_premium", "closed_premium", "plan_id")
                 with _file_lock(_TRADE_JOURNAL_PATH):
                     journal = _load_trade_journal(for_update=True)
                     replaced = False
                     for i, entry in enumerate(journal):
-                        if all(entry.get(k) == payload.get(k) for k in same):
+                        if _same_closed_trade(entry, payload):
                             journal[i] = payload
                             replaced = True
                             break

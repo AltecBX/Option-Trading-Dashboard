@@ -240,6 +240,28 @@ class Endpoints(Files):
         s, d = self.call("POST", "/api/trade_journal", TRADE)
         self.assertEqual((s, d["count"], d["replaced"]), (200, 1, True))
 
+    # What My positions sends when a position is closed.
+    CLOSED = {"ticker": "NVDA", "type": "call", "strike": 200, "expiration": "2027-01-15", "qty": -2,
+              "entry_premium": 4.8, "closed_premium": 1.1, "opened_at": "2026-12-01",
+              "closed_at": "2026-12-26T15:30:01.120Z"}
+
+    def test_a_double_click_a_moment_later_is_the_same_trade(self):
+        # The page stamps each click, so the two posts differ by milliseconds.
+        self.call("POST", "/api/trade_journal", self.CLOSED)
+        s, d = self.call("POST", "/api/trade_journal", {**self.CLOSED, "closed_at": "2026-12-26T15:30:01.480Z"})
+        self.assertEqual((s, d["count"], d["replaced"]), (200, 1, True))
+
+    def test_two_real_closed_positions_are_both_kept(self):
+        self.call("POST", "/api/trade_journal", self.CLOSED)
+        others = [{"strike": 205}, {"expiration": "2027-01-08"}, {"qty": -1}, {"entry_premium": 4.9},
+                  {"closed_premium": 1.2}, {"type": "put"}, {"opened_at": "2026-12-02"},
+                  {"closed_at": "2026-12-26T15:42:00.000Z"}, {"closed_at": "2026-12-24"},
+                  {"position_id": "lot-1"}, {"position_id": "lot-2"}]
+        for o in others:
+            s, d = self.call("POST", "/api/trade_journal", {**self.CLOSED, **o})
+            self.assertEqual((s, d["replaced"]), (200, False), o)
+        self.assertEqual(self.call("GET", "/api/trade_journal")[1]["count"], 1 + len(others))
+
     def test_a_save_that_failed_is_not_answered_ok(self):
         posts = [("/api/trade_journal", TRADE), ("/api/pick_journal", {"symbol": "NVDA"}),
                  ("/api/pick_journal/delete", {"id": "x"}), ("/api/fade/save", {"ticker": "NVDA"}),

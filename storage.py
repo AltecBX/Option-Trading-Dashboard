@@ -303,6 +303,28 @@ def _save_trade_journal(data: list) -> bool:
     return _save_json(_TRADE_JOURNAL_PATH, data, "trade_journal")
 
 
+def _same_closed_trade(a: dict, b: dict) -> bool:
+    """Whether two journal posts are one trade sent twice (a double click)
+    rather than two trades (v5.51). Premiums, size, plan and position count:
+    the plan form sends no strike or expiry, so without them a second put on
+    the same dates replaced the first. The page stamps closed_at at each
+    click, so a few seconds between two otherwise equal posts is one click
+    too many."""
+    same = ("ticker", "type", "strike", "expiration", "opened_at", "qty",
+            "entry_premium", "closed_premium", "plan_id", "position_id")
+    if any(a.get(k) != b.get(k) for k in same):
+        return False
+    ca, cb = a.get("closed_at"), b.get("closed_at")
+    if ca == cb:
+        return True
+    try:
+        gap = (datetime.fromisoformat(str(ca).replace("Z", "+00:00"))
+               - datetime.fromisoformat(str(cb).replace("Z", "+00:00")))
+        return abs(gap.total_seconds()) <= 10
+    except (TypeError, ValueError):
+        return False
+
+
 # ── Pick journal (v3.02) — snapshots of the early-mover suggestions so their
 # accuracy can be reviewed later. Kept separate from the closed-trade journal
 # so it never affects win-rate math. Server-side → syncs across devices.
