@@ -3914,6 +3914,7 @@ function IntradayChart({
 }
 Object.assign(window, {
   capPriceFormat,
+  coneBand,
   addShareStrip,
   CAP_MARGINS,
   PRICE_MARGINS,

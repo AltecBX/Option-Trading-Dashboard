@@ -5,7 +5,7 @@
 // Single source of truth for the app version. The sidebar pill renders
 // this, and index.html's ?v= cache-bust is kept identical to it so there
 // is ONE version number everywhere. Bump both together on each change.
-const APP_VERSION = "5.50";
+const APP_VERSION = "5.51";
 // Published to window because the sidebar version pill renders from a
 // component in app-cards.js and resolves APP_VERSION as a bare global.
 Object.assign(window, { APP_VERSION });
@@ -2826,12 +2826,14 @@ function App() {
   } else {
     const targetCall = expHigh * (1 + bufferPct / 100);
     const targetPut  = expLow  * (1 - bufferPct / 100);
-    callAtSug = nearest(calls.filter(c => c.strike >= targetCall), targetCall) || nearest(calls, targetCall);
-    putAtSug  = nearest(puts.filter(p => p.strike  <= targetPut),  targetPut)  || nearest(puts, targetPut);
-    // Nothing listed that far out: the nearest strike is INSIDE the buffer,
-    // and the slider says so (v5.51).
-    if (manualCallStrike == null && callAtSug && callAtSug.strike < targetCall) bufferShort.push(`call ${fmt$(callAtSug.strike)}, short of ${fmt$(targetCall)}`);
-    if (manualPutStrike == null && putAtSug && putAtSug.strike > targetPut) bufferShort.push(`put ${fmt$(putAtSug.strike)}, short of ${fmt$(targetPut)}`);
+    // Nothing listed that far out: the nearest strike there is, which is
+    // INSIDE the buffer, and the slider says so (v5.51). It was a strike that
+    // does not exist, the target itself, with a bid of zero.
+    const farCalls = calls.filter(c => c.strike >= targetCall), farPuts = puts.filter(p => p.strike <= targetPut);
+    callAtSug = nearest(farCalls.length ? farCalls : calls, targetCall);
+    putAtSug  = nearest(farPuts.length ? farPuts : puts, targetPut);
+    if (manualCallStrike == null && callAtSug && callAtSug.strike < targetCall) bufferShort.push(["call", callAtSug.strike, targetCall]);
+    if (manualPutStrike == null && putAtSug && putAtSug.strike > targetPut) bufferShort.push(["put", putAtSug.strike, targetPut]);
   }
   // Apply manual overrides if user clicked a specific strike from the chain.
   if (manualCallStrike != null) {
@@ -3930,7 +3932,7 @@ function App() {
           {!dataPending && strikeMode !== "delta" && bufferShort.length > 0 && (
             <div className="sb-hint warn" role="note"
                  title="The chain lists no strike as far out as the buffer asks for, so the nearest one is used. It sits closer to the price than the buffer.">
-              No strike listed that far out. Using the {bufferShort.join(" and the ")}.
+              No strike listed that far out. Using the {bufferShort.map(([side, got, want]) => `${side} ${fmt$(got)}, short of ${fmt$(want)}`).join(" and the ")}.
             </div>
           )}
         </div>

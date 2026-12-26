@@ -2547,4 +2547,4 @@ function IntradayChart({ data, cap = null }) {
   );
 }
 
-Object.assign(window, { capPriceFormat, addShareStrip, CAP_MARGINS, PRICE_MARGINS, CONE_COLOR, MA_COLORS, CapNotes, PriceChart, TVPriceChart, IntradayChart, ReturnsChart, WeeklyRecap, _weekRows, DayBarChart, PLChart, ThetaPanel, attachTouchZoom, fmt$, fmtPct, fmtDate, niceTicks, isCompleteBar, isDrawable, placeGutterLabels, ascendingByTime });
+Object.assign(window, { capPriceFormat, coneBand, addShareStrip, CAP_MARGINS, PRICE_MARGINS, CONE_COLOR, MA_COLORS, CapNotes, PriceChart, TVPriceChart, IntradayChart, ReturnsChart, WeeklyRecap, _weekRows, DayBarChart, PLChart, ThetaPanel, attachTouchZoom, fmt$, fmtPct, fmtDate, niceTicks, isCompleteBar, isDrawable, placeGutterLabels, ascendingByTime });
