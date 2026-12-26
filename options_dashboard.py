@@ -914,8 +914,8 @@ def load_weekly_data(symbol: str, num_weeks: int, friday_baseline: bool) -> pd.D
             return pd.DataFrame()
         df = df[["Open", "High", "Low", "Close"]].copy()
         df.index = pd.to_datetime(df.index).tz_localize(None)
-    df["day"] = df.index.dayofweek
-    df["week_start"] = df.index - pd.to_timedelta(df.index.dayofweek, unit="D")
+    df["day"] = df.index.day_of_week
+    df["week_start"] = df.index - pd.to_timedelta(df.index.day_of_week, unit="D")
     # Prior close for day-over-day excursion math. For each row this is the
     # close of the prior trading day. Monday's prior close is the previous
     # Friday's close, which crosses the weekend gap and that's intentional —
@@ -965,8 +965,8 @@ def load_weekly_data(symbol: str, num_weeks: int, friday_baseline: bool) -> pd.D
         # in friday_baseline mode, or the open itself in monday_open mode
         # which produces 0%). This is the gap that opens the week.
         open_ret = (week_open / baseline - 1) * 100
-        high_day = int(grp["High"].idxmax().dayofweek)
-        low_day = int(grp["Low"].idxmin().dayofweek)
+        high_day = int(grp["High"].idxmax().day_of_week)
+        low_day = int(grp["Low"].idxmin().day_of_week)
         # Per day high/low excursion vs the day's prior close. This captures
         # the typical day-over-day intraday move on each weekday — including
         # the weekend gap on Mondays. NOT vs the weekly baseline. Days with
@@ -1068,13 +1068,13 @@ def load_current_week(symbol: str, friday_baseline: bool) -> dict | None:
         monday_open = float(mon_open_series.iloc[0])
     else:
         # Monday fallback: find the first weekday >= this Monday's date.
-        wk = recent[(recent.index.date >= monday) & (recent.index.dayofweek < 5)]
+        wk = recent[(recent.index.date >= monday) & (recent.index.day_of_week < 5)]
         monday_open = float(wk["Open"].iloc[0]) if not wk.empty else float(recent["Open"].iloc[-1])
     current_price = float(recent["Close"].iloc[-1])
     # Prior week's last trading day close. In a normal week this is the
     # prior Friday, but on a Good Friday week the prior week's last day
     # is Thursday. Look for the last weekday strictly before this Monday.
-    prior_week = recent[(recent.index.date < monday) & (recent.index.dayofweek < 5)]
+    prior_week = recent[(recent.index.date < monday) & (recent.index.day_of_week < 5)]
     prev_fri_close = float(prior_week["Close"].iloc[-1]) if not prior_week.empty else None
     baseline = prev_fri_close if friday_baseline else monday_open
     if baseline is None:

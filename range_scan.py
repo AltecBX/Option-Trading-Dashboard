@@ -122,8 +122,8 @@ def _symbol_row(sub: "pd.DataFrame", sym: str, weeks: int,
             continue
         lows.append((float(grp["Low"].min()) / baseline - 1) * 100)
         highs.append((float(grp["High"].max()) / baseline - 1) * 100)
-        low_days.append(int(grp["Low"].idxmin().dayofweek))
-        high_days.append(int(grp["High"].idxmax().dayofweek))
+        low_days.append(int(grp["Low"].idxmin().day_of_week))
+        high_days.append(int(grp["High"].idxmax().day_of_week))
     if len(lows) < MIN_WEEKS:
         return None
 

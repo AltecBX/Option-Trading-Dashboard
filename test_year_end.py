@@ -214,6 +214,14 @@ class TheEconomicCalendarIsAmerican(unittest.TestCase):
         self.assertEqual(21, sum(e["event"] == "Retail Sales MM" for e in out["events"]))
 
 
+class TheCoveredCallStandIn(unittest.TestCase):
+    def test_it_never_names_a_day_the_market_is_shut(self):
+        import covered_call
+        self.assertEqual("2026-12-31", covered_call.pick_expiry("2026-12-24", 7))
+        self.assertEqual("2027-03-25", covered_call.pick_expiry("2027-03-01", 21), "Good Friday")
+        self.assertEqual("2027-01-15", covered_call.pick_expiry("2027-01-04", 7))
+
+
 class NoImportHidesAModule(unittest.TestCase):
     """`import yfinance as yf` inside one route made `yf` a local name for the
     whole 3,800-line dispatcher: the earnings vol crush card, the backup

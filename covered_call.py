@@ -52,6 +52,8 @@ from __future__ import annotations
 import math
 from datetime import date, timedelta
 
+import market_calendar as mc
+
 import bt_options as bto
 import chain_store
 import metrics as mx
@@ -223,11 +225,10 @@ def pick_expiry(day: str, target_dte: int, expiries=None, cfg=None) -> str | Non
             if best is None or score < best[0]:
                 best = (score, e)
         return best[1] if best else None
-    # Weekly options settle on Fridays; the nearest Friday to the target is
-    # the honest stand-in when the caller has no expiration calendar.
-    d = d0 + timedelta(days=int(target_dte))
-    d += timedelta(days=(4 - d.weekday()) % 7)
-    return d.isoformat()
+    # Weekly options settle on Fridays, or on Thursday when that Friday is a
+    # holiday (v5.51); the first one past the target is the honest stand-in
+    # when the caller has no expiration calendar.
+    return mc.weekly_expiry(mc.expiry_friday(d0 + timedelta(days=int(target_dte)))).isoformat()
 
 
 def pick_strike(rule: str, spot: float, dte: float, iv: float,
