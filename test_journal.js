@@ -71,5 +71,36 @@ ok("series cumulative carries", close(series[series.length - 1].cum, 220 - 80 + 
 ok("series first cum equals first pnl", close(series[0].cum, series[0].pnl));
 ok("series drops rows without closed_at", J.buildCumulativePnlSeries([{ type: "call", entry_premium: 1, closed_premium: 0, qty: -1 }]).length === 0);
 
+// ── Tracked positions (v5.51): three saved shapes, one way to read them ──
+// As each screen saved them before v5.51.
+const formPos = { id: "f1", ticker: "aapl", type: "call", qty: -200, strike: 260, entryPremium: 2.5,
+  expiration: "2027-01-08", iv: 0.3, closed: false, entryDate: "2026-12-20" };
+const schwabPos = { id: "schwab_x", ticker: "AAPL", type: "call", strike: 260, expiration: "2027-01-08", qty: -2,
+  contracts: 2, entryPrice: 2.5, entryPremium: 2.5, openedAt: "2026-12-20T15:00:00Z", closed: false,
+  status: "open", source: "schwab", schwab_id: "x" };
+const builtPos = { id: "pos_1", ticker: "AAPL", legs: [{ type: "call", strike: 260, qty: -100, premium: 2.5 },
+  { type: "call", strike: 270, qty: 100, premium: 1 }], openedAt: "2026-12-20T15:00:00Z", entryPrice: 251.2,
+  expDate: "2027-01-08", contracts: 2, status: "open", notes: "" };
+const leg = (p) => J.positionLegs(J.readPosition(p))[0];
+ok("two contracts sold read the same from the form, from Schwab and from the builder",
+   [formPos, schwabPos, builtPos].every(p => JSON.stringify(leg(p)) === JSON.stringify(
+     { type: "call", strike: 260, qty: -200, premium: 2.5, expiration: "2027-01-08" })));
+ok("reading twice changes nothing",
+   [formPos, schwabPos, builtPos].every(p => JSON.stringify(J.readPosition(J.readPosition(p))) === JSON.stringify(J.readPosition(p))));
+ok("a form entry has a status, a ticker in capitals and a contract count",
+   (p => p.status === "open" && p.ticker === "AAPL" && p.contracts === 2)(J.readPosition(formPos)));
+ok("a form entry closed before v5.51 is closed for every card",
+   J.readPosition({ ...formPos, closed: true, closedPremium: 0.4 }).status === "closed");
+ok("shares stay shares", J.readPosition({ id: 1, ticker: "AAPL", type: "stock", qty: 250, entryPremium: 200 }).qty === 250);
+ok("a missing entry premium is missing, not zero", J.readPosition({ ...formPos, entryPremium: undefined }).entryPremium === null);
+const junk = [null, 7, "x", [], {}, { ticker: 5 }, { ticker: "AAPL", type: "call" }, { ...formPos, strike: "abc" },
+  { ...builtPos, legs: null }, { ...builtPos, legs: [null] }, { ...builtPos, legs: [{ type: "call", strike: 260 }] }];
+const readJunk = J.readPositions(JSON.stringify([...junk, formPos]));
+ok("entries that cannot be read are marked, and the good one beside them still reads",
+   readJunk.length === 8 && readJunk.slice(0, 7).every(p => p.bad) && !readJunk[7].bad);
+ok("what was saved in an unreadable entry is kept", readJunk[3].strike === "abc" && readJunk[3].expiration === "2027-01-08");
+ok("storage that is not a list is an empty list",
+   ["{", "null", '{"a":1}', null, ""].every(r => J.readPositions(r).length === 0));
+
 console.log("\n" + passed + "/" + (passed + failed) + " passed, " + failed + " failed");
 if (failed) { console.log("FAILED: " + fails.join(", ")); process.exit(1); }

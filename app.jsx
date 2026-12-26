@@ -1767,18 +1767,21 @@ function App() {
   // Position tracker — separate storage key so it doesn't conflict with
   // the rest of the user's settings if the schema changes later.
   const POSITIONS_KEY = "weeklyOptionsTimer.positions.v1";
+  // v5.51: one shape, whichever screen saved it (journal.js, "Tracked
+  // positions"). `tracked` is every entry that could be read; the rest are
+  // only listed, with a Delete button, in the Open positions card.
   const [positions, setPositions] = useState(() => {
-    try {
-      const raw = localStorage.getItem(POSITIONS_KEY);
-      return raw ? JSON.parse(raw) : [];
-    } catch { return []; }
+    try { return window.JournalUtil.readPositions(localStorage.getItem(POSITIONS_KEY)); }
+    catch { return []; }
   });
+  const tracked = useMemo(() => positions.filter(p => !p.bad), [positions]);
+  const singles = useMemo(() => tracked.filter(p => p.type), [tracked]);
   useEffect(() => {
     try { localStorage.setItem(POSITIONS_KEY, JSON.stringify(positions)); } catch {}
   }, [positions]);
   // Mirror positions into ref so the live-quote effect (which runs before
   // positions is declared in source order) can read them inside its tick.
-  useEffect(() => { positionsRef.current = positions; }, [positions]);
+  useEffect(() => { positionsRef.current = tracked; }, [tracked]);
 
   // Re-enabled in v109. PositionsCard owns these; lifted to App so
   // they survive component remounts (e.g. CardErrorBoundary recovery).
@@ -2573,7 +2576,7 @@ function App() {
   // (under POSITIONS_KEY) so we just hook into it here.
   const openCurrentAsPosition = (entryTicker, entryPrice, entryExpDate, contracts) => {
     if (!customLegs.length) return;
-    const pos = {
+    const pos = window.JournalUtil.readPosition({
       id: `pos_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       ticker: entryTicker,
       legs: customLegs.map(l => ({...l})),
@@ -2583,7 +2586,7 @@ function App() {
       contracts: contracts || 1,
       status: "open",
       notes: "",
-    };
+    });
     setPositions(prev => [pos, ...prev]);
   };
   const closePosition = (id, exitPrice) => {
@@ -4402,7 +4405,7 @@ function App() {
         {(() => {
           const O = window.OptionStrats;
           if (!O) return null;
-          const open = positions.filter(p => p.status === "open");
+          const open = tracked.filter(p => p.status === "open");
           if (!open.length) return null;
           // Only positions on the active ticker can be evaluated against
           // currentPrice. For others we don't know if they're at risk.
@@ -4410,8 +4413,8 @@ function App() {
             .filter(p => p.ticker === ticker && currentPrice)
             .map(p => {
               let worst = null;  // {leg, distance, tier}
-              for (const leg of p.legs) {
-                if (leg.qty >= 0) continue;  // long legs don't get assigned
+              for (const leg of window.JournalUtil.positionLegs(p)) {
+                if (leg.qty >= 0 || leg.type === "stock") continue;  // only a sold option is assigned
                 const itm = (leg.type === "call" && currentPrice > leg.strike)
                          || (leg.type === "put"  && currentPrice < leg.strike);
                 const distPct = Math.abs(currentPrice - leg.strike) / leg.strike;
@@ -4558,14 +4561,16 @@ function App() {
           );
         })()}
         <div id="jump-roll" className="jump-anchor" aria-hidden="true"></div>
+        <CardErrorBoundary label="Roll Manager">
         <RollManagerCard
           ticker={ticker}
-          positions={positions}
+          positions={tracked}
           currentPrice={currentPrice}
           livePrice={getLivePrice(ticker) ?? currentPrice}
           apiFetch={apiFetch}
           uwHealth={uwHealth}
         />
+        </CardErrorBoundary>
 
         {/* Hero: chart + strikes */}
         <div id="jump-chart" className="jump-anchor" aria-hidden="true"></div>
@@ -5340,8 +5345,9 @@ function App() {
           <SchwabReconnect apiFetch={apiFetch} placement="panel" />
         </CardErrorBoundary>
         <div id="jump-positions" className="jump-anchor" aria-hidden="true"></div>
+        <CardErrorBoundary label="My positions">
         <PositionsCard
-          positions={positions}
+          positions={singles}
           setPositions={setPositions}
           showAdd={showAddPosition}
           setShowAdd={setShowAddPosition}
@@ -5361,6 +5367,7 @@ function App() {
           fmt$={fmt$}
           apiFetch={apiFetch}
         />
+        </CardErrorBoundary>
 
         {/* Win rate tracker (v1.15) — realized P/L stats from the trade
             journal. Auto-refreshes when a position is closed via the
@@ -5376,7 +5383,7 @@ function App() {
             positions into the local tracker. Read-only fetch, user
             confirms each import or imports all new at once. */}
         <BrokerImportCard apiFetch={apiFetch}
-                          positions={positions}
+                          positions={tracked}
                           setPositions={setPositions} />
         </TabPanel>
 
@@ -6244,7 +6251,7 @@ function App() {
               apiFetch={apiFetch}
               ticker={ticker}
               currentPrice={getLivePrice(ticker) ?? currentPrice}
-              positions={positions}
+              positions={tracked}
             />
           </CardErrorBoundary>
         </TabPanel>
@@ -8504,7 +8511,9 @@ function App() {
         </TabPanel>
 
         {/* Open positions tracker. Shows every position Jerry has saved
-            via "Open as position" in the builder tray, with current P/L
+            via "Open as position" in the builder tray (single contracts,
+            typed in or from Schwab, are in My positions above, v5.51), and
+            any saved entry that cannot be read, with current P/L
             (if the underlying is the active ticker, we use live price;
             otherwise we show entry-time snapshot). DTE remaining and an
             assignment-risk flag for short legs near the money. */}
@@ -8512,9 +8521,11 @@ function App() {
         <CardErrorBoundary label="Open positions">
         {(() => {
           const O = window.OptionStrats;
-          const open = positions.filter(p => p.status === "open");
-          const closed = positions.filter(p => p.status === "closed");
-          if (positions.length === 0) {
+          const built = tracked.filter(p => !p.type);
+          const open = built.filter(p => p.status === "open");
+          const closed = built.filter(p => p.status === "closed");
+          const unreadable = positions.filter(p => p.bad);
+          if (built.length + unreadable.length === 0) {
             return (
               <div className="card" style={{marginBottom: "var(--row-gap)"}}>
                 <div className="card-head">
@@ -8571,7 +8582,7 @@ function App() {
                 <div className="pos-row-head">
                   <span className="pos-ticker">{p.ticker}</span>
                   <span className="pos-meta">
-                    Opened {new Date(p.openedAt).toLocaleDateString("en-US", {month: "short", day: "numeric"})}
+                    Opened {p.openedAt ? new Date(p.openedAt).toLocaleDateString("en-US", {month: "short", day: "numeric"}) : "—"}
                     {p.contracts > 1 ? ` · ×${p.contracts}` : ""}
                   </span>
                   {dte != null && p.status === "open" && (
@@ -8688,6 +8699,22 @@ function App() {
                   {open.map(renderRow)}
                 </div>
               )}
+              {unreadable.map(p => (
+                <div key={p.id} className="pos-row">
+                  <div className="pos-row-head">
+                    <span className="pos-ticker">{typeof p.ticker === "string" ? p.ticker : "?"}</span>
+                    <span className="pos-meta"
+                          title="A price, a quantity, a strike or the symbol is missing or is not a number, so this entry is left out of every total, warning and roll suggestion.">
+                      This saved position can't be read, so it is not counted anywhere.
+                    </span>
+                    <button className="pos-btn pos-btn-del"
+                            onClick={() => {
+                              if (window.confirm("Delete this position permanently?")) deletePosition(p.id);
+                            }}
+                            title="Delete from history">Delete</button>
+                  </div>
+                </div>
+              ))}
               {closed.length > 0 && (
                 <details className="pos-closed-block">
                   <summary>Closed positions ({closed.length})</summary>

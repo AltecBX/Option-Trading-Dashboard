@@ -6485,7 +6485,8 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
 
   const importPosition = (bp) => {
     const id = "schwab_" + (bp.schwab_id || Date.now().toString(36));
-    const local = {
+    // Schwab counts contracts; readPosition stores shares (v5.51).
+    const local = window.JournalUtil.readPosition({
       id,
       ticker: bp.ticker,
       type: bp.type,
@@ -6502,7 +6503,7 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
       source: "schwab",
       schwab_id: bp.schwab_id,
       notes: "Imported from Schwab",
-    };
+    });
     setPositions(prev => {
       // Defensive: skip if already in the list (race condition on
       // double-click).
@@ -7692,16 +7693,20 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
     return () => { cancelled = true; clearInterval(id); };
   }, [ticker, uwHealth?.connected]);
 
-  // Active short calls on the displayed ticker
+  // Active short calls on the displayed ticker, from every screen that saves
+  // one (v5.51). Quantities are in shares, so dollars are price times shares.
   const shortCalls = (positions || [])
     .filter(p => p.status === "open" && p.ticker === ticker)
-    .flatMap(p => (p.legs || [])
-      .filter(l => l.type === "call" && l.qty < 0)
-      .map(l => ({
-        ...l,
-        positionId: p.id,
-        entryDate: p.entryDate || p.openedAt || null,
-      })));
+    .flatMap(p => window.JournalUtil.positionLegs(p)
+      .filter(l => l.type === "call" && l.qty < 0 && l.expiration)
+      .map(l => ({ ...l, positionId: p.id, shares: -l.qty })));
+  // "+$12", "−$12"
+  const money = (v) => `${v < 0 ? "−" : "+"}$${Math.abs(v).toFixed(0)}`;
+  const addDays = (iso, n) => {
+    const d = new Date(iso + "T12:00:00");
+    d.setDate(d.getDate() + n);
+    return d.toISOString().slice(0, 10);
+  };
 
   // Fetch current quote for each short call + roll candidates.
   useEffect(() => {
@@ -7710,41 +7715,24 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
     (async () => {
       setLoading(true);
       const next = {};
+      // v5.51: the body is read now. This used to look for `found` on the
+      // Response itself, so no quote ever arrived.
+      const quote = async (exp, strike) => {
+        const k = `${exp}|${strike}`;
+        if (next[k] || cancelled) return;
+        try {
+          const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${exp}&strike=${strike}&type=call`);
+          const q = r.ok ? await r.json() : null;
+          if (q && q.found && q.mid > 0) next[k] = q;
+        } catch {}
+      };
       for (const sc of shortCalls) {
         // Current short call value
-        const k = `${sc.expiration}|${sc.strike}`;
-        try {
-          const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${sc.expiration}&strike=${sc.strike}&type=call`);
-          if (r?.found) next[k] = r;
-        } catch {}
-        // Roll candidates: compute next-week date and fetch a few strikes
-        const nextWeek = (() => {
-          const d = new Date(sc.expiration + "T12:00:00");
-          d.setDate(d.getDate() + 7);
-          return d.toISOString().slice(0, 10);
-        })();
+        await quote(sc.expiration, sc.strike);
         // Same strike +1wk, $5 higher +1wk, $10 higher +1wk
-        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) {
-          const k2 = `${nextWeek}|${sk}`;
-          if (next[k2]) continue;
-          try {
-            const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${nextWeek}&strike=${sk}&type=call`);
-            if (r?.found) next[k2] = r;
-          } catch {}
-        }
+        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) await quote(addDays(sc.expiration, 7), sk);
         // v1.16: 4-week roll-out at same strike for the P/L modeling card.
-        const fourWeek = (() => {
-          const d = new Date(sc.expiration + "T12:00:00");
-          d.setDate(d.getDate() + 28);
-          return d.toISOString().slice(0, 10);
-        })();
-        const k4 = `${fourWeek}|${sc.strike}`;
-        if (!next[k4]) {
-          try {
-            const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${fourWeek}&strike=${sc.strike}&type=call`);
-            if (r?.found) next[k4] = r;
-          } catch {}
-        }
+        await quote(addDays(sc.expiration, 28), sc.strike);
       }
       if (!cancelled) {
         setQuotes(next);
@@ -7805,8 +7793,8 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
           const k = `${sc.expiration}|${sc.strike}`;
           const q = quotes[k];
           const currentMid = q?.mid ?? null;
-          const entryCredit = sc.premium || 0;
-          const currentPL = currentMid != null ? (entryCredit - currentMid) * Math.abs(sc.qty) * 100 : null;
+          const entryCredit = sc.premium;   // null when none was saved
+          const currentPL = currentMid != null && entryCredit != null ? (entryCredit - currentMid) * sc.shares : null;
           const intrinsic = live > sc.strike ? Math.max(0, live - sc.strike) : 0;
           const extrinsic = currentMid != null ? Math.max(0, currentMid - intrinsic) : null;
           const dte = (() => {
@@ -7818,11 +7806,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
           const itm = live > sc.strike;
 
           // Roll choices
-          const nextWeek = (() => {
-            const d = new Date(sc.expiration + "T12:00:00");
-            d.setDate(d.getDate() + 7);
-            return d.toISOString().slice(0, 10);
-          })();
+          const nextWeek = addDays(sc.expiration, 7);
           const nextWeekLabel = (() => {
             try {
               const d = new Date(nextWeek + "T12:00:00");
@@ -7842,7 +7826,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
               label,
               strike,
               exp: nextWeekLabel,
-              netCredit: netCredit * Math.abs(sc.qty) * 100,
+              netCredit: netCredit * sc.shares,
               netCreditPerShare: netCredit,
               newDelta: r.delta,
               available: true,
@@ -7853,13 +7837,13 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
             buildChoice("+$5 strike", sc.strike + 5),
             buildChoice("+$10 strike", sc.strike + 10),
           ];
-          const buyback = currentMid != null ? -currentMid * Math.abs(sc.qty) * 100 : null;
+          const buyback = currentMid != null ? -currentMid * sc.shares : null;
 
           return (
             <div className="roll-item" key={`${sc.positionId}-${i}`}>
               <div className="roll-head">
                 <div className="roll-strike">
-                  <span className="roll-qty">{Math.abs(sc.qty)}x</span>
+                  <span className="roll-qty">{sc.shares / 100}x</span>
                   <span className={itm ? "roll-strike-itm" : ""}>${sc.strike.toFixed(2)} call</span>
                   <span className="muted"> · {sc.expiration}</span>
                   {dte != null && <span className="roll-dte">{dte}d</span>}
@@ -7867,14 +7851,12 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                 </div>
                 <div className="roll-pl">
                   {currentPL != null && (
-                    <span className={currentPL >= 0 ? "up" : "down"}>
-                      {currentPL >= 0 ? "+" : ""}${currentPL.toFixed(0)}
-                    </span>
+                    <span className={currentPL >= 0 ? "up" : "down"}>{money(currentPL)}</span>
                   )}
                 </div>
               </div>
               <div className="roll-stats">
-                <span><span className="muted">Entry</span> <b>${entryCredit.toFixed(2)}</b></span>
+                <span><span className="muted">Entry</span> <b>{entryCredit != null ? "$" + entryCredit.toFixed(2) : "—"}</b></span>
                 <span><span className="muted">Now</span> <b>{currentMid != null ? "$" + currentMid.toFixed(2) : "—"}</b></span>
                 <span><span className="muted">Intrinsic</span> <b>${intrinsic.toFixed(2)}</b></span>
                 <span><span className="muted">Extrinsic</span> <b>{extrinsic != null ? "$" + extrinsic.toFixed(2) : "—"}</b></span>
@@ -7887,9 +7869,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                     <div className="roll-choice-strike">${c.strike.toFixed(2)}</div>
                     {c.available ? (
                       <>
-                        <div className={`roll-choice-credit ${c.netCredit >= 0 ? "up" : "down"}`}>
-                          {c.netCredit >= 0 ? "+" : ""}${c.netCredit.toFixed(0)}
-                        </div>
+                        <div className={`roll-choice-credit ${c.netCredit >= 0 ? "up" : "down"}`}>{money(c.netCredit)}</div>
                         <div className="muted" style={{fontSize: 10.5}}>
                           {c.netCredit >= 0 ? "credit" : "debit"} · Δ {c.newDelta != null ? c.newDelta.toFixed(2) : "—"}
                         </div>
@@ -7904,10 +7884,8 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   <div className="roll-choice-strike">—</div>
                   {buyback != null ? (
                     <>
-                      <div className={`roll-choice-credit ${buyback >= 0 ? "up" : "down"}`}>
-                        {buyback >= 0 ? "+" : ""}${buyback.toFixed(0)}
-                      </div>
-                      <div className="muted" style={{fontSize: 10.5}}>realize P/L</div>
+                      <div className="roll-choice-credit down">{money(buyback)}</div>
+                      <div className="muted" style={{fontSize: 10.5}}>cost to close</div>
                     </>
                   ) : (
                     <div className="muted" style={{fontSize: 11}}>—</div>
@@ -7921,11 +7899,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   shows the dollar P/L outcome at expiration plus
                   any reasoning notes. */}
               {(() => {
-                const fourWeek = (() => {
-                  const d = new Date(sc.expiration + "T12:00:00");
-                  d.setDate(d.getDate() + 28);
-                  return d.toISOString().slice(0, 10);
-                })();
+                const fourWeek = addDays(sc.expiration, 28);
                 const fourWeekLabel = (() => {
                   try {
                     const d = new Date(fourWeek + "T12:00:00");
@@ -7934,11 +7908,10 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                 })();
                 const fwQuote = quotes[`${fourWeek}|${sc.strike}`];
                 const oneWeekRoll = choices[0]; // same strike +1wk
-                const qtyAbs = Math.abs(sc.qty);
                 // Scenario 1: roll out 1 week same strike
                 const sc1 = oneWeekRoll.available ? {
                   label: "Roll +1 week",
-                  detail: `Roll same strike to ${oneWeekRoll.exp}. Buy back current, sell new. Net ${oneWeekRoll.netCredit >= 0 ? "credit" : "debit"} ${oneWeekRoll.netCredit >= 0 ? "+" : ""}$${oneWeekRoll.netCredit.toFixed(0)}.`,
+                  detail: `Roll same strike to ${oneWeekRoll.exp}. Buy back current, sell new. Net ${oneWeekRoll.netCredit >= 0 ? "credit" : "debit"} ${money(oneWeekRoll.netCredit)}.`,
                   pnl: oneWeekRoll.netCredit,
                   positive: oneWeekRoll.netCredit >= 0,
                   available: true,
@@ -7949,10 +7922,10 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                 // Scenario 2: roll out 4 weeks same strike
                 const sc2 = fwQuote && currentMid != null ? (() => {
                   const netCreditPerShare = fwQuote.mid - currentMid;
-                  const netCredit = netCreditPerShare * qtyAbs * 100;
+                  const netCredit = netCreditPerShare * sc.shares;
                   return {
                     label: "Roll +4 weeks",
-                    detail: `Roll same strike to ${fourWeekLabel}. Net ${netCredit >= 0 ? "credit" : "debit"} ${netCredit >= 0 ? "+" : ""}$${netCredit.toFixed(0)}. New delta ${fwQuote.delta != null ? fwQuote.delta.toFixed(2) : "—"}.`,
+                    detail: `Roll same strike to ${fourWeekLabel}. Net ${netCredit >= 0 ? "credit" : "debit"} ${money(netCredit)}. New delta ${fwQuote.delta != null ? fwQuote.delta.toFixed(2) : "—"}.`,
                     pnl: netCredit,
                     positive: netCredit >= 0,
                     available: true,
@@ -7960,19 +7933,14 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   };
                 })() : { label: "Roll +4 weeks", detail: "Quote unavailable", available: false };
                 // Scenario 3: accept assignment at expiration
-                // Per-share P/L if assigned: (strike - current price) * 100 + (entry credit) * 100
-                // For a covered call, assignment means selling 100 shares at strike. The
-                // "P/L" here is on the option itself (entry credit kept since you're called away),
-                // ignoring stock cost basis since the user controls that elsewhere.
-                const assignmentPL = (entryCredit + Math.max(0, sc.strike - live)) * qtyAbs * 100;
-                // Wait: for a SHORT call, if the stock is at $X above strike at expiry,
+                // For a SHORT call, if the stock is at $X above strike at expiry,
                 // you are called away at strike. You keep the entire entry credit. The
                 // "lost upside" is (current price - strike) per share, but that is
                 // your stock leg, not the option. The OPTION P/L on the short is
                 // simply +entry_credit (you sold for entryCredit, expires worthless to you).
-                const optionAssignmentPL = entryCredit * qtyAbs * 100;
-                const lostUpside = itm ? (live - sc.strike) * qtyAbs * 100 : 0;
-                const sc3 = {
+                const optionAssignmentPL = (entryCredit || 0) * sc.shares;
+                const lostUpside = itm ? (live - sc.strike) * sc.shares : 0;
+                const sc3 = entryCredit == null ? { label: "Accept assignment", detail: "No entry price saved", available: false } : {
                   label: "Accept assignment",
                   detail: itm
                     ? `Stock called away at $${sc.strike.toFixed(2)} on ${sc.expiration}. Option P/L: +$${optionAssignmentPL.toFixed(0)} (full credit kept). Lost upside on shares: $${lostUpside.toFixed(0)} vs current price.`
@@ -7984,14 +7952,15 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                     ? "Acceptable if you wanted to exit the stock at this price anyway. Otherwise the lost upside cost may make rolling more attractive."
                     : "Often the best outcome for OTM short calls. No additional action required.",
                 };
-                // Scenario 4: close at current debit (buyback realized P/L)
-                const sc4 = currentMid != null ? {
+                // Scenario 4: close at the current mid. The P/L is what came in
+                // at entry less what it costs now, not the cost by itself.
+                const sc4 = currentPL != null ? {
                   label: "Close now",
-                  detail: `Buy back at $${currentMid.toFixed(2)} mid. Realized P/L $${buyback >= 0 ? "+" : ""}${buyback.toFixed(0)}.`,
-                  pnl: buyback,
-                  positive: buyback >= 0,
+                  detail: `Buy back at $${currentMid.toFixed(2)} mid. Realized P/L ${money(currentPL)}.`,
+                  pnl: currentPL,
+                  positive: currentPL >= 0,
                   available: true,
-                  reasoning: buyback >= 0
+                  reasoning: currentPL >= 0
                     ? "Locks in profit. Frees the short for a fresh setup at a different strike or expiration."
                     : "Locks in a loss. Only worth it when the trade thesis has clearly broken and rolling would compound the risk.",
                 } : { label: "Close now", detail: "Quote unavailable", available: false };
@@ -8000,7 +7969,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   <div className="roll-pl-section"
                        title="Side-by-side P/L modeling for four scenarios. Helps choose between roll, assignment, and close. P/L figures are per the underlying short call only — your stock leg P/L is separate.">
                     <div className="roll-pl-head">
-                      <span className="roll-pl-kicker">Decision support · per contract option P/L</span>
+                      <span className="roll-pl-kicker">Decision support · option P/L, all {sc.shares / 100} contract{sc.shares === 100 ? "" : "s"}</span>
                     </div>
                     <div className="roll-pl-grid">
                       {scenarios.map((s, idx) => (
@@ -8011,7 +7980,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                           {s.available ? (
                             <>
                               <div className={`roll-pl-pnl ${s.positive ? "up" : "down"}`}>
-                                {s.pnl >= 0 ? "+" : ""}${s.pnl.toFixed(0)}
+                                {money(s.pnl)}
                               </div>
                               <div className="roll-pl-detail">{s.detail}</div>
                             </>
@@ -10246,9 +10215,11 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
   // pnlPct, dte, status }. Status is "live" if we can value via chain,
   // "estimate" if we used Black-Scholes, "stale" if we have no data.
   function valuate(p) {
+    // A P/L needs both ends (v5.51): with either price missing it is null.
     if (p.closed) {
-      const pnl = p.qty * ((p.closedPremium ?? 0) - (p.entryPremium ?? 0));
-      return { currentPremium: p.closedPremium, pnl, pnlPct: pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100, dte: 0, status: "closed" };
+      const known = p.closedPremium != null && p.entryPremium != null;
+      const pnl = known ? p.qty * (p.closedPremium - p.entryPremium) : null;
+      return { currentPremium: p.closedPremium, pnl, pnlPct: known ? pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100 : null, dte: 0, status: "closed" };
     }
     const today = new Date();
     let dte = 0;
@@ -10280,10 +10251,10 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
         status = "estimate";
       }
     }
-    let pnl = 0, pnlPct = 0;
-    if (currentPremium != null) {
-      pnl = p.qty * (currentPremium - (p.entryPremium ?? 0));
-      const cost = Math.abs(p.qty * (p.entryPremium ?? 0));
+    let pnl = null, pnlPct = null;
+    if (currentPremium != null && p.entryPremium != null) {
+      pnl = p.qty * (currentPremium - p.entryPremium);
+      const cost = Math.abs(p.qty * p.entryPremium);
       pnlPct = cost > 0 ? (pnl / cost) * 100 : 0;
     }
     // Pull live delta from chain row when available — used for roll
@@ -10356,13 +10327,13 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
   const aggPnl = visible.reduce((acc, p) => {
     if (p.closed) return acc;
     const v = valuate(p);
-    if (v.status === "live" || v.status === "estimate") acc.total += v.pnl;
+    if (v.pnl != null) acc.total += v.pnl;
     return acc;
   }, { total: 0 });
 
   function addPosition(p) {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    setPositions(list => [...list, { ...p, id, closed: false, entryDate: p.entryDate || new Date().toISOString().slice(0, 10) }]);
+    setPositions(list => [...list, window.JournalUtil.readPosition({ ...p, id, closed: false, entryDate: p.entryDate || new Date().toISOString().slice(0, 10) })]);
     setShowAdd(false);
   }
   function deletePosition(id) {
@@ -10378,7 +10349,7 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
     const closedPremium = parseFloat(px);
     if (isNaN(closedPremium)) { alert("Invalid number."); return; }
     setPositions(list => list.map(x => x.id === p.id ? {
-      ...x, closed: true, closedPremium, closedDate: new Date().toISOString().slice(0, 10)
+      ...x, closed: true, status: "closed", closedPremium, closedDate: new Date().toISOString().slice(0, 10)
     } : x));
   }
 
@@ -10453,7 +10424,7 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
                     <span className="pos-qty">{Math.abs(p.qty / (p.type === "stock" ? 1 : 100))}× {p.type === "stock" ? "shares" : "ctr"}</span>
                   </div>
                   <div className="pos-line2">
-                    <span>Entry <b>${(p.entryPremium ?? 0).toFixed(2)}</b></span>
+                    <span>Entry <b>{p.entryPremium != null ? `$${p.entryPremium.toFixed(2)}` : "—"}</b></span>
                     {v.currentPremium != null && (
                       <span>Now <b>${v.currentPremium.toFixed(2)}</b></span>
                     )}
@@ -10471,7 +10442,7 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
                   )}
                 </div>
                 <div className="pos-row-pnl">
-                  {v.currentPremium != null ? (
+                  {v.pnl != null ? (
                     <>
                       <div className={`pos-pnl ${v.pnl >= 0 ? "up" : "down"}`}>
                         {v.pnl >= 0 ? "+" : ""}${v.pnl.toFixed(2)}
@@ -10504,7 +10475,7 @@ function AddPositionForm({ ticker, activeExpDate, sugCall, sugPut, callAtSug, pu
     ticker: ticker,
     type: "call",
     side: "short",   // long | short
-    qty: 1,          // number of contracts (or 100-share blocks for stock)
+    qty: 1,          // number of contracts (or shares of stock)
     strike: "",
     entryPremium: "",
     expiration: activeExpDate.toISOString().slice(0, 10),
@@ -10583,7 +10554,7 @@ function AddPositionForm({ ticker, activeExpDate, sugCall, sugPut, callAtSug, pu
           </select>
         </label>
         <label>
-          <span>Qty ({form.type === "stock" ? "shares × 100" : "contracts"})</span>
+          <span>Qty ({form.type === "stock" ? "shares" : "contracts"})</span>
           <input type="number" min="1" step="1" value={form.qty} onChange={e => setField("qty", e.target.value)} />
         </label>
         {form.type !== "stock" && (

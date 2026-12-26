@@ -1,4 +1,5 @@
-// journal.js (v1.21) — pure helpers over the closed-trade journal.
+// journal.js (v1.21) — pure helpers over the closed-trade journal and,
+// since v5.51, over the tracked positions that feed it.
 // One source of truth for the realized P/L math so the Win Rate tiles,
 // the CSV export, and the cumulative P/L chart can never disagree.
 // No DOM, no network. Dual exported for node tests (test_journal.js)
@@ -91,6 +92,112 @@
     return out;
   }
 
+  // ── Tracked positions (v5.51) ─────────────────────────────────────────
+  // Three screens save positions, each in its own shape: the chain builder
+  // (legs, no type), the "+ Add position" form (one contract, quantity in
+  // shares) and the Schwab import (one contract, quantity in contracts).
+  // A card written for one of them divided by a hundred, multiplied by one
+  // or threw on the others. Everything saved is read through
+  // readPositions() and everything added goes through readPosition(), so
+  // the cards see one shape:
+  //   qty is in SHARES, signed: -200 is two contracts sold (stock: shares)
+  //   contracts = |qty| / 100 for a single contract, or how many times the
+  //     legs were traded for a built one
+  //   status and closed agree; expiration and expDate are YYYY-MM-DD or null
+  //   a number that is missing or not a number is null, never 0
+  // An entry that cannot be read keeps what was saved and gets bad: true.
+  // The cards leave it out of every number and offer only to delete it.
+
+  function num(v) {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") return null;
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+  function day(v) {
+    var m = /^\d{4}-\d{2}-\d{2}/.exec(typeof v === "string" ? v : "");
+    return m && !isNaN(new Date(m[0] + "T12:00:00")) ? m[0] : null;
+  }
+  function stamp(v) {
+    return typeof v === "string" && !isNaN(new Date(v)) ? v : null;
+  }
+  function kind(v) {
+    var t = String(v || "").toLowerCase();
+    return t === "call" || t === "put" || t === "stock" ? t : null;
+  }
+  // Option quantity in shares. A contract count beside it settles the unit;
+  // without one, only a whole number of hundreds can already be shares.
+  function optionShares(qty, contracts) {
+    var q = num(qty), n = Math.abs(num(contracts) || 0);
+    if (!q) return null;
+    if (n) return (q < 0 ? -1 : 1) * n * 100;
+    return q % 100 === 0 ? q : q * 100;
+  }
+
+  function readPosition(p) {
+    if (!p || typeof p !== "object" || Array.isArray(p)) return null;
+    var out = {};
+    for (var k in p) out[k] = p[k];
+    delete out.bad;
+    out.id = p.id != null ? String(p.id) : "pos_" + Math.random().toString(36).slice(2);
+    out.ticker = String(p.ticker || p.symbol || "").toUpperCase().trim();
+    out.closed = p.closed === true || p.status === "closed";
+    out.status = out.closed ? "closed" : "open";
+    out.openedAt = stamp(p.openedAt);
+    out.closedAt = stamp(p.closedAt);
+    out.entryDate = day(p.entryDate) || day(p.openedAt);
+    out.expiration = out.expDate = day(p.expiration) || day(p.expDate);
+    out.entryPrice = num(p.entryPrice);
+    out.exitPrice = num(p.exitPrice);
+    var type = kind(p.type || p.kind), ok = !!out.ticker;
+    if (type) {
+      out.type = type;
+      out.strike = num(p.strike);
+      out.qty = type === "stock" ? (num(p.qty) || null) : optionShares(p.qty, p.contracts);
+      out.contracts = type === "stock" || !out.qty ? null : Math.abs(out.qty) / 100;
+      out.entryPremium = num(p.entryPremium);
+      // Schwab's average price is the option's premium.
+      if (out.entryPremium === null) out.entryPremium = out.entryPrice;
+      out.closedPremium = num(p.closedPremium);
+      ok = ok && !!out.qty && (type === "stock" || out.strike > 0);
+    } else {
+      delete out.type;
+      out.contracts = Math.abs(num(p.contracts) || 1);
+      var legs = Array.isArray(p.legs) ? p.legs : [];
+      out.legs = legs.map(function (l) {
+        l = l && typeof l === "object" ? l : {};
+        return { type: kind(l.type), strike: num(l.strike), qty: optionShares(l.qty),
+                 premium: num(l.premium), expiration: day(l.expiration) || out.expiration };
+      });
+      ok = ok && legs.length > 0 && out.legs.every(function (l) {
+        return (l.type === "call" || l.type === "put") && l.strike > 0 && l.qty && l.premium !== null;
+      });
+    }
+    if (ok) return out;
+    var bad = {};
+    for (k in p) bad[k] = p[k];
+    bad.id = out.id;
+    bad.bad = true;
+    return bad;
+  }
+
+  // What localStorage holds, as a list of readable positions.
+  function readPositions(raw) {
+    var list;
+    try { list = JSON.parse(raw || "[]"); } catch (e) { list = []; }
+    return (Array.isArray(list) ? list : []).map(readPosition).filter(Boolean);
+  }
+
+  // The contracts a position holds, whatever screen saved it, quantity in
+  // shares for the whole position.
+  function positionLegs(p) {
+    if (p.type) {
+      return [{ type: p.type, strike: p.strike, qty: p.qty, premium: p.entryPremium, expiration: p.expiration }];
+    }
+    return p.legs.map(function (l) {
+      return { type: l.type, strike: l.strike, qty: l.qty * p.contracts, premium: l.premium, expiration: l.expiration };
+    });
+  }
+
   var api = {
     tradePnl: tradePnl,
     premiumCollected: premiumCollected,
@@ -98,6 +205,9 @@
     csvField: csvField,
     buildJournalCsv: buildJournalCsv,
     buildCumulativePnlSeries: buildCumulativePnlSeries,
+    readPosition: readPosition,
+    readPositions: readPositions,
+    positionLegs: positionLegs,
   };
 
   if (typeof window !== "undefined") { window.JournalUtil = api; }

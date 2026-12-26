@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from datetime import date, timedelta
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
@@ -25,8 +26,8 @@ _H = tfr.TheFrameStaysOnScreen
 SETTINGS = "weeklyOptionsTimer.settings.v1"
 POSITIONS = "weeklyOptionsTimer.positions.v1"
 
-# Answers come from window.__api, keyed by path, or by path?symbol=X when the
-# answer depends on the symbol, with an optional "PUT " in front. An answer is
+# Answers come from window.__api, keyed by the whole URL, by path?symbol=X, or by
+# path, tried in that order, with an optional "PUT " in front. An answer is
 # {status, body, delay, fail}; a list is served in order, the last one from
 # then on. A test can change the table while the page runs, and window.__calls
 # holds every /api/ request the page made.
@@ -42,7 +43,7 @@ _STUB = """
     const sym = url.searchParams.get("symbol") || url.searchParams.get("ticker") || "";
     __calls.push({ method, path: url.pathname, sym, url: url.pathname + url.search, body: opts.body || null });
     const pre = method === "GET" ? "" : method + " ";
-    let key = [`${pre}${url.pathname}?symbol=${sym}`, `${pre}${url.pathname}`].find(k => k in __api);
+    let key = [pre + url.pathname + url.search, `${pre}${url.pathname}?symbol=${sym}`, pre + url.pathname].find(k => k in __api);
     if (!key) return real(input, opts);
     let a = __api[key];
     if (Array.isArray(a)) a = a.length > 1 ? a.shift() : a[0];
@@ -95,6 +96,22 @@ class Page:
     def calls(self, path, method="GET"):
         return self.p.evaluate("([p, m]) => window.__calls.filter(c => c.path === p && c.method === m)",
                                [path, method])
+
+    def tab(self, tab, wait=500):
+        """Click a tool in the navigation bar, opening its group first."""
+        groups = self.p.locator(".tab-grp")
+        for i in range(groups.count() + 1):
+            button = self.p.locator(f".tab-btn[data-tab='{tab}']")
+            if button.count():
+                button.first.click()
+                return self.wait(wait)
+            groups.nth(i).click()
+        raise AssertionError(f"no {tab} tool in the navigation")
+
+    def click(self, sel, last=False, wait=250):
+        loc = self.p.locator(sel)
+        (loc.last if last else loc.first).click()
+        self.wait(wait)
 
     def symbol(self, sym, wait=900):
         """Type a symbol in the sidebar and press Enter."""
@@ -155,6 +172,65 @@ class ThePageTellsTheTruth(unittest.TestCase):
                 self.hides(text, "SELL CALL", *invented)
         self.assertEqual({}, page.p.evaluate("window.MockData.PRESETS"),
                          "no symbol may have data before the server answered")
+        self.assertFalse(page.errors, page.errors[:2])
+
+    # ── 3. saved positions, whichever screen saved them ───────────────────
+    EXP = (date.today() + timedelta(days=20)).isoformat()
+
+    def quotes(self, *rows):
+        """/api/option_quote answers: (days after EXP, strike, mid)."""
+        out = {"/api/option_quote": ans({"found": False})}
+        for days, strike, mid in rows:
+            exp = (date.fromisoformat(self.EXP) + timedelta(days=days)).isoformat()
+            out[f"/api/option_quote?symbol=AAPL&exp={exp}&strike={strike}&type=call"] = ans(
+                {"found": True, "strike": strike, "exp": exp, "type": "call", "bid": mid, "ask": mid,
+                 "mid": mid, "delta": 0.3})
+        return out
+
+    def test_every_saved_position_reads_and_a_bad_one_harms_nothing(self):
+        """Three screens saved positions in three shapes and in two units, and
+        the page threw on two of them: an imported or a built short call left
+        a blank page on every reload until its storage was cleared by hand."""
+        form = {"id": "f1", "ticker": "AAPL", "type": "call", "qty": -200, "strike": 105, "entryPremium": 2.5,
+                "expiration": self.EXP, "closed": False, "entryDate": "2026-12-01"}
+        schwab = {"id": "schwab_x", "ticker": "AAPL", "type": "call", "strike": 110, "expiration": self.EXP,
+                  "qty": -3, "contracts": 3, "entryPrice": 1.2, "entryPremium": 1.2, "closed": False,
+                  "status": "open", "source": "schwab", "openedAt": "2026-12-01T15:00:00Z"}
+        built = {"id": "pos_1", "ticker": "AAPL", "legs": [{"type": "call", "strike": 101, "qty": -100, "premium": 3}],
+                 "openedAt": "2026-12-01T15:00:00Z", "entryPrice": 99.5, "expDate": self.EXP, "contracts": 1,
+                 "status": "open", "notes": ""}
+        junk = [None, "x", {}, {"ticker": "AAPL", "status": "open"}, {**form, "id": "j1", "strike": "abc"},
+                {**built, "id": "j2", "legs": [None]}, {**built, "id": "j3", "legs": None}]
+        page = self.open(api={
+            **self.quotes((0, 105, 1.5), (7, 105, 1.9), (28, 105, 3.1), (0, 101, 4.0)),
+            "/api/broker/accounts": ans({"configured": True, "accounts": [{"hash": "h", "masked": "1"}]}),
+            "/api/broker/positions": ans({"positions": [
+                {"ticker": "AAPL", "type": "call", "strike": 115.0, "expiration": self.EXP, "qty": -2,
+                 "contracts": 2, "entryPrice": 0.8, "schwab_id": "new"}]})},
+            ls={POSITIONS: [form, schwab, built, *junk]})
+        page.wait(800)
+        self.assertFalse(page.errors, page.errors[:2])
+        roll = page.text(".roll-manager")
+        # 2 contracts sold at 2.50, now 1.50: +$200 whatever way it is shown.
+        self.shows(roll, "2x $105.00 call", "3x $110.00 call", "1x $101.00 call",
+                   "Roll Same strike", "+$80 credit", "Close now +$200", "−$300 cost to close",
+                   "Roll +4 weeks +$320", "Close now −$100")
+        self.shows(page.text(".assign-banner"), "1 position flagged", "−C$101.00")
+
+        page.tab("manage")
+        mine = page.text(".pos-list")
+        self.shows(mine, "$105.00", "2× ctr", "$110.00", "3× ctr", "−C $101.00 @ $3.00")
+        self.hides(page.text(".tab-panel[data-tab=manage]"), "NaN", "Invalid Date")
+        self.assertEqual(5, page.text(".tab-panel[data-tab=manage]").count("can't be read"))
+        page.click('.tab-panel[data-tab=manage] >> text="Details"', last=True)
+        page.click('button[title="Add this position to the local tracker."]')
+        page.wait(400)
+        self.shows(page.text(".pos-list"), "$115.00", "2× ctr")
+        page.p.reload()
+        page.p.wait_for_selector(".shell", timeout=30000)
+        page.tab("trade")
+        page.wait(1500)
+        self.shows(page.text(".roll-manager"), "2x $115.00 call", "2x $105.00 call")
         self.assertFalse(page.errors, page.errors[:2])
 
 
