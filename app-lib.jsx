@@ -968,6 +968,14 @@ function useStillOn(...about) {
   return () => now.current === key;
 }
 
+// The body of an answer that worked. A failed one throws with the server's own
+// reason, so it cannot be read as an answer with no rows (v5.51).
+async function okJson(r) {
+  const d = await r.json().catch(() => null);
+  if (r.ok && d && d.ok !== false) return d;
+  throw new Error((d && (d.error || d.reason)) || `the dashboard's server answered HTTP ${r.status}`);
+}
+
 // Shared US date format (M-D-YYYY, e.g. 6-19-2026) used app-wide.
 function fmtUSDate(s) {
   if (!s) return "—";
@@ -976,4 +984,4 @@ function fmtUSDate(s) {
   return `${+m[2]}-${+m[3]}-${m[1]}`;
 }
 
-Object.assign(window, { etNextFridayISO, fridayIsHoliday, useState, useEffect, useMemo, useRef, skipWhenHidden, useStillOn, ACCENT_PRESETS, fmt$M, fmtPct, fmtVol, fmt$, CardErrorBoundary, TABS, TAB_KEY, TAB_GROUPS, RootErrorBoundary, fmtUSDate, sharedJson, sharedJsonAge, loadChunk, LazyTab, useBoundedList, FINVIZ, TVIEW, UWHALES, SWST, HELPER_LATEST, throttleHit, throttleWaiting, throttleClear, sectorSourceTip, PHONE_Q, PHONE_FRAME_Q, FOCUS_FRAME_Q, useMediaQuery, useIsPhone, useIsPhoneFrame, workspaceEl, workspaceScrollTop, scrollWorkspaceTo, DATA_STATUS, DataStatus, fmtStatusAt, SectionNav, PanelMethod, PanelVerdict });
+Object.assign(window, { etNextFridayISO, fridayIsHoliday, useState, useEffect, useMemo, useRef, skipWhenHidden, useStillOn, okJson, ACCENT_PRESETS, fmt$M, fmtPct, fmtVol, fmt$, CardErrorBoundary, TABS, TAB_KEY, TAB_GROUPS, RootErrorBoundary, fmtUSDate, sharedJson, sharedJsonAge, loadChunk, LazyTab, useBoundedList, FINVIZ, TVIEW, UWHALES, SWST, HELPER_LATEST, throttleHit, throttleWaiting, throttleClear, sectorSourceTip, PHONE_Q, PHONE_FRAME_Q, FOCUS_FRAME_Q, useMediaQuery, useIsPhone, useIsPhoneFrame, workspaceEl, workspaceScrollTop, scrollWorkspaceTo, DATA_STATUS, DataStatus, fmtStatusAt, SectionNav, PanelMethod, PanelVerdict });

@@ -570,8 +570,8 @@ function EarningsOpsTab({ apiFetch, onOpenTicker, onOpenIntraday }) {
   const pollRef = useRef(null);
 
   const load = async () => {
-    try { const r = await apiFetch("/api/earnings_scan"); const d = await r.json(); setBoard(d); return d; }
-    catch (e) { setErr(String(e)); return null; }
+    try { const d = await okJson(await apiFetch("/api/earnings_scan")); setBoard(d); setErr(d.error || null); return d; }
+    catch (e) { setErr(e.message || String(e)); return null; }
   };
   const watchScan = () => {
     if (pollRef.current) clearInterval(pollRef.current);
@@ -591,7 +591,7 @@ function EarningsOpsTab({ apiFetch, onOpenTicker, onOpenIntraday }) {
   }, []);
   const rescan = async () => {
     setErr(null);
-    try { await apiFetch("/api/earnings_scan/scan?force=1"); } catch (e) { setErr(String(e)); return; }
+    try { await okJson(await apiFetch("/api/earnings_scan/scan?force=1")); } catch (e) { setErr(e.message || String(e)); return; }
     await load(); watchScan();
   };
 
@@ -741,7 +741,7 @@ function EarningsOpsTab({ apiFetch, onOpenTicker, onOpenIntraday }) {
               ))}
             </tbody>
           </table>
-          {!sorted.length && <div className="research-empty">{allRows.length ? "Nothing matches the filters." : status.scanning ? "Scanning your watchlist for earnings names…" : "No earnings candidates in the −4…+8 day window. Rescan after the watchlist board refreshes."}</div>}
+          {!sorted.length && <div className="research-empty">{allRows.length ? "Nothing matches the filters." : status.scanning ? "Scanning your watchlist for earnings names…" : err ? "The board did not load." : !board ? "Loading…" : "No earnings candidates in the −4…+8 day window. Rescan after the watchlist board refreshes."}</div>}
         </div>
         <div className="tsy-foot">{board && board.note} Sources: watchlist board (earnings dates, mcap, sector) · Schwab quotes/chains/intraday (VWAP, levels) · yfinance history (past reactions, fallback). EPS consensus/surprise: no free source — not shown.</div>
       </div>

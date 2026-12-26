@@ -527,6 +527,38 @@ class ThePageTellsTheTruth(unittest.TestCase):
         page.tab("gex")
         self.assertEqual("132.50 130 127.50", page.text(".gx-strike"))
 
+    # ── 8. a failed load says so ──────────────────────────────────────────
+    def test_a_failed_load_is_not_an_empty_calendar(self):
+        """A 500 with a reason in it was read as an answer with no rows, so a
+        broken calendar said "no earnings", "no events" and, above every
+        page, "No major catalysts today"."""
+        down = ans({"error": "calendar source timed out", "entries": [], "events": [], "rows": []}, 500)
+        page = self.open(api={"/api/market_calendar/earnings": down, "/api/market_calendar/economic": down,
+                              "/api/market_context": down, "/api/earnings_scan": down,
+                              "/api/watchlist_table": ans({"rows": [], "status": {}})}, tab="calendar")
+        with self.subTest("market strip"):
+            self.shows(page.text(".mctx-events"), "Today's catalysts did not load")
+            self.hides(page.text(".mctx"), "No major catalysts")
+        with self.subTest("market calendar"):
+            text = page.text(".mc-card")
+            self.shows(text, "Couldn't load earnings: calendar source timed out",
+                       "Economic data unavailable: calendar source timed out")
+            self.hides(text, "No watchlist earnings", "No events")
+        with self.subTest("market calendar, after it comes back"):
+            page.api("/api/market_calendar/earnings", ans({"entries": []}))
+            page.api("/api/market_calendar/economic", ans({"events": []}))
+            page.wait(4100)                                    # the page keeps an answer for 4 seconds
+            for i in range(2):
+                page.p.locator(".mc-refresh").nth(i).click()
+            page.wait(300)
+            self.shows(page.text(".mc-card"), "No watchlist earnings", "No events")
+            self.hides(page.text(".mc-card"), "timed out")
+        with self.subTest("earnings opportunities"):
+            page.tab("earnops")
+            self.shows(page.text(".tab-panel[data-tab=earnops]"), "calendar source timed out")
+            self.hides(page.text(".tab-panel[data-tab=earnops]"), "No earnings candidates")
+        self.assertFalse(page.errors, page.errors[:2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

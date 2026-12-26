@@ -10745,6 +10745,7 @@ function MarketCalendarCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
   const [loadingE, setLoadingE] = useState(false);
   const [loadingM, setLoadingM] = useState(false);
   const [err, setErr] = useState(null);
+  const [econErr, setEconErr] = useState(null);
   const [extras, setExtras] = useState({});      // symbol -> {implied_move_pct, ...}
   const [liveQ, setLiveQ] = useState({});        // symbol -> {last, open, chg}
   const [expanded, setExpanded] = useState({});  // symbol -> bool
@@ -10762,17 +10763,17 @@ function MarketCalendarCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
   const loadEarn = () => {
     setLoadingE(true); setErr(null);
     apiFetch("/api/market_calendar/earnings?days=35")
-      .then(r => r.json())
-      .then(d => { setEarn(d); })
-      .catch(e => setErr(String(e)))
+      .then(okJson)
+      .then(d => { setEarn(d); setErr(d.error || null); })
+      .catch(e => setErr(e.message || String(e)))
       .finally(() => setLoadingE(false));
   };
   const loadEcon = () => {
-    setLoadingM(true);
+    setLoadingM(true); setEconErr(null);
     apiFetch("/api/market_calendar/economic?days=28")
-      .then(r => r.json())
-      .then(d => { setEcon(d); })
-      .catch(() => {})
+      .then(okJson)
+      .then(d => { setEcon(d); setEconErr(d.error || null); })
+      .catch(e => setEconErr(e.message || String(e)))
       .finally(() => setLoadingM(false));
   };
   useEffect(() => { loadEarn(); loadEcon(); }, []);
@@ -11027,7 +11028,7 @@ function MarketCalendarCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
             );
           })}
         </div>
-        {!loadingE && entries.length === 0 ? (
+        {!loadingE && !err && entries.length === 0 ? (
           <div className="mc-empty-all">No watchlist earnings found in the next 4 weeks.</div>
         ) : null}
       </div>
@@ -11048,8 +11049,8 @@ function MarketCalendarCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
             <button className="mc-refresh" onClick={loadEcon} disabled={loadingM} title="Reload events">{loadingM ? "…" : "↻"}</button>
           </div>
         </div>
-        {econ && econ.error ? <div className="mc-error">Economic data unavailable: {econ.error}</div> : null}
-        {econByDate.length === 0 && !loadingM ? <div className="mc-empty-all">No events at this importance level.</div> : null}
+        {econErr ? <div className="mc-error">Economic data unavailable: {econErr}</div> : null}
+        {econByDate.length === 0 && !loadingM && !econErr ? <div className="mc-empty-all">No events at this importance level.</div> : null}
         <div className="mc-econ-list">
           {econByDate.map(([date, evs]) => (
             <div key={date} className={`mc-econ-day ${date === today ? "mc-econ-today" : ""}`}>
@@ -12654,11 +12655,13 @@ function MarketBreadthCard({ apiFetch, onLoadTicker }) {
 // always-on strip so you never trade blind into a Fed day or an earnings gap.
 function MarketContextBar({ apiFetch, onSwitchTicker, onOpenBreadth }) {
   const [ctx, setCtx] = useState(null);
+  const [ctxFailed, setCtxFailed] = useState(false);
   const [board, setBoard] = useState(null);
   useEffect(() => {
     let stop = false, t1 = null, t2 = null;
     const grab = async (u, set, ms, ref) => {
-      try { const d = await sharedJson(apiFetch, u, Math.min(ms / 2, 30000)); if (!stop) set(d); } catch (_) {}
+      try { const d = await sharedJson(apiFetch, u, Math.min(ms / 2, 30000)); if (!stop) set(d); }
+      catch (_) { if (!stop && set === setCtx) setCtxFailed(true); }
       if (!stop) ref.id = setTimeout(() => grab(u, set, ms, ref), document.hidden ? ms * 3 : ms);
     };
     const r1 = {}, r2 = {};
@@ -12682,7 +12685,9 @@ function MarketContextBar({ apiFetch, onSwitchTicker, onOpenBreadth }) {
   const gamma = ctx && ctx.gamma;
   const macro = (ctx && ctx.macro) || [];
   const earn = (ctx && ctx.earnings_soon) || [];
-  const quiet = !macro.length && !earn.length;
+  // "Nothing today" is only said by an answer that looked (v5.51).
+  const looked = !!ctx && !ctx.error && Array.isArray(ctx.macro);
+  const quiet = looked && !macro.length && !earn.length;
   const maxNet = Math.max(1, ...rotation.map(r => Math.abs(r.net)));
   return (
     <div className="mctx">
@@ -12697,6 +12702,8 @@ function MarketContextBar({ apiFetch, onSwitchTicker, onOpenBreadth }) {
           : <span className="mctx-gamma mctx-g-na" title="SPY gamma read unavailable (needs the option chain).">GAMMA <b>—</b></span>}
         <span className="mctx-events">
           {quiet && <span className="mctx-quiet">No major catalysts today</span>}
+          {!looked && <span className="mctx-quiet" title="Macro events and watchlist earnings could not be read. It is asked for again every two minutes.">
+            {ctx || ctxFailed ? "Today's catalysts did not load" : "Reading today's catalysts…"}</span>}
           {macro.map((e, i) => (
             <span key={i} className="mctx-ev" title={`${e.event} — ${e.today ? "today " + (e.time || "") : "tomorrow"}. High-impact macro; expect a volatility spike.`}>
               <span className="mctx-ev-dot" /><b>{e.event}</b> {e.today ? (e.time || "today") : "tmrw"}
