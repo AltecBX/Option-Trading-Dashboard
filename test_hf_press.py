@@ -187,6 +187,25 @@ class Direction(unittest.TestCase):
         self.assertEqual(PR.claims("Hedge funds 'aggressively' short financial stocks, says Goldman"),
                          {"shorts": 1})
 
+    def test_fewer_shorts_is_covering_and_not_selling(self):
+        # "cut short bets" was read twice, both the wrong way round: as adding
+        # shorts (short bets) and as selling stocks (cut). (v5.51)
+        for t in ("Hedge funds cut short bets on US stocks", "Hedge funds trim bearish bets on US stocks",
+                  "Hedge funds reduced their net short positions in tech stocks",
+                  "Hedge funds slash record U.S. short exposure", "Hedge funds unwinding bets against banks",
+                  "Hedge funds' short bets fall to a two-year low", "Hedge funds unwind shorts"):
+            self.assertEqual(PR.claims(t), {"shorts": -1}, t)
+
+    def test_more_shorts_is_not_buying(self):
+        for t in ("Hedge funds increase short bets on US stocks", "Hedge funds boost bearish bets",
+                  "Hedge funds ramp up bets against US stocks", "Hedge funds add to short positions"):
+            self.assertEqual(PR.claims(t), {"shorts": 1}, t)
+
+    def test_each_verb_keeps_its_own_object(self):
+        self.assertEqual(PR.claims("Hedge funds cut longs and add shorts"), {"longs": -1, "shorts": 1})
+        self.assertEqual(PR.claims("Hedge funds sell US stocks and trim short bets"),
+                         {"exposure": -1, "shorts": -1})
+
     def test_an_explicit_long_book_claim_goes_to_longs_not_exposure(self):
         got = PR.claims("Hedge funds cut their long positions")
         self.assertEqual(got.get("longs"), -1)
@@ -307,6 +326,12 @@ class Build(unittest.TestCase):
         self.assertEqual(got["n_quotes"], 1)
         self.assertEqual(got["n_captured"], 2, "the non-hedge-fund item is not captured at all")
         self.assertEqual(got["banks"], ["Goldman Sachs"])
+
+    def test_a_headline_from_today_is_recent(self):
+        # Nought days old was read as no date at all (v5.51).
+        b = PR.build([{"title": "Hedge funds bought US stocks, Goldman Sachs says", "outlet": "Reuters",
+                      "published": f"{TODAY.isoformat()}T09:00:00+00:00"}], TODAY)
+        self.assertEqual((b["n_recent"], len(b["captured"]), b["n_quotes"]), (1, 1, 1))
 
     def test_duplicate_titles_are_read_once(self):
         one = item("Goldman Says Hedge Funds Sell US Tech Stocks at Record Pace", "Reuters")

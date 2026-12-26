@@ -47,7 +47,7 @@ from datetime import date
 
 import hf_sources as S
 
-HF_PRESS_VERSION = "1.0.0"
+HF_PRESS_VERSION = "1.0.1"
 
 # The four questions the Pulse asks. A claim that does not land on one of
 # these is not evidence about positioning, whatever else it may be.
@@ -129,6 +129,23 @@ _SHORT_COVER = re.compile(
     r"\bshort\s+cover\w*\b|\bcover\w*\s+(?:their\s+)?shorts?\b|\bsqueez\w*\b|"
     r"\bbuy\w*\s+to\s+cover\b|\bunwind\w*\s+shorts?\b|\bclos\w*\s+(?:out\s+)?shorts?\b|"
     r"\bshort\s+position\w*\s+(?:fell|dropped|declined|shrank)\b", re.I)
+
+# A size verb whose object is a short book (v5.51). "Cut short bets" is
+# covering, and the "cut" in it is not a sale: read word by word it said
+# "adding shorts" and "selling equities", both the wrong way round. So the
+# whole phrase is read first and taken out before the other lists look.
+_SHORT_BOOK = (r"(?:shorts\b|(?:short|bearish)\s+(?:bets?|positions?|wagers?|exposure|books?)\b|"
+               r"(?:bets?|wagers?)\s+against\b)")
+_BETWEEN = r"(?:(?!(?:and|but|while|as|to|longs?|add\w*|build\w*|rais\w*|boost\w*|increas\w*)\b)[\w.'-]+\s+){0,3}"
+_SHORTS_DOWN = re.compile(
+    r"\b(?:cut\w*|trim\w*|reduc\w*|slash\w*|unw(?:ind\w*|ound)|par(?:e|ed|es|ing)|lower\w*|lighten\w*|"
+    r"dial\w*\s+back|pull\w*\s+back|scal\w*\s+back|exit\w*|dump\w*|ditch\w*|shed\w*|clos(?:e|ed|es|ing))"
+    rf"\s+(?:back\s+|on\s+|out\s+(?:of\s+)?)?{_BETWEEN}{_SHORT_BOOK}|"
+    rf"\b{_SHORT_BOOK}\s+(?:fell|falls?|falling|dropp?\w*|declin\w*|shr[aiu]nk\w*|slid\w*|eas(?:e|ed|es|ing))\b", re.I)
+_SHORTS_UP = re.compile(
+    r"\b(?:increas\w*|boost\w*|rais\w*|add\w*\s+to|add\w*|build\w*|built|ramp\w*\s+up|load\w*\s+up\s+on|"
+    r"lift\w*|grow\w*|grew|pil\w*\s+(?:back\s+)?into|rush\w*\s+into)"
+    rf"\s+(?:up\s+)?{_BETWEEN}{_SHORT_BOOK}", re.I)
 
 _LONG_WORD = re.compile(r"\blongs?\b|\blong\s+(?:positions?|book|exposure|side|bets?)\b", re.I)
 
@@ -269,7 +286,9 @@ def claims(text: str) -> dict:
             out[key] = -1
 
     put("leverage", bool(_LEVERAGE_UP.search(t)), bool(_LEVERAGE_DOWN.search(t)))
-    put("shorts", bool(_SHORT_ADD.search(t)), bool(_SHORT_COVER.search(t)))
+    fewer, more = bool(_SHORTS_DOWN.search(t)), bool(_SHORTS_UP.search(t))
+    t = _SHORTS_UP.sub(" ", _SHORTS_DOWN.sub(" ", t))
+    put("shorts", more or bool(_SHORT_ADD.search(t)), fewer or bool(_SHORT_COVER.search(t)))
 
     buy, sell = bool(_BUY.search(t)), bool(_SELL.search(t))
     if _LONG_WORD.search(t):
@@ -416,7 +435,7 @@ def build(items: list[dict], today: date, max_age_days: int = MAX_AGE_DAYS) -> d
         rows.append(r)
     rows.sort(key=lambda r: (r.get("public_on") or ""), reverse=True)
     recent = [r for r in rows
-              if (_age_days(r.get("public_on"), today) or 999) <= max_age_days]
+              if (age := _age_days(r.get("public_on"), today)) is not None and age <= max_age_days]
     quotes = evidence(rows, today, max_age_days)
     return {"version": HF_PRESS_VERSION, "class": S.PRIME_BROKER,
             "quotes": quotes, "conflicts": conflicts(quotes),
