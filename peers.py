@@ -300,7 +300,7 @@ def member_metrics(symbol: str) -> dict | None:
     if _fund is None:
         return None
     sym = (symbol or "").upper().strip()
-    facts = _fund.company_facts(sym)
+    facts = _fund.facts_today(sym)
     if not facts or not _fund.eligibility(facts)["ok"]:
         return None
     rev = _fund.metric(facts, "revenue")

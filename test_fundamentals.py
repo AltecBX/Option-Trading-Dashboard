@@ -20,10 +20,12 @@ Nothing here touches the network.
 
 import os
 import unittest
+from pathlib import Path
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
 import fundamentals as F
+import share_history as SH
 
 
 # ── fixture builders ───────────────────────────────────────────────────────
@@ -886,6 +888,128 @@ class TestBasisBreaks(unittest.TestCase):
 
 
 # ── Phase 4 ─────────────────────────────────────────────────────────────────
+
+class TestSplitsNotInTheFilings(unittest.TestCase):
+    """v5.51. A filing is on the share basis of the day it was filed. After
+    Netflix's ten-for-one of 2025-11-17 the app showed a P/E of 3.9 and a
+    $40B company until the January report; Amphenol and Monster (split in
+    August and September 2026) had two bases added into one year."""
+
+    ENDS = [("2024-10-01", "2024-12-31"), ("2025-01-01", "2025-03-31"),
+            ("2025-04-01", "2025-06-30"), ("2025-07-01", "2025-09-30")]
+    FILED = ["2025-01-25", "2025-04-20", "2025-07-20", "2025-10-21"]
+
+    def setUp(self):
+        self.saved = (F.company_facts, SH._SPLITS_FN)
+        F._SPLITS_OK.clear()
+        F._TODAY_MEM.clear()
+        self.splits = [("2025-11-17", 10.0)]
+        SH._SPLITS_FN = lambda s: self.splits
+        self.raw = self.netflix()
+        F.company_facts = lambda s, *a, **k: self.raw
+
+    def tearDown(self):
+        F.company_facts, SH._SPLITS_FN = self.saved
+        F._SPLITS_OK.clear()
+        F._TODAY_MEM.clear()
+
+    def rows(self, vals):
+        return [fact(a, b, v, filed=f) for (a, b), f, v in zip(self.ENDS, self.FILED, vals)]
+
+    def netflix(self, covers=None, extra=None):
+        return facts(us_gaap={
+            "EarningsPerShareDiluted": concept("USD/shares", self.rows([4.0, 6.0, 7.0, 7.0])),
+            "CommonStockDividendsPerShareDeclared": concept("USD/shares", self.rows([1.0] * 4)),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": concept("shares", self.rows([430e6] * 4)),
+            "Revenues": concept("USD", self.rows([10e9] * 4)), **(extra or {})},
+            dei={"EntityCommonStockSharesOutstanding": concept("shares", covers or [
+                {"end": f, "val": 425e6, "filed": f} for f in self.FILED])})
+
+    def test_a_split_after_the_last_report(self):
+        f = F.facts_today("NFLX")
+        self.assertAlmostEqual(2.40, F.metric(f, "eps")["value"])
+        self.assertAlmostEqual(0.40, F.metric(f, "dividends_per_share")["value"])
+        self.assertAlmostEqual(4.30e9, F.metric(f, "diluted_shares")["value"])
+        self.assertAlmostEqual(4.25e9, F.shares_outstanding(f)["value"])
+        self.assertAlmostEqual(4.30e9, F.pit_series(f, "diluted_shares")[-1]["value"])
+        self.assertAlmostEqual(2.40, F.ttm_series(f, "eps")[-1]["value"])
+        self.assertAlmostEqual(40e9, F.metric(f, "revenue")["value"], msg="dollars never move")
+        self.assertAlmostEqual(24.0, F.metric(self.raw, "eps")["value"], msg="the raw facts are share_history's")
+
+    def test_the_whole_snapshot_reads_it(self):
+        out = F.fundamentals("NFLX")
+        self.assertAlmostEqual(2.40, out["metrics"]["eps"]["value"])
+        self.assertAlmostEqual(4.25e9, out["shares_outstanding"]["value"])
+
+    def test_the_annual_report_after_the_split(self):
+        # The year on the new basis, less nine months still on the old one,
+        # made the fourth quarter a loss of $17 a share.
+        year = fact("2025-01-01", "2025-12-31", 2.8, form="10-K", filed="2026-01-23", fp="FY")
+        nine = fact("2025-01-01", "2025-09-30", 20.0, filed="2025-10-21")
+        half = fact("2025-01-01", "2025-06-30", 13.0, filed="2025-07-20")
+        self.raw = self.netflix(extra={"EarningsPerShareDiluted": concept(
+            "USD/shares", self.rows([4.0, 6.0, 7.0, 7.0]) + [half, nine, year])})
+        f = F.facts_today("NFLX")
+        self.assertAlmostEqual(2.8, F.metric(f, "eps")["value"])
+        self.assertAlmostEqual(0.8, F.quarterly(f, "eps")[-1]["val"])
+
+    def test_a_report_already_on_the_new_shares_is_left_alone(self):
+        # Filed two days before the ex-date and stated after the split.
+        late = [{"end": f, "val": 425e6, "filed": f} for f in self.FILED[:3]]
+        self.FILED = self.FILED[:3] + ["2025-11-15"]
+        self.raw = self.netflix(covers=late + [{"end": "2025-11-14", "val": 4.24e9, "filed": "2025-11-15"}])
+        f = F.facts_today("NFLX")
+        self.assertAlmostEqual(4.24e9, F.shares_outstanding(f)["value"])
+        self.assertAlmostEqual(7.0, F.quarterly(f, "eps")[-1]["val"])
+        self.assertAlmostEqual(0.7, F.quarterly(f, "eps")[-2]["val"])
+
+    def test_a_split_still_to_come_waits(self):
+        self.splits = [("2999-01-04", 10.0)]
+        self.assertAlmostEqual(24.0, F.metric(F.facts_today("NFLX"), "eps")["value"])
+
+    def test_a_spin_off_is_not_a_split(self):
+        self.splits = [("2025-11-17", 1.281)]
+        f = F.facts_today("GE")
+        self.assertAlmostEqual(24.0, F.metric(f, "eps")["value"])
+        self.assertAlmostEqual(425e6, F.shares_outstanding(f)["value"])
+
+    def test_a_split_hidden_in_a_spin_offs_ratio_is_measured(self):
+        # Honeywell, 2026-06-29: one for two and a spin-off, listed as 0.9535.
+        self.splits = [("2025-11-17", 0.9535)]
+        name = "WeightedAverageNumberOfDilutedSharesOutstanding"
+        again = [fact("2024-10-01", "2024-12-31", 215e6, filed="2026-01-25"),
+                 fact("2025-01-01", "2025-03-31", 215e6, filed="2026-01-25")]
+        self.raw = self.netflix(extra={name: concept("shares", self.rows([430e6] * 4) + again)})
+        f = F.facts_today("HON")
+        self.assertAlmostEqual(48.0, F.metric(f, "eps")["value"])
+        self.assertAlmostEqual(215e6, F.metric(f, "diluted_shares")["value"])
+
+    def test_a_count_filed_in_millions(self):
+        # McDonald's: "708.3" beside a cover page of 708 million.
+        self.splits = []
+        name = "WeightedAverageNumberOfDilutedSharesOutstanding"
+        self.raw = self.netflix(extra={name: concept("shares", self.rows([430e6, 430.0, 430.0, 430.0]))})
+        got = [p["value"] for p in F.pit_series(F.facts_today("MCD"), "diluted_shares")]
+        self.assertEqual([430e6] * 4, got)
+
+    def test_a_split_list_that_cannot_be_read(self):
+        def down(_s):
+            raise OSError("split history unavailable")
+        SH._SPLITS_FN = down
+        out = F.shares_outstanding(F.facts_today("NFLX"))
+        self.assertIn("split history could not be read", out["basis"])
+        SH._SPLITS_FN = lambda s: self.splits
+        F.facts_today("NFLX")
+        SH._SPLITS_FN = down
+        out = F.shares_outstanding(F.facts_today("NFLX"))
+        self.assertAlmostEqual(4.25e9, out["value"], msg="the last list that was read still holds")
+        self.assertNotIn("could not be read", out["basis"])
+
+    def test_nothing_beside_a_price_reads_the_unadjusted_facts(self):
+        for name in ("invest_scan.py", "peers.py"):
+            src = (Path(F.__file__).parent / name).read_text()
+            self.assertNotIn(".company_facts(", src, name)
+
 
 class TestAbandonedCoverPageShareCount(unittest.TestCase):
     """Simon Property Group's newest cover-page share count is dated 2009

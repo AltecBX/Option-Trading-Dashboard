@@ -57,6 +57,7 @@ import re
 import threading
 import time
 from datetime import date, timedelta
+from fractions import Fraction
 from pathlib import Path
 
 try:
@@ -346,6 +347,175 @@ def latest_filed(entry: dict, unit: str) -> list[dict]:
                     "first_filed": first.get((start, end)) or r.get("filed"),
                     "fy": r.get("fy"), "fp": r.get("fp")})
     out.sort(key=lambda r: (r["end"], r["dur"]))
+    return out
+
+
+def _real_split(ratio) -> bool:
+    """A ratio only a stock split has: a small whole-number fraction (10,
+    3/2, 1/25)."""
+    try:
+        x = float(ratio)
+        x = max(x, 1.0 / x)
+        near = Fraction(x).limit_denominator(20)
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return False
+    return near != 1 and abs(x / float(near) - 1.0) < 1e-4
+
+
+def _share_ratio(facts: dict, day: str, ratio: float) -> float:
+    """How many shares one share became on `day`, which is not always the
+    ratio Yahoo gives. It lists a spin-off as a "split" too (GE, 1.281 in
+    2023), which moves the price and never the share count; and Honeywell's
+    one-for-two of Jun 29, 2026 came with a spin-off, listed together as
+    0.9535. A ratio no split can have is measured on the filings instead: the
+    same periods' share counts as stated just before and just after it."""
+    if _real_split(ratio):
+        return ratio
+    gaap = facts.get("facts", {}).get("us-gaap") or {}
+    for concept in CONCEPTS["diluted_shares"][0]:
+        before: dict = {}
+        after: dict = {}
+        for r in ((gaap.get(concept) or {}).get("units") or {}).get("shares") or []:
+            filed, key = r.get("filed") or "", (r.get("start"), r.get("end"))
+            if not filed or not r.get("val"):
+                continue
+            if filed < day:
+                if key not in before or filed > before[key][0]:
+                    before[key] = (filed, float(r["val"]))
+            elif key not in after or filed < after[key][0]:
+                after[key] = (filed, float(r["val"]))
+        both = sorted(after[k][1] / before[k][1] for k in set(before) & set(after))
+        if len(both) >= 2:
+            mid = both[len(both) // 2]
+            same = all(abs(x / mid - 1.0) <= 0.03 for x in both)
+            return (_snap_split(mid) or 1.0) if same else 1.0
+    return 1.0
+
+
+_SPLITS_OK: dict = {}        # SYMBOL -> the last split list that could be read
+_TODAY_MEM: dict = {}        # SYMBOL -> (facts, splits, facts on today's shares)
+
+
+def _split_history(sym: str) -> list | None:
+    """[(ex-date, ratio)] so far, from the split list share_history.py uses
+    for the market-cap charts, or None when it could not be read."""
+    try:
+        import share_history as _sh
+        today = date.today().isoformat()
+        got = [(d, r) for d, r in _sh._splits(sym) if d <= today]    # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        with _LOCK:
+            return _SPLITS_OK.get(sym)
+    with _LOCK:
+        _SPLITS_OK[sym] = got
+    return got
+
+
+def on_todays_shares(facts: dict, splits: list) -> dict:
+    """Company Facts with every share count and per-share figure on today's
+    shares, from the dates of the splits (v5.51).
+
+    A filing is on the share basis of the day it was filed. Netflix split ten
+    for one on Nov 17, 2025, after its October report: until January its filed
+    earnings of $24 a share stood beside a $94 price (a P/E of 3.9, not 39)
+    and its filed count made the market cap a tenth of the truth. Then the
+    annual report came on the new basis and the three quarters before it stayed
+    on the old one until their own 2026 reports, so a fourth quarter differenced
+    from the two was nonsense. `_basis_factors` can only see a split when two
+    filings in a row state the same periods, which a 10-Q and the 10-K after it
+    do not.
+
+    This is the ONE place a split is applied to these facts: nothing that reads
+    them adjusts again. Dollar amounts never move. A cover-page count is placed
+    by share_history.py's own rule, which also spots a filing already stated
+    after a split that is still a few days away.
+
+    The cover counts also show a period filed in the wrong units: McDonald's
+    has stated its average shares as "708.3", in millions, since 2023, which
+    put its free cash flow yield at 3,684,642%.
+    """
+    import share_history as _sh
+    splits = [(d, r) for d, r in ((d, _share_ratio(facts, d, r)) for d, r in splits)
+              if r != 1.0]
+    entry = (facts.get("facts", {}).get("dei") or {}).get(
+        "EntityCommonStockSharesOutstanding") or {}
+    covers: dict = {}
+    for r in (entry.get("units") or {}).get("shares") or []:
+        if r.get("end") and r.get("val"):
+            prev = covers.get(r["end"])
+            if prev is None or (r.get("filed") or "") < prev["filed"]:
+                covers[r["end"]] = {"as_of": r["end"], "reported": float(r["val"]),
+                                    "filed": r.get("filed") or ""}
+    pts = [covers[k] for k in sorted(covers)]
+    _sh._place_on_todays_basis(pts, splits)              # noqa: SLF001
+    early = {p["filed"]: p["split_factor"] for p in pts if p.get("basis_note")}
+
+    def factor(r: dict, is_cover: bool) -> float:
+        if is_cover and r.get("end") in covers:
+            return covers[r["end"]]["split_factor"]
+        filed = r.get("filed") or "9999"
+        return early.get(filed) or _sh._factor(filed, splits)    # noqa: SLF001
+
+    days = [p["as_of"] for p in pts]
+
+    def units_error(r: dict, val: float) -> float:
+        """1,000 or 1,000,000 when an average count is that far below the
+        cover counts around it, else 1. The middle one of five is used: one
+        cover can have the units wrong too (Fortinet, 2014)."""
+        if len(pts) < 3 or val <= 0 or not r.get("start"):
+            return 1.0
+        i = min(bisect.bisect_left(days, r["end"]), len(pts) - 1)
+        near = sorted(p["shares"] for p in pts[max(0, i - 2):i + 3])
+        for k in (1e3, 1e6):
+            if 0.2 <= near[len(near) // 2] / (val * k) <= 5.0:
+                return k
+        return 1.0
+
+    changed = False
+    out: dict = {}
+    for ns, tags in (facts.get("facts") or {}).items():
+        out[ns] = dict(tags)
+        for tag, ent in tags.items():
+            units = dict(ent.get("units") or {})
+            for unit, rows in units.items():
+                per_share = unit.endswith("/shares")
+                if not per_share and unit != "shares":
+                    continue
+                fixed = []
+                for r in rows:
+                    f = factor(r, ent is entry)
+                    if r.get("val") is not None:
+                        if not per_share and tag in CONCEPTS["diluted_shares"][0]:
+                            f *= units_error(r, r["val"] * f)
+                        if f != 1.0:
+                            r = {**r, "val": r["val"] / f if per_share else r["val"] * f}
+                            changed = True
+                    fixed.append(r)
+                units[unit] = fixed
+            out[ns][tag] = {**ent, "units": units}
+    return {**facts, "facts": out} if changed else facts
+
+
+def facts_today(symbol: str) -> dict | None:
+    """`company_facts` on today's shares: what every per-share figure and
+    share count set beside a price is read from. share_history.py and other
+    readers that adjust for splits themselves take `company_facts`."""
+    facts = company_facts(symbol)
+    if not facts:
+        return facts
+    sym = (symbol or "").upper().strip()
+    splits = _split_history(sym)
+    with _LOCK:
+        hit = _TODAY_MEM.get(sym)
+    if hit and hit[0] is facts and hit[1] == splits:
+        return hit[2]
+    out = on_todays_shares(facts, splits or [])
+    if splits is None:
+        out = {**out, "_splits_unknown": True}
+    with _LOCK:
+        _TODAY_MEM[sym] = (facts, splits, out)
+        while len(_TODAY_MEM) > _MEM_MAX:
+            _TODAY_MEM.pop(next(iter(_TODAY_MEM)))
     return out
 
 
@@ -1767,6 +1937,17 @@ def _days_between(a: str | None, b: str | None) -> float | None:
 
 
 def shares_outstanding(facts: dict) -> dict:
+    """The count, and a warning in its basis when no split list could be read
+    to put it on today's shares (v5.51)."""
+    out = _shares_outstanding(facts)
+    if facts.get("_splits_unknown") and out.get("value"):
+        out["basis"] += (f". The split history could not be read just now: if the stock "
+                         f"split after {out.get('filed')}, this count and earnings per "
+                         f"share are still on the old shares")
+    return out
+
+
+def _shares_outstanding(facts: dict) -> dict:
     """Shares currently outstanding, for market cap.
 
     Preferred: the cover-page count (`dei:EntityCommonStockSharesOutstanding`),
@@ -1824,7 +2005,7 @@ def shares_outstanding(facts: dict) -> dict:
 
 def fundamentals(symbol: str, as_of: str | None = None) -> dict:
     """Everything Phase 1 needs from the filings, for one ticker."""
-    facts = company_facts(symbol)
+    facts = facts_today(symbol)
     elig = eligibility(facts)
     out = {"symbol": (symbol or "").upper(), "ok": elig["ok"],
            "reason": elig["reason"], "schema": SCHEMA_VERSION,

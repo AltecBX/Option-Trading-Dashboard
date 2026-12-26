@@ -151,6 +151,23 @@ class TestSnapshot(InvestBase):
         self.assertAlmostEqual(s["fcf_yield_pct"], 4.8)
         self.assertAlmostEqual(s["net_margin_pct"], 10.0)
 
+    def test_a_split_after_the_last_report(self):
+        # v5.51: filed on 2026-02-01, ten for one on 2026-03-02, today's price
+        # on the new shares. The app showed a P/E of 2.2 and a $100 company.
+        import share_history
+        saved = share_history._SPLITS_FN
+        share_history._SPLITS_FN = lambda s: [("2026-03-02", 10.0)]
+        self.quote["price"] = 1.0
+        try:
+            s = S.snapshot(self.SYM, force=True)
+            d = S.drivers(self.SYM)
+        finally:
+            share_history._SPLITS_FN = saved
+        self.assertAlmostEqual(s["trailing_pe"], 10.0 / 0.46)
+        self.assertAlmostEqual(s["market_cap"], 1000.0)
+        self.assertAlmostEqual(s["fcf_yield_pct"], 4.8)
+        self.assertAlmostEqual(d["inputs"]["reported_eps_current"], 0.046)
+
     def test_year_over_year_uses_the_prior_twelve_months(self):
         s = S.snapshot(self.SYM, force=True)
         # 460 against 350
