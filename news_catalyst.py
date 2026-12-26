@@ -76,28 +76,67 @@ def _fresh(published: str | None, now: datetime, hours: int) -> bool:
     return (now - dt) <= timedelta(hours=hours) and dt <= now + timedelta(hours=6)
 
 
-def _about(title: str, symbol: str, name: str | None) -> bool:
-    """Is this headline about the company whose feed it arrived in? Feeds
-    carry adjacent stories constantly, so the ticker or the company's own
-    name has to be in the headline."""
-    low = title.lower()
-    if re.search(rf"\b{re.escape(symbol.lower())}\b", low):
-        return True
-    first = (name or "").replace(",", " ").split()
-    if first and len(first[0]) >= 4:
-        return first[0].lower() in low
-    return False
+# Written in capitals in any headline, so on their own they are not a ticker.
+_CAPITALS = {"AI", "IT", "TV", "PC", "EV", "DNA", "RNA", "IPO", "CEO", "ETF", "US", "USA", "UK", "EU"}
+# Too common as a first word to be a company's name without the second one.
+_COMMON_FIRST = {"american", "advanced", "applied", "bank", "best", "first", "general", "global",
+                 "international", "national", "new", "southern", "united", "us", "western"}
+_REPLACING = re.compile(r"\breplac(?:e|es|ed|ing)\b(\s+by\b)?", re.I)
 
 
-def classify_headline(title: str):
-    """(kind, why) for a headline that names a catalyst, else (None, "")."""
+def mention(title: str, symbol: str, name: str | None) -> int | None:
+    """Where this headline first names the company, None when it does not.
+    Feeds carry adjacent stories constantly, so the ticker or the company's
+    own name has to be in the headline.
+
+    Whole words only, and a ticker in its capitals (v5.51): asked in small
+    letters, "set to join S&P 500 on September 22" was about ON, and "Etsy
+    stock" about T. A one-letter ticker has to be marked as one."""
+    sym = re.escape(symbol.upper())
+    if len(symbol) == 1 or symbol.upper() in _CAPITALS:
+        ticker = rf"\$({sym})\b|[(:]\s*({sym})\)|(?<![\w&.])({sym}) (?:stock|shares)\b"
+    else:
+        ticker = rf"\b{sym}\b"
+    words = (name or "").replace(",", " ").split()
+    if words and words[0].lower() == "the":
+        words = words[1:]
+    if words and words[0].lower() in _COMMON_FIRST:
+        words = [" ".join(words[:2])]
+    found = [re.search(ticker, title)]
+    if words:
+        # A name as short as HP or GE is looked for as it is written.
+        found.append(re.search(rf"(?<!\w){re.escape(words[0])}(?!\w)", title,
+                               re.I if len(words[0]) >= 4 else 0))
+    at = [m.start() for m in found if m]
+    return min(at) if at else None
+
+
+def _index_side(title: str, at: int):
+    """INDEX ADD or INDEX DROP for the company named at `at`, or None.
+
+    One headline names both sides (v5.51): "Palantir set to join S&P 500,
+    replacing Etsy" tagged Etsy as an add. What stands after "replacing" is
+    leaving; otherwise a company gets the verb that follows it."""
+    hits = sorted([(m.start(), "INDEX DROP") for m in _INDEX_DROP.finditer(title)]
+                  + [(m.start(), "INDEX ADD") for m in _INDEX_ADD.finditer(title)])
+    if not hits:
+        return None
+    swap = _REPLACING.search(title)
+    if swap:
+        leaving = (at > swap.start()) != bool(swap.group(1))      # "replaced by" is the other way round
+        return "INDEX DROP" if leaving else "INDEX ADD"
+    return next((kind for start, kind in hits if start >= at), hits[-1][1])
+
+
+def classify_headline(title: str, at: int = 0):
+    """(kind, why) for a headline that names a catalyst, else (None, "").
+    `at` is where the headline names the company it is read for."""
     firm = _SHORT_FIRM.search(title or "")
     if firm or _SHORT_PHRASE.search(title or ""):
         return "SHORT REPORT", (firm.group(0) if firm else "short-seller report")
-    if _INDEX_DROP.search(title or ""):
-        return "INDEX DROP", "index deletion"
-    if _INDEX_ADD.search(title or ""):
-        return "INDEX ADD", "index inclusion"
+    side = _index_side(title or "", at)
+    if side:
+        return side, "index deletion" if side == "INDEX DROP" else "index inclusion"
     return None, ""
 
 
@@ -114,9 +153,10 @@ def catalyst_from_news(symbol: str, feed: dict, name: str | None = None,
         title = (item.get("title") or "").strip()
         if not title or not _fresh(item.get("published"), now, max_age_hours):
             continue
-        if not _about(title, symbol, name):
+        at = mention(title, symbol, name)
+        if at is None:
             continue
-        kind, why = classify_headline(title)
+        kind, why = classify_headline(title, at)
         if not kind:
             continue
         return {"kind": kind, "quote": title, "why": why,

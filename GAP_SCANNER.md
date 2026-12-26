@@ -161,7 +161,7 @@ decides which statistical population the day belongs to.
 | — *below here a share sale explains the morning better* — | | |
 | OFFERING · DILUTION | 424B/S-3/S-1 + cover page, 8-K item 3.02 | one read |
 | GUIDANCE CUT · GUIDANCE RAISED | 8-K text, outside quarterly releases | one read |
-| INDEX ADD · INDEX DROP | fresh headline naming S&P / Russell / Nasdaq-100 | news feed |
+| INDEX ADD · INDEX DROP | fresh headline naming S&P / Russell / Nasdaq-100; a company named after "replacing" is the drop | news feed |
 | MERGER VOTE | DEFM14A / PREM14A | free |
 | DEAL CLOSED | 8-K item 2.01 | free |
 | BUYBACK | 8-K text, new authorizations only | one read |

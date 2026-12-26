@@ -22,6 +22,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
+from news_catalyst import mention
+
 try:
     from zoneinfo import ZoneInfo
     _ET = ZoneInfo("America/New_York")
@@ -224,21 +226,18 @@ def _google_news(symbol: str, name: str | None) -> list[dict]:
     (Reuters, GlobeNewswire, Business Wire, etc.) the way Finviz does, plus a
     dedicated GlobeNewswire press-release query. Filtered to items that name
     the company/ticker (or come from a known wire) so short tickers stay clean."""
-    terms = [symbol.lower()]
-    if name:
-        first = name.replace(",", " ").split()
-        if first:
-            terms.append(first[0].lower())
+    def about(it):
+        # Whole words (v5.51): "t" is inside nearly every headline, so the
+        # feed of a one-letter ticker kept everything.
+        return mention(it["title"], symbol, name) is not None
     out = []
     # Broad ticker query.
     for it in _gnews_fetch(f'"{symbol}" stock'):
-        low = it["title"].lower()
-        if any(t in low for t in terms) or it["source"].lower() in _WIRES:
+        if about(it) or it["source"].lower() in _WIRES:
             out.append(it)
     # GlobeNewswire press releases (titles use the company name, not ticker).
     for it in _gnews_fetch(f'"{name or symbol}" site:globenewswire.com'):
-        low = it["title"].lower()
-        if any(t in low for t in terms):     # strict — drop ETF/unrelated noise
+        if about(it):     # strict — drop ETF/unrelated noise
             out.append(it)
     return out
 
