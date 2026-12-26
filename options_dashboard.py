@@ -5977,7 +5977,7 @@ except Exception as _exc:  # noqa: BLE001
 # ── Premarket Gap Fade & Rebound scanner wiring (GAP_SCANNER.md) ─────────────
 
 _GAP_ACT_CACHE: dict = {}      # symbol -> (ts, {"splits", "dividends"})
-_GAP_EARN_CACHE: dict = {}     # symbol -> (ts, set of past report dates)
+_GAP_EARN_CACHE: dict = {}     # symbol -> (good until, past report dates or None)
 
 
 def _gap_daily(symbol: str, days: int) -> dict:
@@ -6041,23 +6041,39 @@ def _gap_actions(symbol: str) -> dict:
     return out
 
 
-def _gap_earn_hist(symbol: str) -> set:
+def _gap_earn_hist(symbol: str) -> set | None:
     """Past earnings report dates (~3y), cached 12h. Powers the hard rule
-    that earnings gaps never contaminate non-earnings statistics."""
+    that earnings gaps never contaminate non-earnings statistics.
+
+    None when Yahoo did not answer and never has: not known, which is not
+    "never reported" (v5.51: one refusal was kept as that for 12 hours).
+    A refusal is asked again after 5 minutes, on the last good answer."""
     hit = _GAP_EARN_CACHE.get(symbol)
-    if hit and time.time() - hit[0] < 12 * 3600:
+    if hit and time.time() < hit[0]:
         return hit[1]
-    dates: set = set()
+    dates, ttl = (hit[1] if hit else None), 300
     try:
-        eh = load_earnings_history(symbol, weeks=160) or {}
-        dates = {str(d)[:10] for d in (eh.get("past") or [])}
-    except Exception:
-        dates = set()
-    _GAP_EARN_CACHE[symbol] = (time.time(), dates)
+        ed = _earnings_dates(symbol)
+        if ed is not None and not ed.empty:      # a throttle answers with an empty table
+            dates = {str(d)[:10] for d in load_earnings_history(symbol, weeks=160)["past"]}
+            ttl = 12 * 3600
+    except Exception:  # noqa: BLE001
+        pass
+    _GAP_EARN_CACHE[symbol] = (time.time() + ttl, dates)
     return dates
 
 
-_DEEP_EARN_CACHE: dict = {}    # symbol -> (ts, payload)
+def _gap_earn_tags(symbol: str) -> set:
+    """The report dates the gap store tags its events by. With none known,
+    the days it already has as EARNINGS: a refused call must not turn them
+    into ordinary gaps (v5.51)."""
+    dates = _gap_earn_hist(symbol)
+    if dates is None:
+        dates = {e["date"] for e in _gap.load_store(symbol)["events"] if e.get("catalyst_kind") == "EARNINGS"}
+    return dates
+
+
+_DEEP_EARN_CACHE: dict = {}    # symbol -> (good until, payload)
 
 
 def _sec_filing_dates(symbol: str) -> list:
@@ -6217,13 +6233,14 @@ def _deep_earn_hist(symbol: str) -> dict:
     silently teaches the zone that an earnings gap was ordinary.
     """
     hit = _DEEP_EARN_CACHE.get(symbol)
-    if hit and time.time() - hit[0] < 12 * 3600:
+    if hit and time.time() < hit[0]:
         return hit[1]
-    reported = sorted(_gap_earn_hist(symbol) or ())
+    known, filings = _gap_earn_hist(symbol), _sec_filing_dates(symbol)
+    reported = sorted(known or ())
     dates = set(reported)
     earliest_reported = reported[0] if reported else None
     proxy = 0
-    for f in _sec_filing_dates(symbol):
+    for f in filings:
         if earliest_reported and f >= earliest_reported:
             continue                      # the exact date is already known
         try:
@@ -6248,7 +6265,8 @@ def _deep_earn_hist(symbol: str) -> dict:
             "proxy_window_days": 7,
         },
     }
-    _DEEP_EARN_CACHE[symbol] = (time.time(), payload)
+    # Either source missing may be a refusal: asked again soon (v5.51).
+    _DEEP_EARN_CACHE[symbol] = (time.time() + (12 * 3600 if known and filings else 300), payload)
     return payload
 
 
@@ -6494,7 +6512,7 @@ def _gap_catalyst(symbol: str) -> dict:
     except Exception:
         pass
     try:
-        if _gap_earn_hist(symbol) & {today, yesterday}:
+        if (_gap_earn_hist(symbol) or set()) & {today, yesterday}:
             return {"kind": "EARNINGS", "label": "just reported"}
     except Exception:
         pass
@@ -6561,7 +6579,7 @@ try:
                            if (_WLTABLE_AVAILABLE and _wltable is not None) else {}) or {}),
         daily_fn=_gap_daily,
         actions_fn=_gap_actions,
-        earn_hist_fn=_gap_earn_hist,
+        earn_hist_fn=_gap_earn_tags,
         catalyst_fn=_gap_catalyst,
         offering_fn=_gap_offering_dates,
         filing_event_fn=_gap_filing_event_dates,
@@ -7480,6 +7498,8 @@ def _symbol_profile(symbol: str) -> dict:
         out["market_cap"] = _mc_float(info.get("marketCap"))
     except Exception:
         pass
+    if not out["company"]:
+        out["error"] = "no answer"         # not kept for 12 hours (v5.51)
     return out
 
 
@@ -7541,14 +7561,21 @@ def _symbol_listing(symbol: str) -> dict:
             out["industry"] = out["industry"] or info.get("industry")
         except Exception:
             pass
+    if not out["company"]:
+        out["error"] = "no answer"         # not kept for 12 hours (v5.51)
     return out
 
 
-@_ttl_memoize(15 * 60)
-@_ttl_memoize(30 * 60)
+@_ttl_memoize(5 * 60)      # a refused or partial answer lasts this long (v5.51)
 def _bulk_earnings_map(days: int) -> dict:
-    """symbol -> {date, timing(BMO/AMC), eps_estimate, eps_actual,
-    eps_surprise, company, market_cap} for every company reporting in the
+    """_bulk_earnings_pages' map. A refusal gives what came before it, or {}."""
+    return _bulk_earnings_pages(days)["map"]
+
+
+@_ttl_memoize(30 * 60)     # a whole one lasts this long; one with "error" is not kept
+def _bulk_earnings_pages(days: int) -> dict:
+    """{"map": symbol -> {date, timing(BMO/AMC), eps_estimate, eps_actual,
+    eps_surprise, company, market_cap}} for every company reporting in the
     next `days`, from yfinance's bulk (Reuters-sourced) earnings calendar.
     This is the AUTHORITATIVE earnings-date source — independent of the
     watchlist board scan, whose per-symbol earnings field can come back
@@ -7561,7 +7588,7 @@ def _bulk_earnings_map(days: int) -> dict:
     the whole feed. Scheduled earnings dates barely move intraday, so the
     expensive bulk fetch is now cached 30 min while the calling builder
     keeps its own 10-minute cache for the fresher enrichment layer."""
-    out = {}
+    out, err = {}, None
     try:
         cals = yf.Calendars()
         today = date.today()
@@ -7572,6 +7599,7 @@ def _bulk_earnings_map(days: int) -> dict:
                 start=str(today), end=str(end), limit=100, offset=off,
                 filter_most_active=False)
             if df is None or df.empty:
+                err = "an empty page"      # after a full one, or first: a throttle
                 break
             for sym, row in df.iterrows():
                 s = str(sym).upper().strip()
@@ -7599,8 +7627,9 @@ def _bulk_earnings_map(days: int) -> dict:
                 break
             off += 100
     except Exception as exc:  # noqa: BLE001
+        err = str(exc) or type(exc).__name__
         print(f"[earnings] bulk calendar failed: {exc}", file=sys.stderr)
-    return out
+    return {"map": out, "error": err} if err else {"map": out}
 
 
 @_ttl_memoize(10 * 60)
