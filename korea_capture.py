@@ -484,8 +484,11 @@ def record_missed_snapshot(et_date: str, reason: str) -> dict:
 # ── what actually happened, as a separate record ────────────────────────────
 
 def evaluate(et_date: str | None = None, daily_fn=None) -> dict:
-    """Score yesterday's predictions against what the market did, writing
-    the answer as NEW records that point back by snapshot_id.
+    """Score every earlier prediction that has no outcome yet against what
+    the market did, writing the answer as NEW records that point back by
+    snapshot_id. Before v5.51 only the calendar day before was scored, so
+    each Friday, and each evening the app was down, was lost for good. With
+    `et_date`, only that day.
 
     The prediction is read from the file, never recomputed. Re-running
     today's model over an old date and calling the result that morning's
@@ -496,26 +499,28 @@ def evaluate(et_date: str | None = None, daily_fn=None) -> dict:
     exists for that session. They are not reconstructed from daily bars,
     because a daily bar does not know when the high happened.
     """
-    day = et_date or (_today_et() - timedelta(days=1)).isoformat()
+    today = _today_et().isoformat()
     preds = [r for r in read_records(90, kinds=[KIND_SNAPSHOT])
-             if r.get("et_date") == day and r.get("status") == STATUS_CAPTURED
-             and r.get("symbol")]
+             if (r.get("et_date") == et_date if et_date else (r.get("et_date") or today) < today)
+             and r.get("status") == STATUS_CAPTURED and r.get("symbol")]
     done = {r.get("snapshot_id") for r in read_records(90, kinds=[KIND_OUTCOME])}
-    out = {"et_date": day, "scored": 0, "skipped": 0, "already": 0,
+    out = {"et_date": et_date, "scored": 0, "skipped": 0, "already": 0,
            "no_predictions": not preds}
+    measured: dict = {}
     for p in preds:
         sid = p.get("snapshot_id")
         if sid in done:
             out["already"] += 1
             continue
-        sym = p["symbol"]
+        sym, day = p["symbol"], p["et_date"]
         try:
-            bars = (kl.us_bars(sym) or {}).get("bars") or []
-            measures = kle.us_measures(bars, max_move_pct=kl._max_move())
+            if sym not in measured:
+                bars = (kl.us_bars(sym) or {}).get("bars") or []
+                measured[sym] = kle.us_measures(bars, max_move_pct=kl._max_move())
         except Exception:             # noqa: BLE001
             out["skipped"] += 1
             continue
-        m = measures.get(day)
+        m = measured[sym].get(day)
         if not m:
             out["skipped"] += 1
             continue
@@ -807,8 +812,8 @@ def _cycle(now_kst=None, now_et=None) -> dict:
                 acted.append("missed snapshot")
                 mark(key)
 
-        # Yesterday's predictions get their outcomes once the session is
-        # done and the daily bar has settled.
+        # Earlier predictions get their outcomes once the session is done
+        # and the daily bar has settled.
         key = f"{day_e}:evaluate"
         if key not in done and ne.time() >= dtime(16, 30):
             evaluate()
