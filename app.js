@@ -388,6 +388,9 @@ const SliderTuner = React.memo(function SliderTuner({
     className: "sb-hint"
   }, fmtHint(local)));
 });
+
+// The sidebar's quick picks until the trader saves their own set.
+const DEFAULT_PRESETS = ["AAPL", "TSLA", "NVDA", "SPY", "MSFT", "META"];
 function App() {
   // Floating-point-safe strike key. yfinance can return strikes with
   // tiny FP drift (e.g., 317.5 vs 317.4999999998), so we round to cents
@@ -856,8 +859,7 @@ function App() {
   const [tabOrder, setTabOrder] = useState(() => TABS.map(t => t.id));
   // Editable quick-access Presets (sidebar). Default to the built-in list,
   // override from server prefs so the set syncs across devices.
-  const _defaultPresets = useMemo(() => Object.keys(window.MockData && window.MockData.PRESETS || {}), []);
-  const [presets, setPresets] = useState(() => _defaultPresets);
+  const [presets, setPresets] = useState(() => DEFAULT_PRESETS);
   const [presetsEditing, setPresetsEditing] = useState(false);
   const [presetInput, setPresetInput] = useState("");
   useEffect(() => {
@@ -2216,14 +2218,18 @@ function App() {
   // Position tracker — separate storage key so it doesn't conflict with
   // the rest of the user's settings if the schema changes later.
   const POSITIONS_KEY = "weeklyOptionsTimer.positions.v1";
+  // v5.51: one shape, whichever screen saved it (journal.js, "Tracked
+  // positions"). `tracked` is every entry that could be read; the rest are
+  // only listed, with a Delete button, in the Open positions card.
   const [positions, setPositions] = useState(() => {
     try {
-      const raw = localStorage.getItem(POSITIONS_KEY);
-      return raw ? JSON.parse(raw) : [];
+      return window.JournalUtil.readPositions(localStorage.getItem(POSITIONS_KEY));
     } catch {
       return [];
     }
   });
+  const tracked = useMemo(() => positions.filter(p => !p.bad), [positions]);
+  const singles = useMemo(() => tracked.filter(p => p.type), [tracked]);
   useEffect(() => {
     try {
       localStorage.setItem(POSITIONS_KEY, JSON.stringify(positions));
@@ -2232,8 +2238,8 @@ function App() {
   // Mirror positions into ref so the live-quote effect (which runs before
   // positions is declared in source order) can read them inside its tick.
   useEffect(() => {
-    positionsRef.current = positions;
-  }, [positions]);
+    positionsRef.current = tracked;
+  }, [tracked]);
 
   // Re-enabled in v109. PositionsCard owns these; lifted to App so
   // they survive component remounts (e.g. CardErrorBoundary recovery).
@@ -2481,7 +2487,6 @@ function App() {
       }
       const msg = err?.error || err?.message || "Fetch failed";
       const offline = /Failed to fetch|NetworkError|TypeError/.test(msg);
-      const havePreset = !!window.MockData?.PRESETS?.[ticker];
       // Schwab asks us to slow down when symbols are switched quickly.
       // That is a temporary "not now", not a fact about the symbol, and
       // it clears on its own — so wait it out rather than making the
@@ -2496,13 +2501,11 @@ function App() {
         setLoading(false);
         return;
       }
-      if (offline && havePreset) {
-        setLoadError(null);
-      } else {
-        setLoadError(offline ? "Live API offline. Start with: python3 options_dashboard.py --serve" : throttled ? THROTTLE_GAVE_UP : msg);
-        // Still log full error so it shows up in DevTools.
-        console.warn("ticker fetch failed:", err);
-      }
+      // Said for every symbol (v5.51). For six of them this used to be
+      // swallowed, and made-up prices stood in for the answer.
+      setLoadError(offline ? "The dashboard's server did not answer. Check the connection." : throttled ? THROTTLE_GAVE_UP : msg);
+      // Still log full error so it shows up in DevTools.
+      console.warn("ticker fetch failed:", err);
       setLoading(false);
     });
     return () => {
@@ -2844,7 +2847,7 @@ function App() {
   }, []);
 
   // Debounced ticker autocomplete. Calls the local /api/search proxy that
-  // the Python server exposes. Falls back to the existing PRESETS list when
+  // the Python server exposes. Falls back to DEFAULT_PRESETS when
   // the proxy is offline.
   useEffect(() => {
     const q = (tickerInput || "").trim();
@@ -2860,11 +2863,11 @@ function App() {
         setSearchActive(-1);
       }).catch(() => {
         if (cancelled) return;
-        // Offline fallback: filter the mock preset list by prefix match.
-        const presets = Object.keys(window.MockData?.PRESETS || {});
-        const matches = presets.filter(t => t.startsWith(q.toUpperCase())).map(sym => ({
+        // Offline fallback: prefix-match the default list and whatever has loaded.
+        const loaded = window.MockData?.PRESETS || {};
+        const matches = [...new Set([...DEFAULT_PRESETS, ...Object.keys(loaded)])].filter(t => t.startsWith(q.toUpperCase())).map(sym => ({
           symbol: sym,
-          name: window.MockData.PRESETS[sym].name || sym,
+          name: loaded[sym]?.name || sym,
           type: "EQUITY",
           exchange: ""
         }));
@@ -2879,15 +2882,16 @@ function App() {
 
   // Compute data
   //
-  // `PRESETS[ticker]` exists once EITHER the live payload has landed
-  // (bootstrapLive writes the symbol in) or the symbol is one of the six
-  // demo presets data.js ships with. Until then there is nothing to draw.
+  // `PRESETS[ticker]` exists once the live payload has landed (bootstrapLive
+  // writes the symbol in). Until then there is nothing to draw.
   //
   // This used to answer "nothing yet" by building the frame out of
   // `Object.keys(PRESETS)[0]` — which is AAPL. So every cold load of a
   // symbol outside those six painted Apple's company name, Apple's $234.18
   // and an option chain struck around Apple's price, under the ticker you
   // actually asked for. The review caught it on AEHR; it was every symbol.
+  // The six themselves went in v5.51: they kept painting their own made-up
+  // price ("$234.18 live") whenever the load failed.
   //
   // A placeholder now carries the SHAPE and none of the content: no rows, no
   // bars, no chain, no name, no price. Everything downstream that shows a
@@ -3182,7 +3186,7 @@ function App() {
   // (under POSITIONS_KEY) so we just hook into it here.
   const openCurrentAsPosition = (entryTicker, entryPrice, entryExpDate, contracts) => {
     if (!customLegs.length) return;
-    const pos = {
+    const pos = window.JournalUtil.readPosition({
       id: `pos_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       ticker: entryTicker,
       legs: customLegs.map(l => ({
@@ -3194,7 +3198,7 @@ function App() {
       contracts: contracts || 1,
       status: "open",
       notes: ""
-    };
+    });
     setPositions(prev => [pos, ...prev]);
   };
   const closePosition = (id, exitPrice) => {
@@ -4434,7 +4438,7 @@ function App() {
       const refrLeft = sw.refresh_remaining_days;
       return /*#__PURE__*/React.createElement("div", {
         className: `src-badge src-badge-schwab${sw.needs_refresh_soon ? " src-badge-warn" : ""}`,
-        title: `Schwab live · access token ${accLeft}m left · refresh ${refrLeft}d left`
+        title: `Schwab live · access token ${accLeft}m left · sign-in ${refrLeft == null ? "days left unknown until the next one" : `${refrLeft}d left`}`
       }, /*#__PURE__*/React.createElement("span", {
         className: "src-dot"
       }), " Schwab live");
@@ -5454,14 +5458,14 @@ function App() {
   }, "Expected moves can be much larger than historical medians. Consider trimming size or skipping the trade."))), (() => {
     const O = window.OptionStrats;
     if (!O) return null;
-    const open = positions.filter(p => p.status === "open");
+    const open = tracked.filter(p => p.status === "open");
     if (!open.length) return null;
     // Only positions on the active ticker can be evaluated against
     // currentPrice. For others we don't know if they're at risk.
     const evaluated = open.filter(p => p.ticker === ticker && currentPrice).map(p => {
       let worst = null; // {leg, distance, tier}
-      for (const leg of p.legs) {
-        if (leg.qty >= 0) continue; // long legs don't get assigned
+      for (const leg of window.JournalUtil.positionLegs(p)) {
+        if (leg.qty >= 0 || leg.type === "stock") continue; // only a sold option is assigned
         const itm = leg.type === "call" && currentPrice > leg.strike || leg.type === "put" && currentPrice < leg.strike;
         const distPct = Math.abs(currentPrice - leg.strike) / leg.strike;
         let tier = null;
@@ -5644,14 +5648,16 @@ function App() {
     id: "jump-roll",
     className: "jump-anchor",
     "aria-hidden": "true"
-  }), /*#__PURE__*/React.createElement(RollManagerCard, {
+  }), /*#__PURE__*/React.createElement(CardErrorBoundary, {
+    label: "Roll Manager"
+  }, /*#__PURE__*/React.createElement(RollManagerCard, {
     ticker: ticker,
-    positions: positions,
+    positions: tracked,
     currentPrice: currentPrice,
     livePrice: getLivePrice(ticker) ?? currentPrice,
     apiFetch: apiFetch,
     uwHealth: uwHealth
-  }), /*#__PURE__*/React.createElement("div", {
+  })), /*#__PURE__*/React.createElement("div", {
     id: "jump-chart",
     className: "jump-anchor",
     "aria-hidden": "true"
@@ -6636,8 +6642,10 @@ function App() {
     id: "jump-positions",
     className: "jump-anchor",
     "aria-hidden": "true"
-  }), /*#__PURE__*/React.createElement(PositionsCard, {
-    positions: positions,
+  }), /*#__PURE__*/React.createElement(CardErrorBoundary, {
+    label: "My positions"
+  }, /*#__PURE__*/React.createElement(PositionsCard, {
+    positions: singles,
     setPositions: setPositions,
     showAdd: showAddPosition,
     setShowAdd: setShowAddPosition,
@@ -6656,7 +6664,7 @@ function App() {
     Term: Term,
     fmt$: fmt$,
     apiFetch: apiFetch
-  }), /*#__PURE__*/React.createElement("div", {
+  })), /*#__PURE__*/React.createElement("div", {
     id: "jump-winrate",
     className: "jump-anchor",
     "aria-hidden": "true"
@@ -6666,7 +6674,7 @@ function App() {
     apiFetch: apiFetch
   }), /*#__PURE__*/React.createElement(BrokerImportCard, {
     apiFetch: apiFetch,
-    positions: positions,
+    positions: tracked,
     setPositions: setPositions
   })), /*#__PURE__*/React.createElement(TabPanel, {
     tab: "flow",
@@ -7837,7 +7845,7 @@ function App() {
     apiFetch: apiFetch,
     ticker: ticker,
     currentPrice: getLivePrice(ticker) ?? currentPrice,
-    positions: positions
+    positions: tracked
   }))), /*#__PURE__*/React.createElement(TabPanel, {
     tab: "friday",
     active: activeTab
@@ -10386,9 +10394,11 @@ function App() {
     label: "Open positions"
   }, (() => {
     const O = window.OptionStrats;
-    const open = positions.filter(p => p.status === "open");
-    const closed = positions.filter(p => p.status === "closed");
-    if (positions.length === 0) {
+    const built = tracked.filter(p => !p.type);
+    const open = built.filter(p => p.status === "open");
+    const closed = built.filter(p => p.status === "closed");
+    const unreadable = positions.filter(p => p.bad);
+    if (built.length + unreadable.length === 0) {
       return /*#__PURE__*/React.createElement("div", {
         className: "card",
         style: {
@@ -10456,10 +10466,10 @@ function App() {
         className: "pos-ticker"
       }, p.ticker), /*#__PURE__*/React.createElement("span", {
         className: "pos-meta"
-      }, "Opened ", new Date(p.openedAt).toLocaleDateString("en-US", {
+      }, "Opened ", p.openedAt ? new Date(p.openedAt).toLocaleDateString("en-US", {
         month: "short",
         day: "numeric"
-      }), p.contracts > 1 ? ` · ×${p.contracts}` : ""), dte != null && p.status === "open" && /*#__PURE__*/React.createElement("span", {
+      }) : "—", p.contracts > 1 ? ` · ×${p.contracts}` : ""), dte != null && p.status === "open" && /*#__PURE__*/React.createElement("span", {
         className: `pos-dte ${dte <= 7 ? "urgent" : dte <= 14 ? "close" : ""}`
       }, dte, "d to exp"), assignFlag && /*#__PURE__*/React.createElement("span", {
         className: "pos-flag-assign"
@@ -10557,7 +10567,23 @@ function App() {
       className: "card-sub"
     }, "Live P/L shown when the active ticker matches.")), open.length > 0 && /*#__PURE__*/React.createElement("div", {
       className: "pos-list"
-    }, open.map(renderRow)), closed.length > 0 && /*#__PURE__*/React.createElement("details", {
+    }, open.map(renderRow)), unreadable.map(p => /*#__PURE__*/React.createElement("div", {
+      key: p.id,
+      className: "pos-row"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "pos-row-head"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "pos-ticker"
+    }, typeof p.ticker === "string" ? p.ticker : "?"), /*#__PURE__*/React.createElement("span", {
+      className: "pos-meta",
+      title: "A price, a quantity, a strike or the symbol is missing or is not a number, so this entry is left out of every total, warning and roll suggestion."
+    }, "This saved position can't be read, so it is not counted anywhere."), /*#__PURE__*/React.createElement("button", {
+      className: "pos-btn pos-btn-del",
+      onClick: () => {
+        if (window.confirm("Delete this position permanently?")) deletePosition(p.id);
+      },
+      title: "Delete from history"
+    }, "Delete")))), closed.length > 0 && /*#__PURE__*/React.createElement("details", {
       className: "pos-closed-block"
     }, /*#__PURE__*/React.createElement("summary", null, "Closed positions (", closed.length, ")"), /*#__PURE__*/React.createElement("div", {
       className: "pos-list"
@@ -11051,7 +11077,7 @@ function App() {
       // is +1 for long, -1 for short.
       const midOfCell = q => {
         if (!q) return 0;
-        if (q.bid > 0 && q.ask > 0) return (q.bid + q.ask) / 2;
+        if (q.ask > 0) return ((q.bid || 0) + q.ask) / 2; // no bid: half the ask (v5.51)
         return q.last || q.bid || q.ask || 0;
       };
       const addLeg = (side, dir) => {

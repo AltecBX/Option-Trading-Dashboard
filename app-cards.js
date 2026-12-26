@@ -8049,7 +8049,8 @@ function LevelRepriceCard({
     }, 20000);
   };
   const leg = React.useMemo(() => legs.find(l => l.strike === Number(strike)) || null, [legs, strike]);
-  const legMid = leg ? leg.bid > 0 && leg.ask > 0 ? (leg.bid + leg.ask) / 2 : leg.last || 0 : 0;
+  // No bid under a live ask is half the ask, never the last trade (v5.51).
+  const legMid = leg ? leg.ask > 0 ? ((leg.bid || 0) + leg.ask) / 2 : leg.last || 0 : 0;
 
   // Days to exp derived from the SELECTED expiration, not a manual field.
   const selExpMeta = expList.find(e => e.date === selExp);
@@ -9170,7 +9171,8 @@ function BrokerImportCard({
   };
   const importPosition = bp => {
     const id = "schwab_" + (bp.schwab_id || Date.now().toString(36));
-    const local = {
+    // Schwab counts contracts; readPosition stores shares (v5.51).
+    const local = window.JournalUtil.readPosition({
       id,
       ticker: bp.ticker,
       type: bp.type,
@@ -9187,7 +9189,7 @@ function BrokerImportCard({
       source: "schwab",
       schwab_id: bp.schwab_id,
       notes: "Imported from Schwab"
-    };
+    });
     setPositions(prev => {
       // Defensive: skip if already in the list (race condition on
       // double-click).
@@ -10441,12 +10443,20 @@ function RollManagerCard({
     };
   }, [ticker, uwHealth?.connected]);
 
-  // Active short calls on the displayed ticker
-  const shortCalls = (positions || []).filter(p => p.status === "open" && p.ticker === ticker).flatMap(p => (p.legs || []).filter(l => l.type === "call" && l.qty < 0).map(l => ({
+  // Active short calls on the displayed ticker, from every screen that saves
+  // one (v5.51). Quantities are in shares, so dollars are price times shares.
+  const shortCalls = (positions || []).filter(p => p.status === "open" && p.ticker === ticker).flatMap(p => window.JournalUtil.positionLegs(p).filter(l => l.type === "call" && l.qty < 0 && l.expiration).map(l => ({
     ...l,
     positionId: p.id,
-    entryDate: p.entryDate || p.openedAt || null
+    shares: -l.qty
   })));
+  // "+$12", "−$12"
+  const money = v => `${v < 0 ? "−" : "+"}$${Math.abs(v).toFixed(0)}`;
+  const addDays = (iso, n) => {
+    const d = new Date(iso + "T12:00:00");
+    d.setDate(d.getDate() + n);
+    return d.toISOString().slice(0, 10);
+  };
 
   // Fetch current quote for each short call + roll candidates.
   useEffect(() => {
@@ -10455,41 +10465,24 @@ function RollManagerCard({
     (async () => {
       setLoading(true);
       const next = {};
+      // v5.51: the body is read now. This used to look for `found` on the
+      // Response itself, so no quote ever arrived.
+      const quote = async (exp, strike) => {
+        const k = `${exp}|${strike}`;
+        if (next[k] || cancelled) return;
+        try {
+          const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${exp}&strike=${strike}&type=call`);
+          const q = r.ok ? await r.json() : null;
+          if (q && q.found && q.mid > 0) next[k] = q;
+        } catch {}
+      };
       for (const sc of shortCalls) {
         // Current short call value
-        const k = `${sc.expiration}|${sc.strike}`;
-        try {
-          const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${sc.expiration}&strike=${sc.strike}&type=call`);
-          if (r?.found) next[k] = r;
-        } catch {}
-        // Roll candidates: compute next-week date and fetch a few strikes
-        const nextWeek = (() => {
-          const d = new Date(sc.expiration + "T12:00:00");
-          d.setDate(d.getDate() + 7);
-          return d.toISOString().slice(0, 10);
-        })();
+        await quote(sc.expiration, sc.strike);
         // Same strike +1wk, $5 higher +1wk, $10 higher +1wk
-        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) {
-          const k2 = `${nextWeek}|${sk}`;
-          if (next[k2]) continue;
-          try {
-            const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${nextWeek}&strike=${sk}&type=call`);
-            if (r?.found) next[k2] = r;
-          } catch {}
-        }
+        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) await quote(addDays(sc.expiration, 7), sk);
         // v1.16: 4-week roll-out at same strike for the P/L modeling card.
-        const fourWeek = (() => {
-          const d = new Date(sc.expiration + "T12:00:00");
-          d.setDate(d.getDate() + 28);
-          return d.toISOString().slice(0, 10);
-        })();
-        const k4 = `${fourWeek}|${sc.strike}`;
-        if (!next[k4]) {
-          try {
-            const r = await apiFetch(`/api/option_quote?symbol=${encodeURIComponent(ticker)}&exp=${fourWeek}&strike=${sc.strike}&type=call`);
-            if (r?.found) next[k4] = r;
-          } catch {}
-        }
+        await quote(addDays(sc.expiration, 28), sc.strike);
       }
       if (!cancelled) {
         setQuotes(next);
@@ -10551,8 +10544,8 @@ function RollManagerCard({
     const k = `${sc.expiration}|${sc.strike}`;
     const q = quotes[k];
     const currentMid = q?.mid ?? null;
-    const entryCredit = sc.premium || 0;
-    const currentPL = currentMid != null ? (entryCredit - currentMid) * Math.abs(sc.qty) * 100 : null;
+    const entryCredit = sc.premium; // null when none was saved
+    const currentPL = currentMid != null && entryCredit != null ? (entryCredit - currentMid) * sc.shares : null;
     const intrinsic = live > sc.strike ? Math.max(0, live - sc.strike) : 0;
     const extrinsic = currentMid != null ? Math.max(0, currentMid - intrinsic) : null;
     const dte = (() => {
@@ -10566,11 +10559,7 @@ function RollManagerCard({
     const itm = live > sc.strike;
 
     // Roll choices
-    const nextWeek = (() => {
-      const d = new Date(sc.expiration + "T12:00:00");
-      d.setDate(d.getDate() + 7);
-      return d.toISOString().slice(0, 10);
-    })();
+    const nextWeek = addDays(sc.expiration, 7);
     const nextWeekLabel = (() => {
       try {
         const d = new Date(nextWeek + "T12:00:00");
@@ -10601,14 +10590,14 @@ function RollManagerCard({
         label,
         strike,
         exp: nextWeekLabel,
-        netCredit: netCredit * Math.abs(sc.qty) * 100,
+        netCredit: netCredit * sc.shares,
         netCreditPerShare: netCredit,
         newDelta: r.delta,
         available: true
       };
     };
     const choices = [buildChoice("Same strike", sc.strike), buildChoice("+$5 strike", sc.strike + 5), buildChoice("+$10 strike", sc.strike + 10)];
-    const buyback = currentMid != null ? -currentMid * Math.abs(sc.qty) * 100 : null;
+    const buyback = currentMid != null ? -currentMid * sc.shares : null;
     return /*#__PURE__*/React.createElement("div", {
       className: "roll-item",
       key: `${sc.positionId}-${i}`
@@ -10618,7 +10607,7 @@ function RollManagerCard({
       className: "roll-strike"
     }, /*#__PURE__*/React.createElement("span", {
       className: "roll-qty"
-    }, Math.abs(sc.qty), "x"), /*#__PURE__*/React.createElement("span", {
+    }, sc.shares / 100, "x"), /*#__PURE__*/React.createElement("span", {
       className: itm ? "roll-strike-itm" : ""
     }, "$", sc.strike.toFixed(2), " call"), /*#__PURE__*/React.createElement("span", {
       className: "muted"
@@ -10630,11 +10619,11 @@ function RollManagerCard({
       className: "roll-pl"
     }, currentPL != null && /*#__PURE__*/React.createElement("span", {
       className: currentPL >= 0 ? "up" : "down"
-    }, currentPL >= 0 ? "+" : "", "$", currentPL.toFixed(0)))), /*#__PURE__*/React.createElement("div", {
+    }, money(currentPL)))), /*#__PURE__*/React.createElement("div", {
       className: "roll-stats"
     }, /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
       className: "muted"
-    }, "Entry"), " ", /*#__PURE__*/React.createElement("b", null, "$", entryCredit.toFixed(2))), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
+    }, "Entry"), " ", /*#__PURE__*/React.createElement("b", null, entryCredit != null ? "$" + entryCredit.toFixed(2) : "—")), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
       className: "muted"
     }, "Now"), " ", /*#__PURE__*/React.createElement("b", null, currentMid != null ? "$" + currentMid.toFixed(2) : "—")), /*#__PURE__*/React.createElement("span", null, /*#__PURE__*/React.createElement("span", {
       className: "muted"
@@ -10653,7 +10642,7 @@ function RollManagerCard({
       className: "roll-choice-strike"
     }, "$", c.strike.toFixed(2)), c.available ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
       className: `roll-choice-credit ${c.netCredit >= 0 ? "up" : "down"}`
-    }, c.netCredit >= 0 ? "+" : "", "$", c.netCredit.toFixed(0)), /*#__PURE__*/React.createElement("div", {
+    }, money(c.netCredit)), /*#__PURE__*/React.createElement("div", {
       className: "muted",
       style: {
         fontSize: 10.5
@@ -10670,23 +10659,19 @@ function RollManagerCard({
     }, "Buy back \xB7 close"), /*#__PURE__*/React.createElement("div", {
       className: "roll-choice-strike"
     }, "\u2014"), buyback != null ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
-      className: `roll-choice-credit ${buyback >= 0 ? "up" : "down"}`
-    }, buyback >= 0 ? "+" : "", "$", buyback.toFixed(0)), /*#__PURE__*/React.createElement("div", {
+      className: "roll-choice-credit down"
+    }, money(buyback)), /*#__PURE__*/React.createElement("div", {
       className: "muted",
       style: {
         fontSize: 10.5
       }
-    }, "realize P/L")) : /*#__PURE__*/React.createElement("div", {
+    }, "cost to close")) : /*#__PURE__*/React.createElement("div", {
       className: "muted",
       style: {
         fontSize: 11
       }
     }, "\u2014"))), (() => {
-      const fourWeek = (() => {
-        const d = new Date(sc.expiration + "T12:00:00");
-        d.setDate(d.getDate() + 28);
-        return d.toISOString().slice(0, 10);
-      })();
+      const fourWeek = addDays(sc.expiration, 28);
       const fourWeekLabel = (() => {
         try {
           const d = new Date(fourWeek + "T12:00:00");
@@ -10700,11 +10685,10 @@ function RollManagerCard({
       })();
       const fwQuote = quotes[`${fourWeek}|${sc.strike}`];
       const oneWeekRoll = choices[0]; // same strike +1wk
-      const qtyAbs = Math.abs(sc.qty);
       // Scenario 1: roll out 1 week same strike
       const sc1 = oneWeekRoll.available ? {
         label: "Roll +1 week",
-        detail: `Roll same strike to ${oneWeekRoll.exp}. Buy back current, sell new. Net ${oneWeekRoll.netCredit >= 0 ? "credit" : "debit"} ${oneWeekRoll.netCredit >= 0 ? "+" : ""}$${oneWeekRoll.netCredit.toFixed(0)}.`,
+        detail: `Roll same strike to ${oneWeekRoll.exp}. Buy back current, sell new. Net ${oneWeekRoll.netCredit >= 0 ? "credit" : "debit"} ${money(oneWeekRoll.netCredit)}.`,
         pnl: oneWeekRoll.netCredit,
         positive: oneWeekRoll.netCredit >= 0,
         available: true,
@@ -10717,10 +10701,10 @@ function RollManagerCard({
       // Scenario 2: roll out 4 weeks same strike
       const sc2 = fwQuote && currentMid != null ? (() => {
         const netCreditPerShare = fwQuote.mid - currentMid;
-        const netCredit = netCreditPerShare * qtyAbs * 100;
+        const netCredit = netCreditPerShare * sc.shares;
         return {
           label: "Roll +4 weeks",
-          detail: `Roll same strike to ${fourWeekLabel}. Net ${netCredit >= 0 ? "credit" : "debit"} ${netCredit >= 0 ? "+" : ""}$${netCredit.toFixed(0)}. New delta ${fwQuote.delta != null ? fwQuote.delta.toFixed(2) : "—"}.`,
+          detail: `Roll same strike to ${fourWeekLabel}. Net ${netCredit >= 0 ? "credit" : "debit"} ${money(netCredit)}. New delta ${fwQuote.delta != null ? fwQuote.delta.toFixed(2) : "—"}.`,
           pnl: netCredit,
           positive: netCredit >= 0,
           available: true,
@@ -10732,19 +10716,18 @@ function RollManagerCard({
         available: false
       };
       // Scenario 3: accept assignment at expiration
-      // Per-share P/L if assigned: (strike - current price) * 100 + (entry credit) * 100
-      // For a covered call, assignment means selling 100 shares at strike. The
-      // "P/L" here is on the option itself (entry credit kept since you're called away),
-      // ignoring stock cost basis since the user controls that elsewhere.
-      const assignmentPL = (entryCredit + Math.max(0, sc.strike - live)) * qtyAbs * 100;
-      // Wait: for a SHORT call, if the stock is at $X above strike at expiry,
+      // For a SHORT call, if the stock is at $X above strike at expiry,
       // you are called away at strike. You keep the entire entry credit. The
       // "lost upside" is (current price - strike) per share, but that is
       // your stock leg, not the option. The OPTION P/L on the short is
       // simply +entry_credit (you sold for entryCredit, expires worthless to you).
-      const optionAssignmentPL = entryCredit * qtyAbs * 100;
-      const lostUpside = itm ? (live - sc.strike) * qtyAbs * 100 : 0;
-      const sc3 = {
+      const optionAssignmentPL = (entryCredit || 0) * sc.shares;
+      const lostUpside = itm ? (live - sc.strike) * sc.shares : 0;
+      const sc3 = entryCredit == null ? {
+        label: "Accept assignment",
+        detail: "No entry price saved",
+        available: false
+      } : {
         label: "Accept assignment",
         detail: itm ? `Stock called away at $${sc.strike.toFixed(2)} on ${sc.expiration}. Option P/L: +$${optionAssignmentPL.toFixed(0)} (full credit kept). Lost upside on shares: $${lostUpside.toFixed(0)} vs current price.` : `Currently OTM. If price stays below $${sc.strike.toFixed(2)} at expiration, the option expires worthless and you keep the full $${optionAssignmentPL.toFixed(0)} credit.`,
         pnl: optionAssignmentPL,
@@ -10752,14 +10735,15 @@ function RollManagerCard({
         available: true,
         reasoning: itm ? "Acceptable if you wanted to exit the stock at this price anyway. Otherwise the lost upside cost may make rolling more attractive." : "Often the best outcome for OTM short calls. No additional action required."
       };
-      // Scenario 4: close at current debit (buyback realized P/L)
-      const sc4 = currentMid != null ? {
+      // Scenario 4: close at the current mid. The P/L is what came in
+      // at entry less what it costs now, not the cost by itself.
+      const sc4 = currentPL != null ? {
         label: "Close now",
-        detail: `Buy back at $${currentMid.toFixed(2)} mid. Realized P/L $${buyback >= 0 ? "+" : ""}${buyback.toFixed(0)}.`,
-        pnl: buyback,
-        positive: buyback >= 0,
+        detail: `Buy back at $${currentMid.toFixed(2)} mid. Realized P/L ${money(currentPL)}.`,
+        pnl: currentPL,
+        positive: currentPL >= 0,
         available: true,
-        reasoning: buyback >= 0 ? "Locks in profit. Frees the short for a fresh setup at a different strike or expiration." : "Locks in a loss. Only worth it when the trade thesis has clearly broken and rolling would compound the risk."
+        reasoning: currentPL >= 0 ? "Locks in profit. Frees the short for a fresh setup at a different strike or expiration." : "Locks in a loss. Only worth it when the trade thesis has clearly broken and rolling would compound the risk."
       } : {
         label: "Close now",
         detail: "Quote unavailable",
@@ -10773,7 +10757,7 @@ function RollManagerCard({
         className: "roll-pl-head"
       }, /*#__PURE__*/React.createElement("span", {
         className: "roll-pl-kicker"
-      }, "Decision support \xB7 per contract option P/L")), /*#__PURE__*/React.createElement("div", {
+      }, "Decision support \xB7 option P/L, all ", sc.shares / 100, " contract", sc.shares === 100 ? "" : "s")), /*#__PURE__*/React.createElement("div", {
         className: "roll-pl-grid"
       }, scenarios.map((s, idx) => /*#__PURE__*/React.createElement("div", {
         key: idx,
@@ -10783,7 +10767,7 @@ function RollManagerCard({
         className: "roll-pl-label"
       }, s.label), s.available ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
         className: `roll-pl-pnl ${s.positive ? "up" : "down"}`
-      }, s.pnl >= 0 ? "+" : "", "$", s.pnl.toFixed(0)), /*#__PURE__*/React.createElement("div", {
+      }, money(s.pnl)), /*#__PURE__*/React.createElement("div", {
         className: "roll-pl-detail"
       }, s.detail)) : /*#__PURE__*/React.createElement("div", {
         className: "muted",
@@ -13310,12 +13294,14 @@ function PositionsCard({
   // pnlPct, dte, status }. Status is "live" if we can value via chain,
   // "estimate" if we used Black-Scholes, "stale" if we have no data.
   function valuate(p) {
+    // A P/L needs both ends (v5.51): with either price missing it is null.
     if (p.closed) {
-      const pnl = p.qty * ((p.closedPremium ?? 0) - (p.entryPremium ?? 0));
+      const known = p.closedPremium != null && p.entryPremium != null;
+      const pnl = known ? p.qty * (p.closedPremium - p.entryPremium) : null;
       return {
         currentPremium: p.closedPremium,
         pnl,
-        pnlPct: pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100,
+        pnlPct: known ? pnl / Math.max(0.01, Math.abs(p.qty * p.entryPremium)) * 100 : null,
         dte: 0,
         status: "closed"
       };
@@ -13340,7 +13326,8 @@ function PositionsCard({
       const map = p.type === "call" ? callMap : putMap;
       const row = map[skey(p.strike)];
       if (expMatches && row) {
-        const mid = row.bid > 0 ? (row.bid + row.ask) / 2 : row.last || row.ask || 0;
+        // No bid under a live ask is half the ask, never the last trade (v5.51).
+        const mid = row.ask > 0 ? ((row.bid || 0) + row.ask) / 2 : row.bid || row.last || 0;
         currentPremium = mid;
         status = "live";
       } else if (bsPrice && p.iv && dte > 0) {
@@ -13349,11 +13336,11 @@ function PositionsCard({
         status = "estimate";
       }
     }
-    let pnl = 0,
-      pnlPct = 0;
-    if (currentPremium != null) {
-      pnl = p.qty * (currentPremium - (p.entryPremium ?? 0));
-      const cost = Math.abs(p.qty * (p.entryPremium ?? 0));
+    let pnl = null,
+      pnlPct = null;
+    if (currentPremium != null && p.entryPremium != null) {
+      pnl = p.qty * (currentPremium - p.entryPremium);
+      const cost = Math.abs(p.qty * p.entryPremium);
       pnlPct = cost > 0 ? pnl / cost * 100 : 0;
     }
     // Pull live delta from chain row when available — used for roll
@@ -13434,19 +13421,19 @@ function PositionsCard({
   const aggPnl = visible.reduce((acc, p) => {
     if (p.closed) return acc;
     const v = valuate(p);
-    if (v.status === "live" || v.status === "estimate") acc.total += v.pnl;
+    if (v.pnl != null) acc.total += v.pnl;
     return acc;
   }, {
     total: 0
   });
   function addPosition(p) {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    setPositions(list => [...list, {
+    setPositions(list => [...list, window.JournalUtil.readPosition({
       ...p,
       id,
       closed: false,
       entryDate: p.entryDate || new Date().toISOString().slice(0, 10)
-    }]);
+    })]);
     setShowAdd(false);
   }
   function deletePosition(id) {
@@ -13467,6 +13454,7 @@ function PositionsCard({
     setPositions(list => list.map(x => x.id === p.id ? {
       ...x,
       closed: true,
+      status: "closed",
       closedPremium,
       closedDate: new Date().toISOString().slice(0, 10)
     } : x));
@@ -13551,7 +13539,7 @@ function PositionsCard({
       className: "pos-qty"
     }, Math.abs(p.qty / (p.type === "stock" ? 1 : 100)), "\xD7 ", p.type === "stock" ? "shares" : "ctr")), /*#__PURE__*/React.createElement("div", {
       className: "pos-line2"
-    }, /*#__PURE__*/React.createElement("span", null, "Entry ", /*#__PURE__*/React.createElement("b", null, "$", (p.entryPremium ?? 0).toFixed(2))), v.currentPremium != null && /*#__PURE__*/React.createElement("span", null, "Now ", /*#__PURE__*/React.createElement("b", null, "$", v.currentPremium.toFixed(2))), v.currentDelta != null && /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("span", null, "Entry ", /*#__PURE__*/React.createElement("b", null, p.entryPremium != null ? `$${p.entryPremium.toFixed(2)}` : "—")), v.currentPremium != null && /*#__PURE__*/React.createElement("span", null, "Now ", /*#__PURE__*/React.createElement("b", null, "$", v.currentPremium.toFixed(2))), v.currentDelta != null && /*#__PURE__*/React.createElement("span", {
       title: "Live |delta| of the position. For short OTM options 0.20-0.30 is the entry zone; > 0.40 with low DTE is a roll trigger."
     }, "|\u0394| ", /*#__PURE__*/React.createElement("b", null, Math.abs(v.currentDelta).toFixed(2))), /*#__PURE__*/React.createElement("span", {
       className: "pos-status"
@@ -13560,7 +13548,7 @@ function PositionsCard({
       title: "Position is approaching in-the-money near expiration. Common short-options heuristic: roll out (and possibly down for puts, up for calls) when DTE < 7 and |\u0394| > 0.40 to defer assignment and collect more premium."
     }, "\u26A0 ", v.rollFlag)), /*#__PURE__*/React.createElement("div", {
       className: "pos-row-pnl"
-    }, v.currentPremium != null ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    }, v.pnl != null ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
       className: `pos-pnl ${v.pnl >= 0 ? "up" : "down"}`
     }, v.pnl >= 0 ? "+" : "", "$", v.pnl.toFixed(2)), /*#__PURE__*/React.createElement("div", {
       className: `pos-pnl-pct ${v.pnl >= 0 ? "up" : "down"}`
@@ -13594,7 +13582,7 @@ function AddPositionForm({
     side: "short",
     // long | short
     qty: 1,
-    // number of contracts (or 100-share blocks for stock)
+    // number of contracts (or shares of stock)
     strike: "",
     entryPremium: "",
     expiration: activeExpDate.toISOString().slice(0, 10),
@@ -13683,7 +13671,7 @@ function AddPositionForm({
     value: "short"
   }, "Short / Sold"), /*#__PURE__*/React.createElement("option", {
     value: "long"
-  }, "Long / Bought"))), /*#__PURE__*/React.createElement("label", null, /*#__PURE__*/React.createElement("span", null, "Qty (", form.type === "stock" ? "shares × 100" : "contracts", ")"), /*#__PURE__*/React.createElement("input", {
+  }, "Long / Bought"))), /*#__PURE__*/React.createElement("label", null, /*#__PURE__*/React.createElement("span", null, "Qty (", form.type === "stock" ? "shares" : "contracts", ")"), /*#__PURE__*/React.createElement("input", {
     type: "number",
     min: "1",
     step: "1",
@@ -21572,7 +21560,14 @@ function WeeklySellSetupCard({
     }, fmt$(p.strike, p.strike >= 1000 ? 0 : 2))), p.relaxed && /*#__PURE__*/React.createElement("div", {
       className: "wos-relaxed",
       title: S.note || ""
-    }, "best available \u2014 see note"), /*#__PURE__*/React.createElement(Row, {
+    }, "best available \u2014 see note"), p.quote_est ? /*#__PURE__*/React.createElement(Row, {
+      l: "Last trade \xB7 not live",
+      tone: "bad",
+      v: /*#__PURE__*/React.createElement("span", {
+        className: "num"
+      }, fmt$(p.mid, 2)),
+      tip: "There is no bid or ask on this strike right now, so this is its last trade. It may be old. Check the live bid before you sell."
+    }) : /*#__PURE__*/React.createElement(Row, {
       l: "Credit \xB7 bid/mid",
       v: /*#__PURE__*/React.createElement("span", {
         className: "num"
@@ -21757,10 +21752,13 @@ function WeeklySellSetupCard({
     return /*#__PURE__*/React.createElement("div", {
       className: "wos-plain",
       title: "The same numbers as the column on the right, said once in plain words."
-    }, "Sell the ", /*#__PURE__*/React.createElement("b", null, fmt$(p.strike, p.strike >= 1000 ? 0 : 2), " ", lead), " for about ", /*#__PURE__*/React.createElement("b", null, fmt$(p.mid, 2)), ".", " ", "Over ", /*#__PURE__*/React.createElement("b", null, p.sample), " matching ", plan.sessions, "-session stretches ", ticker, " closed ", word, " it", " ", /*#__PURE__*/React.createElement("b", null, pct0(p.itm_pct)), " of the time", mkt != null ? /*#__PURE__*/React.createElement(React.Fragment, null, ", and the option market puts it at ", /*#__PURE__*/React.createElement("b", null, pct0(mkt))) : null, ".", p.ev_ann_pct != null && /*#__PURE__*/React.createElement(React.Fragment, null, " ", "Counting the times it went wrong, that trade averaged", " ", /*#__PURE__*/React.createElement("b", {
+    }, "Sell the ", /*#__PURE__*/React.createElement("b", null, fmt$(p.strike, p.strike >= 1000 ? 0 : 2), " ", lead), " for about ", /*#__PURE__*/React.createElement("b", null, fmt$(p.mid, 2)), p.quote_est ? " (its last trade, not a live quote)" : "", ".", " ", "Over ", /*#__PURE__*/React.createElement("b", null, p.sample), " matching ", plan.sessions, "-session stretches ", ticker, " closed ", word, " it", " ", /*#__PURE__*/React.createElement("b", null, pct0(p.itm_pct)), " of the time", mkt != null ? /*#__PURE__*/React.createElement(React.Fragment, null, ", and the option market puts it at ", /*#__PURE__*/React.createElement("b", null, pct0(mkt))) : null, ".", p.ev_ann_pct != null && /*#__PURE__*/React.createElement(React.Fragment, null, " ", "Counting the times it went wrong, that trade averaged", " ", /*#__PURE__*/React.createElement("b", {
       className: p.ev_ann_pct >= 0 ? "cu" : "cd"
     }, p.ev_ann_pct >= 0 ? "+" : "", p.ev_ann_pct.toFixed(0), "% a year"), lead === "call" ? " against just holding the shares" : " on the cash it ties up", "."), p.relaxed ? " Nothing cleared the usual line this week, so this is the best available." : "", plan.earnings && plan.earnings.inside ? " Earnings land inside this expiry, so the history behind these odds understates the risk." : "");
-  })(), plan && !plan.ok && plan.note && /*#__PURE__*/React.createElement("div", {
+  })(), plan && plan.quote_note && /*#__PURE__*/React.createElement("div", {
+    className: "wos-plan-note",
+    title: "The option market is shut, so there is nothing live to price against."
+  }, plan.quote_note), plan && !plan.ok && plan.note && /*#__PURE__*/React.createElement("div", {
     className: "wos-plan-note",
     title: "The engine ran and found nothing it would sell. That is an answer."
   }, plan.note)), /*#__PURE__*/React.createElement("div", {
@@ -21814,8 +21812,9 @@ function LegacySide({
   emFromBand
 }) {
   const col = side === "put" ? "var(--up)" : "var(--down)";
-  const chainOK = o => o && o.strike != null && ((o.bid || 0) > 0 || (o.ask || 0) > 0);
-  const midOf = o => o.bid > 0 && o.ask > 0 ? (o.bid + o.ask) / 2 : o.bid || o.ask || null;
+  // No bid, no credit: the ask is not what a seller gets (v5.51).
+  const chainOK = o => o && o.strike != null && (o.bid || 0) > 0;
+  const midOf = o => o.ask > 0 ? (o.bid + o.ask) / 2 : o.bid;
   const NA = /*#__PURE__*/React.createElement("span", {
     className: "wos-na"
   }, "Data unavailable");
@@ -21832,7 +21831,7 @@ function LegacySide({
       style: {
         padding: "8px 0"
       }
-    }, "Data unavailable"));
+    }, c && c.strike != null && c.ask > 0 ? `No bid on the ${fmt$(c.strike, 2)}, so nothing to sell it for` : "Data unavailable"));
   }
   const mid = midOf(c);
   const breakeven = side === "put" ? c.strike - mid : c.strike + mid;

@@ -660,7 +660,7 @@ function SuReportCard({
       cancelled = true;
     };
   }, [apiFetch, nonce]);
-  if (!rc || !rc.recorded) return null;
+  if (!rc || !rc.recorded && !rc.error) return null;
   const money = v => `${v >= 0 ? "+" : "−"}$${Math.abs(Math.round(v)).toLocaleString()}`;
   return /*#__PURE__*/React.createElement("div", {
     className: "su-rc",

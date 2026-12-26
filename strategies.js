@@ -171,7 +171,8 @@
   // ─────────────────────────────────────────────────────────────────────────
   function midOf(q) {
     if (!q) return 0;
-    if (q.bid > 0 && q.ask > 0) return (q.bid + q.ask) / 2;
+    // No bid under a live ask is half the ask, never the last trade (v5.51).
+    if (q.ask > 0) return ((q.bid || 0) + q.ask) / 2;
     if (q.last > 0) return q.last;
     return q.bid || q.ask || 0;
   }

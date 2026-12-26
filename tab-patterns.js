@@ -133,6 +133,7 @@ function PDRow({
   const M = p.move || {};
   const FT = p.first_touch;
   const label = p.label || (p.confidence >= 70 ? "reliable" : "unstable");
+  const falls = (p.claim || {}).dir === "down";
   return /*#__PURE__*/React.createElement("div", {
     className: `pd-row ${open ? "open" : ""}`
   }, /*#__PURE__*/React.createElement("button", {
@@ -195,14 +196,14 @@ function PDRow({
   }, p.ev_net_pct, "%")), /*#__PURE__*/React.createElement("div", {
     title: "Median trading days until the claimed move was reached."
   }, /*#__PURE__*/React.createElement("span", null, "days to move"), /*#__PURE__*/React.createElement("b", null, p.days_to_move_median == null ? "—" : p.days_to_move_median)), /*#__PURE__*/React.createElement("div", {
-    title: "Average maximum favorable excursion inside the window (daily highs; intraday order approximate)."
+    title: `Average maximum favorable excursion inside the window (daily ${falls ? "lows" : "highs"}; intraday order approximate).`
   }, /*#__PURE__*/React.createElement("span", null, "avg MFE"), /*#__PURE__*/React.createElement("b", {
     className: "up"
-  }, p.mfe_avg, "%")), /*#__PURE__*/React.createElement("div", {
-    title: "Average maximum adverse excursion inside the window (daily lows; approximate)."
+  }, falls ? p.mae_avg : p.mfe_avg, "%")), /*#__PURE__*/React.createElement("div", {
+    title: `Average maximum adverse excursion inside the window (daily ${falls ? "highs" : "lows"}; approximate).`
   }, /*#__PURE__*/React.createElement("span", null, "avg MAE"), /*#__PURE__*/React.createElement("b", {
     className: "down"
-  }, p.mae_avg, "%"))), FT && /*#__PURE__*/React.createElement("div", {
+  }, falls ? p.mfe_avg : p.mae_avg, "%"))), FT && /*#__PURE__*/React.createElement("div", {
     className: "pd-ft",
     title: `FIRST-TOUCH race: which level got hit first after the signal — the ${FT.target_pct}% target or the ${FT.stop_pct}% stop. 'Ambiguous' = both inside the same daily bar (order unknowable from daily data) and is counted AGAINST the pattern. Median ${FT.median_days_to_target ?? "—"} days to target / ${FT.median_days_to_stop ?? "—"} days to stop.`
   }, /*#__PURE__*/React.createElement("b", null, "First touch:"), " target (", FT.target_pct, "%) first in ", /*#__PURE__*/React.createElement("b", {
@@ -292,8 +293,8 @@ function PDCurrentSetup({
   }, /*#__PURE__*/React.createElement("em", null, "stop ", fmt$(a.levels.stop_px)), /*#__PURE__*/React.createElement("b", {
     className: "down"
   }, a.levels.stop_prob, "%")), /*#__PURE__*/React.createElement("span", {
-    title: "Below this price the move would be worse than ~75% of all historical occurrences \u2014 the pattern is statistically invalidated."
-  }, /*#__PURE__*/React.createElement("em", null, "invalid <"), /*#__PURE__*/React.createElement("b", null, fmt$(a.levels.invalidation_px))), /*#__PURE__*/React.createElement("span", {
+    title: `${a.expected.dir === "down" ? "Above" : "Below"} this price the move against the pattern is 1.25 times the average of its past occurrences: treat the pattern as invalid.`
+  }, /*#__PURE__*/React.createElement("em", null, "invalid ", a.expected.dir === "down" ? ">" : "<"), /*#__PURE__*/React.createElement("b", null, fmt$(a.levels.invalidation_px))), /*#__PURE__*/React.createElement("span", {
     title: "Median trading days the move historically needed."
   }, /*#__PURE__*/React.createElement("em", null, "typical"), /*#__PURE__*/React.createElement("b", null, a.typical_days == null ? "—" : a.typical_days + "d")))))), cs.active.length > 3 && /*#__PURE__*/React.createElement("div", {
     className: "pd-cs-more",
