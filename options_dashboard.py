@@ -5154,6 +5154,8 @@ from storage import (  # noqa: F401
     _SERVER_LOG_LOCK,
     _SERVER_LOG_MAX,
     _request_log,
+    StoreError,
+    _file_lock,
     _IV_HISTORY_DIR,
     _IV_HISTORY_MAX,
     _iv_history_path,
@@ -5167,6 +5169,7 @@ from storage import (  # noqa: F401
     _TRADE_JOURNAL_PATH,
     _load_trade_journal,
     _save_trade_journal,
+    _PICK_JOURNAL_PATH,
     _load_pick_journal,
     _save_pick_journal,
     _FADE_STAGES_PATH,
@@ -5180,6 +5183,7 @@ from storage import (  # noqa: F401
     _save_watchlist,
     _validate_watchlist_payload,
     _watchlist_diag,
+    _PREFS_PATH,
     _load_prefs,
     _save_prefs,
     _validate_prefs_payload,
@@ -9222,6 +9226,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         provided = self.headers.get("X-API-Key", "").strip()
         return hmac.compare_digest(provided.encode("utf-8", "replace"), expected.encode("utf-8", "replace"))
 
+    def _send_store_error(self, exc):
+        # v5.51: a save that failed is the server's fault (500), a bad request
+        # the caller's (400). Neither may read as saved.
+        self._send_json({"ok": False, "error": str(exc)},
+                        status=500 if isinstance(exc, StoreError) else 400)
+
     def _send_unauthorized(self):
         self._send_json({"error": "unauthorized"}, status=401)
 
@@ -9309,14 +9319,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     raise ValueError("invalid content length")
                 raw = self.rfile.read(length)
                 payload = json.loads(raw.decode("utf-8"))
-                clean = _validate_prefs_payload(payload)
-                if clean is None:
-                    raise ValueError("malformed prefs payload")
-                if not _save_prefs(clean):
-                    raise RuntimeError("save failed")
+                with _file_lock(_PREFS_PATH):
+                    clean = _validate_prefs_payload(payload)
+                    if clean is None:
+                        raise ValueError("malformed prefs payload")
+                    if not _save_prefs(clean):
+                        raise StoreError("settings not saved: the file could not be written")
                 self._send_json({"ok": True})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         self.send_response(404); self.end_headers()
 
@@ -9565,12 +9576,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 alert_id = (payload.get("id") or "").strip()
                 if not alert_id:
                     raise ValueError("id required")
-                d = _load_dismissed_alerts()
-                d[alert_id] = datetime.now().date().strftime("%Y-%m-%d")
-                _save_dismissed_alerts(d)
+                with _file_lock(_DISMISSED_ALERTS_PATH):
+                    d = _load_dismissed_alerts(for_update=True)
+                    d[alert_id] = datetime.now().date().strftime("%Y-%m-%d")
+                    if not _save_dismissed_alerts(d):
+                        raise StoreError("dismissal not saved: the file could not be written")
                 self._send_json({"ok": True, "id": alert_id})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         # ── Append to trade journal (v1.15) ────────────────────────
         if parsed.path == "/api/trade_journal":
@@ -9588,31 +9601,29 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 for k in req:
                     if k not in payload:
                         raise ValueError(f"missing field: {k}")
-                journal = _load_trade_journal()
-                # Idempotency: composite key on ticker, type, strike,
-                # expiration, opened_at, closed_at. If the same trade
-                # gets posted twice (double-click on close), update
-                # the existing entry instead of duplicating.
-                composite = (
-                    payload.get("ticker", ""), payload.get("type", ""),
-                    payload.get("strike"), payload.get("expiration"),
-                    payload.get("opened_at"), payload.get("closed_at"),
-                )
-                replaced = False
-                for i, entry in enumerate(journal):
-                    if (entry.get("ticker"), entry.get("type"), entry.get("strike"),
-                        entry.get("expiration"), entry.get("opened_at"),
-                        entry.get("closed_at")) == composite:
-                        journal[i] = payload
-                        replaced = True
-                        break
-                if not replaced:
-                    journal.append(payload)
-                _save_trade_journal(journal)
+                # Idempotency: the same trade posted twice (double-click on
+                # close) updates the existing entry instead of duplicating.
+                # Premiums, size and plan are part of "the same" (v5.51): the
+                # plan form sends no strike or expiry, so without them a second
+                # put on the same dates replaced the first.
+                same = ("ticker", "type", "strike", "expiration", "opened_at", "closed_at",
+                        "qty", "entry_premium", "closed_premium", "plan_id")
+                with _file_lock(_TRADE_JOURNAL_PATH):
+                    journal = _load_trade_journal(for_update=True)
+                    replaced = False
+                    for i, entry in enumerate(journal):
+                        if all(entry.get(k) == payload.get(k) for k in same):
+                            journal[i] = payload
+                            replaced = True
+                            break
+                    if not replaced:
+                        journal.append(payload)
+                    if not _save_trade_journal(journal):
+                        raise StoreError("trade not saved: the journal file could not be written")
                 self._send_json({"ok": True, "count": len(journal),
                                    "replaced": replaced})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         # ── Whisper: user-supplied source-attributed entry (v3.68) ──
         if parsed.path == "/api/whisper/manual":
@@ -9675,25 +9686,29 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 now = datetime.now(_ET) if _ET else datetime.utcnow()
                 payload["saved_at"] = now.isoformat()
                 payload["id"] = f"{payload['symbol']}-{int(now.timestamp())}"
-                journal = _load_pick_journal()
-                journal.append(payload)
-                journal = journal[-1000:]           # cap
-                _save_pick_journal(journal)
+                with _file_lock(_PICK_JOURNAL_PATH):
+                    journal = _load_pick_journal(for_update=True)
+                    journal.append(payload)
+                    journal = journal[-1000:]           # cap
+                    if not _save_pick_journal(journal):
+                        raise StoreError("pick not saved: the file could not be written")
                 self._send_json({"ok": True, "count": len(journal), "id": payload["id"]})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         if parsed.path == "/api/pick_journal/delete":
             try:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 payload = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
                 jid = payload.get("id")
-                journal = _load_pick_journal()
-                journal = [e for e in journal if e.get("id") != jid] if jid else []
-                _save_pick_journal(journal)
+                with _file_lock(_PICK_JOURNAL_PATH):
+                    journal = _load_pick_journal(for_update=True)
+                    journal = [e for e in journal if e.get("id") != jid] if jid else []
+                    if not _save_pick_journal(journal):
+                        raise StoreError("change not saved: the file could not be written")
                 self._send_json({"ok": True, "count": len(journal)})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         # ── Level Reprice: project premium at target spots (v1.28) ──
         if parsed.path == "/api/reprice":
@@ -9829,12 +9844,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise ValueError("expected object")
                 payload["saved_at"] = datetime.now().isoformat(timespec="seconds")
-                stages = _load_fade_stages()
-                stages.append(payload)
-                _save_fade_stages(stages)
+                with _file_lock(_FADE_STAGES_PATH):
+                    stages = _load_fade_stages(for_update=True)
+                    stages.append(payload)
+                    if not _save_fade_stages(stages):
+                        raise StoreError("fade not saved: the file could not be written")
                 self._send_json({"ok": True, "count": len(stages)})
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=400)
+                self._send_store_error(exc)
             return
         # ── Push notifications: test + roll-flag (v1.16) ──────────
         if parsed.path == "/api/push/test":
@@ -9877,39 +9894,46 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if not ticker:
                     raise ValueError("ticker required")
                 key = f"roll_flag|{ticker}|{position_id}|{expiration}|{strike}"
-                sent = _load_sent_alerts()
-                last = sent.get(key)
-                if last:
-                    try:
-                        last_dt = datetime.fromisoformat(last)
-                        age_hours = (datetime.now() - last_dt).total_seconds() / 3600.0
-                        if age_hours < _PUSH_RESEND_HOURS:
-                            self._send_json({"ok": True, "skip": True,
-                                               "reason": f"sent {age_hours:.1f}h ago, resend in {_PUSH_RESEND_HOURS - age_hours:.1f}h"})
-                            return
-                    except Exception:
-                        pass
-                # Compose the message.
-                title = f"Roll alert · {ticker}"
-                lines = [
-                    f"{ticker} short {opt_type or 'option'} ${strike} exp {expiration}.",
-                    f"DTE {dte}d, |delta| {delta}.",
-                    "Roll, close, or accept assignment.",
-                ]
-                message = "\n".join(lines)
-                result = _push_notify(
-                    title=title,
-                    message=message,
-                    priority=1,  # high — bypasses quiet hours
-                    url="https://dashboard.jerrytrade.com/",
-                    url_title="Open dashboard",
-                )
-                if result.get("ok"):
-                    sent[key] = datetime.now().isoformat()
-                    _save_sent_alerts(sent)
-                self._send_json({"ok": result.get("ok"), "skip": False,
-                                   "configured": result.get("configured", False),
-                                   "error": result.get("error")}, status=200 if result.get("ok") else 500)
+                # One request at a time from the check to the record (v5.51):
+                # two open pages both found "not sent yet" and both pushed.
+                with _file_lock(_SENT_ALERTS_PATH):
+                    sent = _load_sent_alerts()
+                    last = sent.get(key)
+                    if last:
+                        try:
+                            last_dt = datetime.fromisoformat(last)
+                            age_hours = (datetime.now() - last_dt).total_seconds() / 3600.0
+                            if age_hours < _PUSH_RESEND_HOURS:
+                                self._send_json({"ok": True, "skip": True,
+                                                   "reason": f"sent {age_hours:.1f}h ago, resend in {_PUSH_RESEND_HOURS - age_hours:.1f}h"})
+                                return
+                        except Exception:
+                            pass
+                    # Compose the message.
+                    title = f"Roll alert · {ticker}"
+                    lines = [
+                        f"{ticker} short {opt_type or 'option'} ${strike} exp {expiration}.",
+                        f"DTE {dte}d, |delta| {delta}.",
+                        "Roll, close, or accept assignment.",
+                    ]
+                    message = "\n".join(lines)
+                    result = _push_notify(
+                        title=title,
+                        message=message,
+                        priority=1,  # high — bypasses quiet hours
+                        url="https://dashboard.jerrytrade.com/",
+                        url_title="Open dashboard",
+                    )
+                    if result.get("ok"):
+                        try:
+                            sent = _load_sent_alerts(for_update=True)
+                            sent[key] = datetime.now().isoformat()
+                            _save_sent_alerts(sent)
+                        except StoreError:
+                            pass  # logged; the alert did go out, and may repeat
+                    self._send_json({"ok": result.get("ok"), "skip": False,
+                                       "configured": result.get("configured", False),
+                                       "error": result.get("error")}, status=200 if result.get("ok") else 500)
             except Exception as exc:  # noqa: BLE001
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
             return
