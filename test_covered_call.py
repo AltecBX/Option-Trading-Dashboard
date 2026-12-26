@@ -85,6 +85,23 @@ class TestAccountingHasNoLeaks(unittest.TestCase):
         self.assertIn("accrued evenly", r["dividend_basis"])
         self.assertIn("individual dates are not", r["dividend_basis"])
 
+    def test_a_year_of_dividends_is_the_annual_rate(self):
+        """v5.51: a 365th was credited per trading day, so a $4 dividend paid
+        $2.76 a share over a year."""
+        year = [b for b in bars([100.0] * 262) if b["date"] <= "2025-01-01"]
+        r = run(year, cfg={"cc_min_credit": 1e9}, dividend_rate_ttm=4.0)
+        days = (date.fromisoformat(year[-1]["date"]) - date.fromisoformat(year[0]["date"])).days
+        self.assertAlmostEqual(400.0 * days / 365, r["dividend_income"], places=6)
+        self.assertAlmostEqual(r["dividend_income"], r["buy_and_hold"]["dividend_income"], places=9)
+
+    def test_a_year_of_interest_is_the_annual_rate(self):
+        """The shares are called away and the money waits, weekends included."""
+        up = bars([100.0] * 3 + [130.0] * 320)
+        r = run(up, policy=dict(POLICY, tenor="WEEKLY"), rate_pct=4.0)
+        sold = next(e for e in r["ledger"] if e["kind"] == "ASSIGNED")
+        days = (date.fromisoformat(up[-1]["date"]) - date.fromisoformat(sold["date"])).days
+        self.assertAlmostEqual(sold["proceeds"] * (1.04 ** (days / 365) - 1), r["cash_interest"], delta=5)
+
     def test_no_dividend_on_file_credits_nothing_and_says_so(self):
         r = run(FLAT, cfg={"cc_min_credit": 1e9})
         self.assertEqual(r["dividend_income"], 0.0)
