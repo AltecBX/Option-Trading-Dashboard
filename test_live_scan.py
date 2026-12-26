@@ -683,6 +683,18 @@ class WhenToSell(Harness):
         nxt = at(9, 0, day=datetime(2026, 9, 28, tzinfo=ET))
         self.assertEqual(2, LS.refresh_sell(nxt), "a new week sets new triggers")
 
+    def test_last_weeks_high_is_not_a_tap(self):
+        """v5.51: at Monday's bell the quote still carries Friday's high
+        until the stock's first trade; a tap on it would say "sell the call"."""
+        self.only("sell_trigger_tap")
+        mon = datetime(2026, 9, 21, tzinfo=ET)
+        LS.refresh_sell(at(9, 0, day=mon))
+        fri = {**quote(100.0, high=106.0), "regular_trade_ms": at(16, 0, day=datetime(2026, 9, 18, tzinfo=ET)).timestamp() * 1000}
+        for s in (10, 40):
+            self.step(at(9, 30, s, day=mon), AAA=fri)
+        self.assertEqual([], self.alerts())
+        self.assertIsNone([r for r in LS.sell_list(at(9, 31, day=mon))["rows"] if r["symbol"] == "AAA"][0].get("tapped"))
+
     def test_the_weekend_shows_the_coming_week(self):
         sat = at(11, 0, day=datetime(2026, 9, 26, tzinfo=ET))
         LS.refresh_sell(sat)
@@ -941,6 +953,68 @@ class ShortedDebtNewLow(Harness):
         chk = {r["setup_id"]: r for r in LS.check("AAA", at(10, 2))["setups"]}
         self.assertIn("No 52-week range", chk["shorted_debt_new_low"]["detail"])
 
+
+
+class ThroughTheYearsRangeAtTheOpen(Harness):
+    """v5.51: a stock that opened below its 52-week low was already below at
+    the scanner's first look of the session, and so never news: the worst
+    breaks were the only silent ones."""
+
+    def setUp(self):
+        super().setUp()
+        self.rows = [row("AAA", lo52=95.0, hi52=120.0)]
+        LS.configure(quotes_fn=lambda syms: {s: self.quotes[s] for s in syms if s in self.quotes},
+                     universe_fn=lambda: self.rows,
+                     notify_fn=lambda t, m, p=0: self.pushes.append((t, m)),
+                     now_fn=lambda: self.clock, data_dir=self.tmp.name,
+                     shorted_fn=lambda: ShortedDebtDrop.ROWS)
+        LS.refresh_shorted(at(9, 30), force=True)
+        self.only("shorted_debt_new_low", "low_52w", "high_52w", "gap_up_fading", "move_5m")
+
+    def fired(self):
+        return sorted(a["trigger"] for a in self.alerts())
+
+    def test_a_gap_below_the_low_is_news_once(self):
+        self.step(at(9, 25), AAA={**quote(100.0, prev=100.0), "extended_last": 94.0, "extended_volume": 9e5})
+        self.step(at(9, 30, 20), AAA=quote(94.0, opn=93.8, low=93.8, high=94.2))
+        self.assertEqual(["low_52w", "shorted_debt_new_low"], self.fired())
+        self.assertEqual(1, len(self.pushes))
+        for i in range(1, 8):
+            self.step(at(9, 30 + i), AAA=quote(94.0 - i / 10, opn=93.8, low=93.0))
+        self.assertEqual(["low_52w", "shorted_debt_new_low"], self.fired())
+
+    def test_a_gap_above_the_high_too(self):
+        self.step(at(9, 30, 20), AAA=quote(121.0, opn=121.0))
+        self.assertEqual(["high_52w"], self.fired())
+
+    def test_already_below_the_night_before_is_not(self):
+        self.step(at(9, 30, 20), AAA=quote(94.0, prev=94.5, opn=94.2))
+        self.step(at(9, 31), AAA=quote(93.0, prev=94.5, opn=94.2))
+        self.assertEqual([], self.fired())
+
+    def test_nor_is_a_break_the_scanner_was_not_there_for(self):
+        self.step(at(10, 30), AAA=quote(94.0, opn=96.0))
+        self.step(at(10, 30, 30), AAA=quote(93.9, opn=96.0))
+        self.assertEqual([], self.fired())
+
+    def test_nor_is_a_split(self):
+        self.step(at(9, 30, 20), AAA=quote(50.0, prev=100.0, opn=50.0))
+        self.step(at(9, 31), AAA=quote(50.1, prev=100.0, opn=50.0))
+        self.assertEqual([], self.fired())
+
+    def test_until_the_first_trade_the_quote_is_yesterdays(self):
+        """The day's open, high, low and volume are the last session's until
+        the stock opens; they are not today's news, and yesterday's dip under
+        the line must not hide today's break."""
+        y = {**quote(100.0, prev=100.0, opn=108.0, high=109.0, low=94.5, vol=9e6),
+             "regular_trade_ms": at(16, 0, day=DAY - timedelta(days=1)).timestamp() * 1000}
+        for s in (10, 40):
+            self.step(at(9, 30, s), AAA=y)
+        self.step(at(9, 37), AAA=y)
+        self.assertEqual([], self.fired())
+        self.step(at(9, 37, 30), AAA={**quote(94.0, opn=94.1, low=93.9, high=94.2),
+                                      "regular_trade_ms": at(9, 37, 20).timestamp() * 1000})
+        self.assertEqual(["low_52w", "shorted_debt_new_low"], self.fired())
 
 
 class ShortedDipsBetweenSweeps(Harness):
