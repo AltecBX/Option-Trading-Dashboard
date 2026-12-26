@@ -7359,7 +7359,13 @@ def _mc_float(x):
 def _earnings_detail(symbol: str, target_date: str | None = None) -> dict:
     """EPS & revenue estimates/actuals plus report-time (BMO/AMC) for the
     earnings event nearest `target_date` (ISO). yfinance-sourced, cached 6h.
-    Every field degrades to None when the data isn't published yet."""
+    Every field degrades to None when the data isn't published yet.
+
+    Every field is about that one report (v5.51). For days after it Yahoo's
+    newest income statement is still the quarter before, and its analyst
+    calendar is already the quarter after: each is used only when its own
+    date fits this report. A call that failed sets "error", which the cache
+    does not keep."""
     out = {
         "report_time": None, "eps_estimate": None, "eps_actual": None,
         "eps_surprise": None, "revenue_estimate": None, "revenue_actual": None,
@@ -7377,23 +7383,32 @@ def _earnings_detail(symbol: str, target_date: str | None = None) -> dict:
         except Exception:
             tgt = None
 
+    # Two reports of one company are two months apart or more, so within a
+    # month it is the same report, whatever day each source puts on it.
+    event = tgt
+    same_report = lambda d: event is not None and abs((d - event).days) <= 30
+
     # EPS estimate / actual / surprise + report time, from the tz-aware
     # earnings_dates table (index holds the ET datetime of the print).
     try:
         ed = tk.get_earnings_dates(limit=16)
     except Exception:
         ed = None
-    if ed is not None and not ed.empty:
+    if ed is None or ed.empty:
+        out["error"] = "earnings dates unavailable"      # a throttle answers empty
+    else:
         try:
             pairs = [(ts, ts.date()) for ts in ed.index]
             ev_ts = None
             if tgt is not None:
                 best = min(pairs, key=lambda p: abs((p[1] - tgt).days))
-                if abs((best[1] - tgt).days) <= 4:
-                    ev_ts = best[0]
-            if ev_ts is None:
+                if not same_report(best[1]):
+                    raise LookupError("this report is not in the table")
+                ev_ts = best[0]
+            else:
                 fut = sorted([p for p in pairs if p[1] >= date.today()], key=lambda p: p[1])
                 ev_ts = fut[0][0] if fut else pairs[0][0]
+            event = ev_ts.date()
             erow = ed.loc[ev_ts]
             out["eps_estimate"] = _mc_float(erow.get("EPS Estimate"))
             out["eps_actual"] = _mc_float(erow.get("Reported EPS"))
@@ -7414,20 +7429,26 @@ def _earnings_detail(symbol: str, target_date: str | None = None) -> dict:
     # Revenue estimate (and EPS estimate fallback) from the analyst calendar.
     try:
         cal = tk.calendar or {}
-        out["revenue_estimate"] = out["revenue_estimate"] or _mc_float(cal.get("Revenue Average"))
-        if out["eps_estimate"] is None:
-            out["eps_estimate"] = _mc_float(cal.get("Earnings Average"))
+        if any(same_report(d) for d in (cal.get("Earnings Date") or [])):
+            out["revenue_estimate"] = _mc_float(cal.get("Revenue Average"))
+            if out["eps_estimate"] is None:
+                out["eps_estimate"] = _mc_float(cal.get("Earnings Average"))
     except Exception:
-        pass
+        out["error"] = "analyst calendar unavailable"
 
     # Actual revenue — only meaningful once the quarter has been reported.
     if out["eps_actual"] is not None:
         try:
             qis = tk.quarterly_income_stmt
             if qis is not None and not qis.empty and "Total Revenue" in qis.index:
-                out["revenue_actual"] = _mc_float(qis.loc["Total Revenue"].iloc[0])
+                # Its quarter ended up to 75 days before the report; the
+                # quarter before that one ended 100 or more.
+                for col in qis.columns:
+                    if 0 < (event - pd.Timestamp(col).date()).days <= 75:
+                        out["revenue_actual"] = _mc_float(qis.loc["Total Revenue", col])
+                        break
         except Exception:
-            pass
+            out["error"] = "income statement unavailable"
 
     # Fill in surprises we can compute ourselves.
     if out["eps_surprise"] is None and out["eps_actual"] is not None and out["eps_estimate"]:
