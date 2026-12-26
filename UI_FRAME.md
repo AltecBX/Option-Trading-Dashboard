@@ -163,7 +163,8 @@ whatever was in scope — gating inside `TabPanel` fixed nothing and
 `baselinePrice.toFixed(2)` still threw. The panels are therefore not built at
 all while the symbol has no data; the workspace shows one card naming the
 symbol it is waiting for, or why the fetch failed, with a retry. The six demo
-presets are untouched, so the offline demo still works.
+presets were left in place then; they went in v5.51, because their made-up
+prices were still drawn for those six whenever a load failed.
 
 ## 6. What was verified, and how
 

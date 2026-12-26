@@ -282,6 +282,9 @@ const SliderTuner = React.memo(function SliderTuner({ label, labelClass = "sb-la
   );
 });
 
+// The sidebar's quick picks until the trader saves their own set.
+const DEFAULT_PRESETS = ["AAPL", "TSLA", "NVDA", "SPY", "MSFT", "META"];
+
 function App() {
   // Floating-point-safe strike key. yfinance can return strikes with
   // tiny FP drift (e.g., 317.5 vs 317.4999999998), so we round to cents
@@ -670,9 +673,7 @@ function App() {
   const [tabOrder, setTabOrder] = useState(() => TABS.map(t => t.id));
   // Editable quick-access Presets (sidebar). Default to the built-in list,
   // override from server prefs so the set syncs across devices.
-  const _defaultPresets = useMemo(
-    () => Object.keys((window.MockData && window.MockData.PRESETS) || {}), []);
-  const [presets, setPresets] = useState(() => _defaultPresets);
+  const [presets, setPresets] = useState(() => DEFAULT_PRESETS);
   const [presetsEditing, setPresetsEditing] = useState(false);
   const [presetInput, setPresetInput] = useState("");
   useEffect(() => {
@@ -1996,7 +1997,6 @@ function App() {
         if (_hit && Date.now() - _hit.t < _TICKER_LRU_TTL) { setLoading(false); return; }
         const msg = err?.error || err?.message || "Fetch failed";
         const offline = /Failed to fetch|NetworkError|TypeError/.test(msg);
-        const havePreset = !!window.MockData?.PRESETS?.[ticker];
         // Schwab asks us to slow down when symbols are switched quickly.
         // That is a temporary "not now", not a fact about the symbol, and
         // it clears on its own — so wait it out rather than making the
@@ -2012,17 +2012,15 @@ function App() {
           setLoading(false);
           return;
         }
-        if (offline && havePreset) {
-          setLoadError(null);
-        } else {
-          setLoadError(
-            offline
-              ? "Live API offline. Start with: python3 options_dashboard.py --serve"
-              : throttled ? THROTTLE_GAVE_UP : msg
-          );
-          // Still log full error so it shows up in DevTools.
-          console.warn("ticker fetch failed:", err);
-        }
+        // Said for every symbol (v5.51). For six of them this used to be
+        // swallowed, and made-up prices stood in for the answer.
+        setLoadError(
+          offline
+            ? "The dashboard's server did not answer. Check the connection."
+            : throttled ? THROTTLE_GAVE_UP : msg
+        );
+        // Still log full error so it shows up in DevTools.
+        console.warn("ticker fetch failed:", err);
         setLoading(false);
       });
     return () => { cancelled = true; ac.abort(); };
@@ -2308,7 +2306,7 @@ function App() {
   }, []);
 
   // Debounced ticker autocomplete. Calls the local /api/search proxy that
-  // the Python server exposes. Falls back to the existing PRESETS list when
+  // the Python server exposes. Falls back to DEFAULT_PRESETS when
   // the proxy is offline.
   useEffect(() => {
     const q = (tickerInput || "").trim();
@@ -2327,11 +2325,11 @@ function App() {
         })
         .catch(() => {
           if (cancelled) return;
-          // Offline fallback: filter the mock preset list by prefix match.
-          const presets = Object.keys(window.MockData?.PRESETS || {});
-          const matches = presets
+          // Offline fallback: prefix-match the default list and whatever has loaded.
+          const loaded = window.MockData?.PRESETS || {};
+          const matches = [...new Set([...DEFAULT_PRESETS, ...Object.keys(loaded)])]
             .filter(t => t.startsWith(q.toUpperCase()))
-            .map(sym => ({ symbol: sym, name: window.MockData.PRESETS[sym].name || sym, type: "EQUITY", exchange: "" }));
+            .map(sym => ({ symbol: sym, name: loaded[sym]?.name || sym, type: "EQUITY", exchange: "" }));
           setSearchResults(matches.slice(0, 10));
         });
     }, 180);
@@ -2340,15 +2338,16 @@ function App() {
 
   // Compute data
   //
-  // `PRESETS[ticker]` exists once EITHER the live payload has landed
-  // (bootstrapLive writes the symbol in) or the symbol is one of the six
-  // demo presets data.js ships with. Until then there is nothing to draw.
+  // `PRESETS[ticker]` exists once the live payload has landed (bootstrapLive
+  // writes the symbol in). Until then there is nothing to draw.
   //
   // This used to answer "nothing yet" by building the frame out of
   // `Object.keys(PRESETS)[0]` — which is AAPL. So every cold load of a
   // symbol outside those six painted Apple's company name, Apple's $234.18
   // and an option chain struck around Apple's price, under the ticker you
   // actually asked for. The review caught it on AEHR; it was every symbol.
+  // The six themselves went in v5.51: they kept painting their own made-up
+  // price ("$234.18 live") whenever the load failed.
   //
   // A placeholder now carries the SHAPE and none of the content: no rows, no
   // bars, no chain, no name, no price. Everything downstream that shows a
@@ -4054,8 +4053,8 @@ function App() {
             symbol. Every panel here reads `rows`, `chain` and `current`, and
             JSX children are evaluated eagerly — so a panel that is merely
             hidden has still already computed itself from whatever was in
-            scope. What used to be in scope before the payload landed was the
-            first mock preset in data.js, which is Apple. This branch is the
+            scope. What used to be in scope before the payload landed was
+            another company's made-up numbers (Apple's). This branch is the
             only way to make "no data yet" mean no data, rather than another
             company's. */}
         {dataPending ? (
