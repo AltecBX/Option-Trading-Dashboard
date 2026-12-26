@@ -25,8 +25,16 @@ ET = ZoneInfo("America/New_York")
 
 # evaluate() hard-blocks whenever the market is closed (§15). The suite
 # must be deterministic at any run time, so the harness holds the market
-# open for the whole process.
-intraday.market_open = lambda now=None: True
+# open while these tests run, and gives the real clock back after them.
+_real_market_open = intraday.market_open
+
+
+def setUpModule():
+    intraday.market_open = lambda now=None: True
+
+
+def tearDownModule():
+    intraday.market_open = _real_market_open
 
 
 def _future_friday(days_min: int = 3) -> str:

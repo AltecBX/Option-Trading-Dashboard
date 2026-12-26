@@ -52,7 +52,7 @@ SKIP_MODULES = {"test_schedules", "test_provider_latency", "test_hf_render",
                 # Browser renders: they start a real server and drive Chromium,
                 # so running them a second time under a shifted clock costs
                 # minutes and measures the same layout.
-                "test_frame_render"}
+                "test_frame_render", "test_page_truth", "test_stock_free_tabs"}
 
 
 def main() -> int:

@@ -122,6 +122,10 @@ class FakeYF:
 
 
 # ── Wire the stubs in ───────────────────────────────────────────────
+# And take them out at the end: test discovery imports this file, and every
+# suite after it ran with a fake Yahoo and no Schwab (v5.51).
+_REAL = {k: getattr(od, k) for k in ("yf", "_schwab", "_SCHWAB_AVAILABLE", "_UW_AVAILABLE", "_ANALYST_AVAILABLE")
+         if hasattr(od, k)}
 od.yf = FakeYF()
 od._schwab = lambda: None                       # force yfinance fallback
 if hasattr(od, "_SCHWAB_AVAILABLE"):
@@ -423,6 +427,8 @@ hit("PUT", "/api/watchlist?force=1", {"version": 1, "symbols": [
      "starred": True, "added_at": 1781056495}]})
 
 server.shutdown()
+for _name, _value in _REAL.items():
+    setattr(od, _name, _value)
 print(f"\n{passed}/{passed + failed} passed, {failed} failed")
 if fails:
     print("FAILED: " + ", ".join(fails))

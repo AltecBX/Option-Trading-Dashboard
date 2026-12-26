@@ -25,8 +25,13 @@ import market_calendar as mc  # noqa: E402
 import options_dashboard as od  # noqa: E402
 from schwab_client import SchwabClient  # noqa: E402
 
-TODAY = date.today()
-EXP = (TODAY + timedelta(days=6)).isoformat()
+
+def setUpModule():      # when the tests run, not when the file loads: test_time_travel moves the clock between
+    global TODAY, EXP
+    TODAY = date.today()
+    EXP = (TODAY + timedelta(days=6)).isoformat()
+
+
 GREEKS = ("delta", "theta", "gamma", "vega")
 
 
