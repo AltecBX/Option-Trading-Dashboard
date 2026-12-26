@@ -192,13 +192,16 @@ def warm_index(budget: int = 40) -> dict:
     """
     idx = _load_index()
     now = time.time()
+    # No code is either a fund, which has none, or a read that failed: asked
+    # again tomorrow, not in ninety days (v5.51).
     todo = [s for s in universe()
-            if s not in idx or now - float(idx[s].get("ts") or 0) > _INDEX_TTL]
+            if s not in idx or now - float(idx[s].get("ts") or 0)
+            > (_INDEX_TTL if idx[s].get("sic") else 86400)]
     done = 0
     for sym in todo[: max(0, int(budget))]:
         code = sic_light(sym)
         with _LOCK:
-            idx[sym] = {"sic": code, "ts": now}
+            idx[sym] = {"sic": code or (idx.get(sym) or {}).get("sic"), "ts": now}
         done += 1
     if done:
         with _LOCK:

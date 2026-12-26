@@ -199,6 +199,34 @@ class TestPeerSelection(PeersBase):
         self.assertLessEqual(len(g["peers"]), P.MAX_GROUP)
 
 
+class TestAFailedReadIsNoAnswer(PeersBase):
+    """v5.51: one failed request to SEC left a company without an industry
+    code, and so without peers, for ninety days."""
+
+    def test_it_is_asked_again_the_next_day(self):
+        saved, clock = (P.sic_light, P.time.time), [1.8e9]
+        self.universe = ["AAA", "BBB"]
+        codes = {"AAA": None, "BBB": "3674"}
+        asked = []
+        P.sic_light = lambda s: asked.append(s) or codes[s]
+        P.time.time = lambda: clock[0]
+        try:
+            P.warm_index()
+            P.warm_index()
+            self.assertEqual(["AAA", "BBB"], asked, "not on every pass")
+            clock[0] += 90000
+            codes["AAA"] = "7372"
+            P.warm_index()
+            self.assertEqual(["AAA", "BBB", "AAA"], asked)
+            self.assertEqual("7372", P._load_index()["AAA"]["sic"])
+            clock[0] += P._INDEX_TTL + 1          # the next refresh fails
+            codes["AAA"] = None
+            P.warm_index()
+            self.assertEqual("7372", P._load_index()["AAA"]["sic"], "a known code is kept")
+        finally:
+            P.sic_light, P.time.time = saved
+
+
 class TestAPeerFarBehindItsFilings(PeersBase):
     def test_it_is_no_yardstick(self):
         # v5.51: Citigroup's data stopped at December 2025 a year later.
