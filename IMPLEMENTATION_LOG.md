@@ -7114,6 +7114,8 @@ reproduced before it was fixed, and its test fails on the old code.
 - Monday to Friday is four days, not five. Yearly yields on the Trade tab were
   up to a fifth too small.
 - The probability cone was a fifth too wide.
+- On a computer set to Pacific time, Friday's option was read as Saturday's, and
+  a position added by hand was saved that way.
 - "By buffer" used a strike that does not exist, at $0, when the chain had none
   that far out. It uses the nearest real one and says so.
 - An unknown earnings date is not "Clean", and an economic calendar that did

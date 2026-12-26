@@ -423,9 +423,9 @@ class ThePageTellsTheTruth(unittest.TestCase):
                 "symbol": "TSLA", "n_trades": 7, "win_rate_pct": 71.3, "total_R": 9, "expectancy_R": 1.2,
                 "win_R_avg": 2, "loss_R_avg": -1, "profit_factor": 3, "total_return_pct": 9, "trades": []}),
             "/api/earnings_ladder?symbol=TSLA": late({
-                "summary": {"sellers_pct": 72.4, "n": 8, "avg_implied": 6, "avg_realized": 5, "avg_edge": 1},
-                "events": [{"date": "2026-10-20", "spot": 611, "iv_proxy_pct": 50, "implied_move_pct": 6,
-                            "realized_move_pct": 5, "edge_pct": 1, "winner": "sellers"}]}),
+                "summary": {"n": 8, "avg_realized": 72.4, "avg_usual": 6, "inside_usual": 5},
+                "events": [{"date": "2026-10-20", "spot": 611, "hv20_pct": 50, "usual_move_pct": 6,
+                            "realized_move_pct": 5, "inside_usual": True}]}),
             "/api/backtest?symbol=TSLA": late({
                 "summary": {"win_rate_pct": 73.5, "wins": 38, "n_cycles": 52, "total_pl": 9, "avg_pl": 1,
                             "annual_return_pct": 9}, "trades": [{}]}),
@@ -453,7 +453,7 @@ class ThePageTellsTheTruth(unittest.TestCase):
             self.shows(after, "to test the long EMA pullback strategy on AAPL")
         with self.subTest("Earnings ladder"):
             self.hides(after, "72.4%")
-            self.shows(after, "for the past 8 earnings reports on AAPL")
+            self.shows(after, "how far the past 8 earnings reports moved AAPL")
         with self.subTest("Walk-forward backtest"):
             self.hides(after, "73.5%")
         with self.subTest("EMA scan, LONG then SHORT"):
@@ -786,6 +786,22 @@ class ThePageTellsTheTruth(unittest.TestCase):
         self.shows(trade, "No earnings date on file")
         # A year's implied move, in calendar days, is one sigma.
         self.assertAlmostEqual(1.2214, page.p.evaluate("() => coneBand(1, 0.2, 365, 1)[1]"), places=4)
+        self.assertFalse(page.errors, page.errors[:2])
+
+    def test_the_expiry_is_the_same_day_on_a_pacific_computer(self):
+        """4 PM there is midnight in UTC: Friday's option was read as
+        Saturday's, and a position added by hand was saved that way."""
+        exp = "2027-01-08"
+
+        def edit(d):
+            d.update(expiration=exp, expirations=[exp])
+        page = self.open(now=1799074800000, timezone="America/Los_Angeles",
+                         api={"/api/ticker?symbol=AAPL": self.payload(edit=edit)})
+        page.wait(500)
+        self.shows(page.text(".tab-panel[data-tab=trade]"), "Jan 8 (4d)")
+        page.tab("manage")
+        page.press(".tab-panel[data-tab=manage] button", "add position", wait=300)
+        self.assertIn(exp, page.p.evaluate("() => [...document.querySelectorAll('.tab-panel[data-tab=manage] input, .tab-panel[data-tab=manage] select')].map(e => e.value)"))
         self.assertFalse(page.errors, page.errors[:2])
 
     def test_a_job_the_server_lost_is_given_up(self):

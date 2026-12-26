@@ -2878,9 +2878,11 @@ function App() {
   );
 
   // Active expiration date object — drives FRONT_DTE and label rendering.
+  // Noon, so that it is the same day in UTC: 4 PM on a Pacific computer is
+  // midnight there, and Friday was read as Saturday (v5.51).
   const activeExpDate = useMemo(() => {
     if (expiration) {
-      try { return new Date(expiration + "T16:00:00"); } catch { /* fall through */ }
+      try { return new Date(expiration + "T12:00:00"); } catch { /* fall through */ }
     }
     return window.MockData.nextFriday();
   }, [expiration, dataVersion]);

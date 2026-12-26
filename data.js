@@ -34,12 +34,12 @@
   // The loaded symbol's own expiration, else the coming Friday.
   function nextFriday() {
     const e = LIVE_CACHE[(window.__LIVE && window.__LIVE.ticker) || Object.keys(LIVE_CACHE)[0]];
-    if (e && e.expiration) return new Date(e.expiration + "T16:00:00");
+    if (e && e.expiration) return new Date(e.expiration + "T12:00:00");   // noon: one day everywhere
     const d = new Date();
     const dow = d.getDay();
     const offset = ((5 - dow) + 7) % 7 || 7;
     d.setDate(d.getDate() + offset);
-    d.setHours(16, 0, 0, 0);
+    d.setHours(12, 0, 0, 0);
     return d;
   }
 
