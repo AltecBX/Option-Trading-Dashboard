@@ -306,7 +306,7 @@ def member_metrics(symbol: str) -> dict | None:
     rev = _fund.metric(facts, "revenue")
     eps = _fund.metric(facts, "eps")
     ni = _fund.metric(facts, "net_income")
-    shares = _fund.shares_outstanding(facts)
+    shares = _fund.shares_outstanding(facts, sym)
     if eps.get("value") is None or shares.get("value") is None:
         return None
     price = None

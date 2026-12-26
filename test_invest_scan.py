@@ -468,6 +468,12 @@ class ValuationBase(InvestBase):
             gaap[name]["units"][unit] = [
                 fact(r["start"], r["end"], val, filed=r["filed"])
                 for r in eps_history(28)]
+        # The same eight quarters of sales and profit, on the same recent
+        # dates: a filer whose sales stopped a year before its earnings has no
+        # current sales (v5.51), and this fixture is not about that one.
+        for name in ("Revenues", "NetIncomeLoss"):
+            for r, q in zip(gaap[name]["units"]["USD"], eps_history(28)[-8:]):
+                r.update(start=q["start"], end=q["end"], filed=q["filed"])
         F._MEM[self.SYM] = (time.time(), f)
         self.bars = daily_bars()
 

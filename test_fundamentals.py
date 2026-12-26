@@ -52,8 +52,8 @@ def facts(us_gaap=None, dei=None, ifrs=None, name="Test Co", cik=1):
 
 def four_quarters(concept_name, unit, vals, year=2025, filed="2026-02-01"):
     """Four discrete calendar quarters, oldest first."""
-    spans = [("2025-01-01", "2025-03-31"), ("2025-04-01", "2025-06-30"),
-             ("2025-07-01", "2025-09-30"), ("2025-10-01", "2025-12-31")]
+    spans = [(f"{year}-01-01", f"{year}-03-31"), (f"{year}-04-01", f"{year}-06-30"),
+             (f"{year}-07-01", f"{year}-09-30"), (f"{year}-10-01", f"{year}-12-31")]
     rows = [fact(s, e, v, filed=filed) for (s, e), v in zip(spans, vals)]
     return {concept_name: concept(unit, rows)}
 
@@ -1076,6 +1076,66 @@ class TestAbandonedCoverPageShareCount(unittest.TestCase):
                        concept("shares", [{"end": "2026-01-31", "val": 283.0,
                                            "filed": "2026-02-05"}])})
         self.assertEqual(F.shares_outstanding(f)["value"], 283.0)
+
+
+class TestNothingOldAsCurrent(unittest.TestCase):
+    """v5.51: a figure the filer stopped reporting is N/A, never its last
+    value. KLA's operating income was still March 2015's, and Berkshire's
+    share count was 1.6 million Class A shares of 2014."""
+
+    OLD = four_quarters("OperatingIncomeLoss", "USD", [100.0] * 4, year=2014, filed="2015-02-01")
+    NOW = four_quarters("NetIncomeLoss", "USD", [50.0] * 4)
+
+    def test_a_figure_last_tagged_years_ago(self):
+        got = F.metric(facts(us_gaap={**self.OLD, **self.NOW}), "operating_income")
+        self.assertIsNone(got["value"])
+        self.assertIn("2014-12-31", got["reason"])
+        self.assertIn("2025-12-31", got["reason"])
+
+    def test_it_was_current_then(self):
+        f = facts(us_gaap={**self.OLD, **self.NOW})
+        self.assertEqual(400.0, F.metric(f, "operating_income", as_of="2015-03-01")["value"])
+        self.assertIsNone(F.metric(f, "operating_income", as_of="2024-12-31")["value"],
+                          "nor is it last year's, for a growth rate")
+
+    def test_a_date_far_in_the_future_is_not_the_newest_report(self):
+        f = facts(us_gaap={**self.NOW, "Debt": concept("USD", [instant_fact("2199-12-31", 1.0)])})
+        self.assertEqual("2025-12-31", F._newest_period(f))
+
+    def test_the_newest_quarters_count_not_last_years(self):
+        # Strategy: 278 million over 2025, 428 million by the third quarter.
+        name = "WeightedAverageNumberOfDilutedSharesOutstanding"
+        rows = [fact("2025-01-01", "2025-12-31", 278e6, form="10-K", filed="2026-02-20"),
+                fact("2026-07-01", "2026-09-30", 428e6, filed="2026-11-02")]
+        out = F.shares_outstanding(facts(us_gaap={name: concept("shares", rows)}))
+        self.assertEqual(428e6, out["value"])
+        self.assertIn("quarter to 2026-09-30", out["basis"])
+        self.assertIn("per share class", out["basis"])
+
+    def berkshire(self):
+        name = "WeightedAverageNumberOfSharesOutstandingBasic"
+        rows = [fact("2014-01-01", "2014-12-31", 1643456.0, form="10-K", filed="2015-02-27")]
+        return facts(us_gaap={name: concept("shares", rows), **self.NOW})
+
+    def test_a_count_from_2014_is_no_count(self):
+        out = F.shares_outstanding(self.berkshire())
+        self.assertIsNone(out["value"])
+        self.assertIn("No current share count", out["reason"])
+
+    def test_classes_weighed_off_the_cover_page(self):
+        saved = SH.get
+        hist = {"ok": True, "status": "ok", "latest": {"as_of": "2026-02-10", "shares": 2.157e9, "filed": "2026-02-24"}}
+        SH.get = lambda s, wait=3.0: hist
+        try:
+            out = F.shares_outstanding(self.berkshire(), "BRK-B")
+            self.assertEqual(2.157e9, out["value"])
+            self.assertEqual("2026-02-10", out["as_of"])
+            self.assertIsNone(F.shares_outstanding(self.berkshire(), "V")["value"],
+                              "no ratio on file for its classes: not added up one for one")
+            hist = {"ok": True, "status": "building"}
+            self.assertIn("ask again", F.shares_outstanding(self.berkshire(), "BRK-B")["reason"])
+        finally:
+            SH.get = saved
 
 
 class TestConceptScopeVersusCoverage(unittest.TestCase):

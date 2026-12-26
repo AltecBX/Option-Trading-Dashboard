@@ -2485,7 +2485,7 @@ def _peer_shares(row: dict, facts: dict):
         return got
     if _fund is None or not facts:
         return None
-    return (_fund.shares_outstanding(facts) or {}).get("value")
+    return (_fund.shares_outstanding(facts, row.get("symbol")) or {}).get("value")
 
 
 def _bank_peer_inputs(symbol: str, peer_payload: dict, cfg: dict) -> dict:

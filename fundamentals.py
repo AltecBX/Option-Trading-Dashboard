@@ -1213,9 +1213,45 @@ def _annual_fact(gaap: dict, name: str, as_of: str | None) -> dict | None:
             "derived": False}
 
 
+# How far a twelve-month figure may end before the newest report it is read
+# beside. An average share count is often stated only in the annual report,
+# which is 280 days behind by the third quarter; anything past that is a tag
+# the filer has stopped using.
+_METRIC_MAX_LAG = 300.0
+
+_EVERY_REPORT = ("Assets", "LiabilitiesAndStockholdersEquity", "StockholdersEquity",
+                 "NetIncomeLoss", "ProfitLoss")
+
+
+def _last_report(facts: dict) -> str:
+    """The newest period end of the figures every 10-Q and 10-K carries."""
+    gaap = facts.get("facts", {}).get("us-gaap") or {}
+    return max((r.get("end") or "" for name in _EVERY_REPORT
+                for rows in ((gaap.get(name) or {}).get("units") or {}).values()
+                for r in rows), default="")
+
+
 def metric(facts: dict, name: str, as_of: str | None = None) -> dict:
     """One trailing-twelve-month metric with its full provenance, or an
-    explicit N/A carrying the reason it could not be built."""
+    explicit N/A carrying the reason it could not be built.
+
+    A figure the filer stopped tagging is N/A, not its last value (v5.51):
+    KLA's operating income was still the one for March 2015 and Oracle's
+    pre-tax income August 2018, each divided into today's figures."""
+    out = _metric(facts, name, as_of)
+    if out.get("value") is None:
+        return out
+    newest = _last_report(facts)
+    ref = min(as_of, newest) if as_of and newest else (as_of or newest)
+    lag = _days_between(out["period_end"], ref) if ref else None
+    if lag is not None and lag > _METRIC_MAX_LAG:
+        return _na(f"This company last reported that figure for the twelve "
+                   f"months to {out['period_end']}. Its reports since then, up "
+                   f"to {ref}, do not carry it, so there is no current one.")
+    return out
+
+
+def _metric(facts: dict, name: str, as_of: str | None = None) -> dict:
     gaap = facts.get("facts", {}).get("us-gaap") or {}
     agg = CONCEPTS[name][2]
     got = pick_concept(gaap, name)
@@ -1447,9 +1483,7 @@ def net_income_to_common(facts: dict, as_of: str | None = None) -> dict:
     for a return on common equity — it is after preferred dividends and after
     the slice belonging to non-controlling interests — and LPL Financial's
     series stopped in 2012, so reading it blind put LPL's return on equity at
-    2.8% against a real 18.6%. `NetIncomeLoss` is current far more often and
-    at Charles Schwab picks up a series that reads 1.3 billion dollars
-    against a real 9.7.
+    2.8% against a real 18.6%. `NetIncomeLoss` is current far more often.
 
     So: whichever is CURRENT wins, and where both are equally current the
     common figure wins, because it is the one that matches the denominator.
@@ -1462,6 +1496,9 @@ def net_income_to_common(facts: dict, as_of: str | None = None) -> dict:
         return {**common, "attributable_to": "common shareholders"}
     if total.get("value") is not None:
         note = ""
+        if common.get("value") is None:
+            common = _metric(facts, "net_income_common", as_of)
+            c_end = common.get("period_end") or ""
         if common.get("value") is not None:
             note = (f" This filer's net-income-to-common series stops at "
                     f"{c_end}, so the figure used is total net income to "
@@ -1922,6 +1959,9 @@ def _newest_period(facts: dict) -> str:
     is missing there is still a company filing accounts, and its newest fact
     of any kind says how recently. Read from the filings rather than from the
     clock, so the answer does not change with the date the app is run.
+
+    A date after the filing itself is a schedule, not a report (v5.51): Oracle
+    has tagged one for 2199 and Nucor one for 2027.
     """
     newest = ""
     for taxonomy in ("us-gaap", "ifrs-full"):
@@ -1929,7 +1969,7 @@ def _newest_period(facts: dict) -> str:
             for rows in (entry.get("units") or {}).values():
                 for r in rows or ():
                     end = r.get("end") or ""
-                    if end > newest:
+                    if end > newest and end <= (r.get("filed") or end):
                         newest = end
     return newest
 
@@ -1942,18 +1982,7 @@ def _days_between(a: str | None, b: str | None) -> float | None:
         return None
 
 
-def shares_outstanding(facts: dict) -> dict:
-    """The count, and a warning in its basis when no split list could be read
-    to put it on today's shares (v5.51)."""
-    out = _shares_outstanding(facts)
-    if facts.get("_splits_unknown") and out.get("value"):
-        out["basis"] += (f". The split history could not be read just now: if the stock "
-                         f"split after {out.get('filed')}, this count and earnings per "
-                         f"share are still on the old shares")
-    return out
-
-
-def _shares_outstanding(facts: dict) -> dict:
+def shares_outstanding(facts: dict, symbol: str | None = None) -> dict:
     """Shares currently outstanding, for market cap.
 
     Preferred: the cover-page count (`dei:EntityCommonStockSharesOutstanding`),
@@ -1969,44 +1998,77 @@ def _shares_outstanding(facts: dict) -> dict:
     every ratio built on it. A cover-page count more than `_COVER_MAX_LAG`
     days behind the latest reported period is therefore treated as abandoned
     rather than as current.
+
+    The same limit holds for the average count (v5.51), and it is the newest
+    reported quarter's: the twelve-month average exists only once a year, so
+    Strategy's was 278 million from last year's report with 428 million in the
+    newest quarter. Berkshire last tagged one in 2015, in Class A shares; its
+    count comes from the covers share_history.py reads, which weighs the
+    classes (needs `symbol`).
     """
+    out = _shares_outstanding(facts, symbol)
+    if facts.get("_splits_unknown") and out.get("value"):
+        out["basis"] += (f". The split history could not be read just now: if the stock "
+                         f"split after {out.get('filed')}, this count and earnings per "
+                         f"share are still on the old shares")
+    return out
+
+
+def _shares_outstanding(facts: dict, symbol: str | None) -> dict:
+    newest = _newest_period(facts)
+
+    def behind(day) -> float:
+        return _days_between(day, newest) or 0.0
+
     dei = facts.get("facts", {}).get("dei") or {}
-    entry = dei.get("EntityCommonStockSharesOutstanding")
-    m_dil = metric(facts, "diluted_shares")
-    period = m_dil.get("period_end") or _newest_period(facts)
-    if entry:
-        rows = entry.get("units", {}).get("shares") or []
-        rows = [r for r in rows if r.get("val")]
-        if rows:
-            r = max(rows, key=lambda x: (x.get("end") or "", x.get("filed") or ""))
-            lag = _days_between(r.get("end"), period)
-            if lag is None or lag <= _COVER_MAX_LAG:
-                return {"value": float(r["val"]), "as_of": r.get("end"),
-                        "filed": r.get("filed"),
-                        "basis": "Shares outstanding from the latest filing "
-                                 "cover page",
-                        "source": "SEC EDGAR Company Facts (dei)", "reason": ""}
-            if m_dil.get("value"):
-                return {"value": m_dil["value"], "as_of": m_dil["period_end"],
-                        "filed": m_dil.get("filed"),
-                        "basis": (f"Average diluted shares over the trailing "
-                                  f"twelve months. This filer last tagged a "
-                                  f"cover-page share count for "
-                                  f"{r.get('end')}, {lag:.0f} days before its "
-                                  f"latest reported period, so that count is "
-                                  f"no longer current."),
-                        "source": "SEC EDGAR Company Facts (XBRL)",
-                        "reason": ""}
-    m = m_dil
-    if m["value"]:
-        return {"value": m["value"], "as_of": m["period_end"],
-                "filed": m.get("filed"),
-                "basis": "Average diluted shares over the trailing twelve "
-                         "months (this filer reports its cover-page share "
-                         "count per share class, which SEC Company Facts "
-                         "does not carry)",
+    rows = [r for r in ((dei.get("EntityCommonStockSharesOutstanding") or {})
+                        .get("units", {}).get("shares") or []) if r.get("val")]
+    why = ("this filer reports its cover-page share count per share class, "
+           "which SEC Company Facts does not carry")
+    if rows:
+        r = max(rows, key=lambda x: (x.get("end") or "", x.get("filed") or ""))
+        if behind(r.get("end")) <= _COVER_MAX_LAG:
+            return {"value": float(r["val"]), "as_of": r.get("end"),
+                    "filed": r.get("filed"),
+                    "basis": "Shares outstanding from the latest filing "
+                             "cover page",
+                    "source": "SEC EDGAR Company Facts (dei)", "reason": ""}
+        why = (f"this filer last tagged a cover-page share count for "
+               f"{r.get('end')}, {behind(r.get('end')):.0f} days before its latest "
+               f"reported period, so that count is no longer current")
+    avg = next((p for p in reversed(pit_series(facts, "diluted_shares")) if p["value"]), None)
+    if avg and behind(avg["period_end"]) <= _COVER_MAX_LAG:
+        return {"value": avg["value"], "as_of": avg["period_end"],
+                "filed": avg.get("filed"),
+                "basis": f"Average diluted shares over the {avg['span']} to "
+                         f"{avg['period_end']} ({why})",
                 "source": "SEC EDGAR Company Facts (XBRL)", "reason": ""}
-    return _na("No share count on file.")
+    return _weighed_covers(symbol, newest) or _na(
+        "No current share count on file." if rows or avg else "No share count on file.")
+
+
+def _weighed_covers(symbol: str | None, newest: str) -> dict | None:
+    """share_history.py's newest count, where it knows what each share class
+    is worth. None for the others: Visa's classes do not count one for one."""
+    if not symbol:
+        return None
+    try:
+        import share_history as _sh
+        if not _sh._weights(str(symbol)):                # noqa: SLF001
+            return None
+        got = _sh.get(symbol)
+    except Exception:  # noqa: BLE001
+        return None
+    last = got.get("latest") or {}
+    if got.get("status") != "ok" or not last.get("shares"):
+        return _na("Its share classes are being counted from its filings' cover "
+                   "pages; ask again in a minute.")
+    if (_days_between(last.get("as_of"), newest) or 0.0) > _COVER_MAX_LAG:
+        return None
+    return {"value": last["shares"], "as_of": last["as_of"], "filed": last.get("filed"),
+            "basis": "Every share class on the latest filing cover page, each at "
+                     "what it converts into",
+            "source": "SEC filings (cover page)", "reason": ""}
 
 
 def fundamentals(symbol: str, as_of: str | None = None) -> dict:
@@ -2042,7 +2104,7 @@ def fundamentals(symbol: str, as_of: str | None = None) -> dict:
             {"value": prior["value"], "period_end": prior["period_end"]}
             if prior.get("value") is not None else None)
 
-    out["shares_outstanding"] = shares_outstanding(facts)
+    out["shares_outstanding"] = shares_outstanding(facts, symbol)
     ocf = out["metrics"]["operating_cash_flow"]
     cap = out["metrics"]["capex"]
     if ocf.get("value") is not None and cap.get("value") is not None:

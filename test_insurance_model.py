@@ -183,8 +183,17 @@ class TestCompatibility(unittest.TestCase):
     def test_a_stale_premium_series_refuses_the_loss_ratio(self):
         m = metrics(stale_premiums=True)
         self.assertIsNone(m["loss_ratio_pct"]["value"])
-        self.assertIn("same twelve months", m["loss_ratio_pct"]["reason"])
-        self.assertIn("date mismatch", m["loss_ratio_pct"]["reason"])
+        # v5.51: refused one step earlier, as a series the filer has stopped.
+        self.assertIn("last reported that figure for the twelve months to 2018-12-31",
+                      m["loss_ratio_pct"]["reason"])
+
+    def test_two_series_a_quarter_apart_are_still_refused(self):
+        r = IM.ratio_of({"value": 5.0, "period_start": "2025-01-01", "period_end": "2025-12-31"},
+                        {"value": 9.0, "period_start": "2024-10-01", "period_end": "2025-09-30"},
+                        "basis")
+        self.assertIsNone(r["value"])
+        self.assertIn("same twelve months", r["reason"])
+        self.assertIn("date mismatch", r["reason"])
 
     def test_a_matched_pair_computes(self):
         m = metrics()
