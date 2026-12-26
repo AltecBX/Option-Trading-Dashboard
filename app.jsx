@@ -4999,7 +4999,9 @@ function App() {
                   <div className="chart-stat"
                        title={ivRankInfo?.iv_rank != null
                          ? `IV Rank from ${ivRankInfo.iv_rank_days} days of local history. Current ATM IV30 is at the ${ivRankInfo.iv_rank.toFixed(0)}% mark of its observed range. Above 70 = rich premium territory, below 30 = cheap. IV Pct ${ivRankInfo.iv_pct != null ? ivRankInfo.iv_pct.toFixed(0) + "%" : "n/a"} of days had lower IV.`
-                         : (ivRankInfo?.iv_rank_days > 0
+                         : (ivRankInfo?.iv_rank_days >= 20
+                             ? `No 30-day IV reading right now, so nothing to rank against ${ivRankInfo.iv_rank_days} days of history.`
+                             : ivRankInfo?.iv_rank_days > 0
                              ? `Building IV history. ${ivRankInfo.iv_rank_days} of 20 days collected before rank can be computed.`
                              : "Loading IV history…")}>
                     <div className="chart-stat-lbl">IV RANK</div>
@@ -5008,7 +5010,7 @@ function App() {
                     </div>
                     <div className="chart-stat-sub">
                       {ivRankInfo?.iv_rank == null
-                        ? (ivRankInfo?.iv_rank_days > 0 ? `${ivRankInfo.iv_rank_days}/20 days` : "building…")
+                        ? (ivRankInfo?.iv_rank_days >= 20 ? "no reading" : ivRankInfo?.iv_rank_days > 0 ? `${ivRankInfo.iv_rank_days}/20 days` : "building…")
                         : ivRankInfo.iv_rank >= 70 ? "premium rich"
                         : ivRankInfo.iv_rank <= 30 ? "premium cheap"
                         : "neutral"}
@@ -7459,9 +7461,11 @@ function App() {
                         const ivRkDays = snap.iv_rank_days || 0;
                         const ivRkClass = ivRk == null ? "" : ivRk >= 70 ? "rich" : ivRk <= 30 ? "cheap" : "";
                         const ivRkTip = ivRk == null
-                          ? (ivRkDays > 0
+                          ? (ivRkDays >= 20
+                              ? `No 30-day IV reading right now, so nothing to rank against ${ivRkDays} days of history.`
+                              : ivRkDays > 0
                               ? `Building IV history. ${ivRkDays} of 20 days collected before rank can be computed.`
-                              : "No IV history yet. Rank is computed from local snapshots, growing as you scan.")
+                              : "No IV history yet. Rank is computed from local snapshots, one a day while the market is open.")
                           : `IV Rank from ${ivRkDays} days of local history. Current ATM IV30 is at the ${ivRk.toFixed(0)} percent mark of its observed range. IV Pct ${snap.iv_pct != null ? snap.iv_pct.toFixed(0) + "%" : "n/a"} of days had lower IV. Above 70 = rich, below 30 = cheap.`;
                         const earnD = snap.earnings_in_days;
                         const earnClass = earnD == null ? "" : earnD <= 7 ? "earn-urgent" : earnD <= 14 ? "earn-close" : "";
@@ -7474,7 +7478,9 @@ function App() {
                             <td className="scan-sym">{sym}</td>
                             <td className="scan-num">${(getLivePrice(sym) ?? snap.price).toFixed(2)}</td>
                             <td className={`scan-num ${chg >= 0 ? "up" : "down"}`}>{chg >= 0 ? "+" : ""}{chg.toFixed(2)}%</td>
-                            <td className="scan-num">{snap.iv30_avg != null ? `${(snap.iv30_avg * 100).toFixed(0)}%` : "—"}</td>
+                            <td className="scan-num"
+                                title={snap.iv30_basis === "nearest expiry" ? "No 30-day reading right now: this is the nearest expiry's IV." : undefined}>
+                              {snap.iv30_avg != null ? `${(snap.iv30_avg * 100).toFixed(0)}%${snap.iv30_basis === "nearest expiry" ? "*" : ""}` : "—"}</td>
                             <td className="scan-num">{snap.hv20 != null ? `${(snap.hv20 * 100).toFixed(0)}%` : "—"}</td>
                             <td className={`scan-num ${richClass}`}>{richness != null ? richness.toFixed(2) : "—"}</td>
                             <td className={`scan-num ${ivRkClass}`}

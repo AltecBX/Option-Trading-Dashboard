@@ -3059,6 +3059,22 @@ def load_earnings_history(symbol: str, weeks: int) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════
 #  Build payload + bake HTML
 # ═══════════════════════════════════════════════════════════════════════════
+def _chain_iv30(chain: dict | None) -> float | None:
+    """The 30-day IV of a whole chain, by the premium engine's own measure,
+    or None. An expiry standing alone counts only near 30 days: the front
+    week is another number (v5.51)."""
+    if _pedge is None or not chain:
+        return None
+    try:
+        got = _pedge.iv30(chain, _et_today(), _pedge.config()[0], market_open=_intraday.market_open())
+    except Exception as exc:  # noqa: BLE001
+        print(f"[scan] 30-day IV failed: {exc}", file=sys.stderr)
+        return None
+    if not got or (got["method"] == "nearest_expiry" and not 20 <= got["lower"]["dte"] <= 45):
+        return None
+    return got["iv30"]
+
+
 def build_scan_snapshot(symbol: str) -> dict:
     """Lightweight scan-mode snapshot for the watchlist scanner.
 
@@ -3068,7 +3084,8 @@ def build_scan_snapshot(symbol: str) -> dict:
     yfinance cache.
 
     Output schema:
-      symbol, price, change_pct, hv20 (annualized), iv30_avg, iv_rank,
+      symbol, price, change_pct, hv20 (annualized), iv30_avg, iv30_basis
+      ("30-day", or "nearest expiry" when there is no such reading), iv_rank,
       richness, expected_high, expected_low, dte_front,
       put_safe_pct, call_safe_pct, earnings_in_days, error?
     """
@@ -3102,7 +3119,7 @@ def build_scan_snapshot(symbol: str) -> dict:
         out["change_pct"] = round(((price - prev) / prev) * 100.0, 3) if prev else 0.0
 
         # Front expiration + ATM IV. Try Schwab chain first; fall back to yf.
-        iv30_avg = None
+        front_iv = iv30 = None
         front_exp = None
         atm_call_iv = atm_put_iv = None
         chain_handled = False
@@ -3110,6 +3127,7 @@ def build_scan_snapshot(symbol: str) -> dict:
             try:
                 full = sc.get_option_chain(symbol)
                 if full and full.get("expirations"):
+                    iv30 = _chain_iv30(full)
                     today = date.today()
                     valid = []
                     for e in full["expirations"]:
@@ -3159,11 +3177,11 @@ def build_scan_snapshot(symbol: str) -> dict:
                 except Exception:
                     pass
         if atm_call_iv and atm_put_iv:
-            iv30_avg = (atm_call_iv + atm_put_iv) / 2.0
+            front_iv = (atm_call_iv + atm_put_iv) / 2.0
         elif atm_call_iv:
-            iv30_avg = atm_call_iv
+            front_iv = atm_call_iv
         elif atm_put_iv:
-            iv30_avg = atm_put_iv
+            front_iv = atm_put_iv
 
         # DTE to front expiration
         if front_exp:
@@ -3175,7 +3193,9 @@ def build_scan_snapshot(symbol: str) -> dict:
         else:
             out["dte_front"] = 7
 
-        out["iv30_avg"] = round(iv30_avg, 4) if iv30_avg else None
+        shown_iv = iv30 or front_iv
+        out["iv30_avg"] = round(shown_iv, 4) if shown_iv else None
+        out["iv30_basis"] = ("30-day" if iv30 else "nearest expiry") if shown_iv else None
 
         # yfinance still needed for HV history + earnings dates regardless
         # of which source provided price/chain.
@@ -3198,26 +3218,30 @@ def build_scan_snapshot(symbol: str) -> dict:
             out["richness"] = None
 
         # ── IV rank / IV percentile (v1.14) ─────────────────────────
-        # Persist today's iv30_avg, then compute rank and percentile
+        # Persist today's 30-day IV, then compute rank and percentile
         # from the local history. Best-effort: any failure leaves
         # iv_rank/iv_pct null and the rest of the snapshot unaffected.
+        # Only a 30-day reading is ranked, and only one taken while the
+        # market trades is stored (v5.51): the front week's replaced the
+        # premium scan's reading of the day, 85% for 32% in an earnings week.
         out["iv_rank"] = None
         out["iv_pct"] = None
         out["iv_rank_days"] = 0
-        if out.get("iv30_avg"):
-            try:
-                _iv_history_append(symbol, out["iv30_avg"])
-                hist = _iv_history_load(symbol)
-                rank = _iv_history_compute_rank(hist, out["iv30_avg"])
+        try:
+            if iv30 and _intraday.market_open():
+                _iv_history_append(symbol, iv30)
+            hist = _iv_history_load(symbol)
+            out["iv_rank_days"] = len(hist)
+            if iv30:
+                rank = _iv_history_compute_rank(hist, iv30)
                 out["iv_rank"] = rank["iv_rank"]
                 out["iv_pct"] = rank["iv_pct"]
-                out["iv_rank_days"] = rank["iv_rank_days"]
-            except Exception as exc:  # noqa: BLE001
-                print(f"[scan] iv_rank failed for {symbol}: {exc}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] iv_rank failed for {symbol}: {exc}", file=sys.stderr)
 
         # Expected weekly range from front IV: spot * (1 ± IV * sqrt(dte/365))
-        if iv30_avg and out.get("dte_front"):
-            move = iv30_avg * ((out["dte_front"] / 365.0) ** 0.5)
+        if front_iv and out.get("dte_front"):
+            move = front_iv * ((out["dte_front"] / 365.0) ** 0.5)
             out["expected_high"] = round(price * (1 + move), 2)
             out["expected_low"] = round(price * (1 - move), 2)
         else:
