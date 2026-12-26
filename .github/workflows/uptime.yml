@@ -49,7 +49,8 @@ jobs:
           JT_API_KEY: ${{ secrets.JT_API_KEY }}
           # Optional. Set it to the *.up.railway.app address on Railway's
           # Networking page to get a warning two weeks BEFORE the certificate
-          # expires, instead of an alert once it has. It changes whenever the
+          # expires, instead of an alert once it has. The warning comes once a
+          # day and leaves the run green. The address changes whenever the
           # custom domain is re-added — the runbook says to update it.
           RAILWAY_ORIGIN_HOST: ${{ secrets.RAILWAY_ORIGIN_HOST }}
           # Push, using the same providers and variable names the app uses.

@@ -300,7 +300,7 @@ variables → Actions**) are optional extras:
 | `ORIGIN DOWN` | Cloudflare cannot reach Railway | Railway: deployed? in credit? |
 | `WIDE OPEN` | **a stranger reached the dashboard** | set the DNS record back to Proxied (orange) now |
 | `BLOCKED BY ACCESS` | the service token was refused | remake it in Cloudflare → Access → Service Auth and update the secrets |
-| `CERTIFICATE EXPIRING` | 14 days or fewer left | do the certificate fix on a quiet evening |
+| `CERTIFICATE EXPIRING` | 14 days or fewer left; said once a day, and the run stays green | do the certificate fix on a quiet evening |
 | `NOT SET UP` | the login answered `/healthz` | "Switching the alarm on" above |
 | `UNREACHABLE` | no answer at all | check Railway and Cloudflare are both up |
 

@@ -6,9 +6,12 @@ that pins it: a 302 from Cloudflare Access is NOT health. Anybody who later
 "simplifies" this monitor into `if status < 400: ok` has to delete a test
 that says, in words, why that is wrong.
 """
+import contextlib
 import datetime as dt
+import io
 import os
 import unittest
+from unittest import mock
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
@@ -127,7 +130,7 @@ class TheAlertingIsLoudOnceNotForever(unittest.TestCase):
         self.assertFalse(M.should_alert(2))
         self.assertFalse(M.should_alert(5))
 
-    def test_it_speaks_up_again_about_once_an_hour(self):
+    def test_it_speaks_up_again_every_sixth_run(self):
         self.assertTrue(M.should_alert(M.REALERT_EVERY))
         self.assertTrue(M.should_alert(M.REALERT_EVERY * 2))
 
@@ -145,6 +148,78 @@ class TheAlertingIsLoudOnceNotForever(unittest.TestCase):
     def test_no_history_reads_as_a_new_failure_so_it_still_alerts(self):
         # Losing the history must make it noisier, never quieter.
         self.assertTrue(M.should_alert(M.consecutive_failures(["failure"])))
+
+
+UP = (True, "OK", "up", 200)
+DOWN = (False, "ORIGIN CERTIFICATE", "526", 526)
+NOT_SET_UP = (None, "NOT SET UP", "login", 302)
+
+
+class AWholeRun(unittest.TestCase):
+    """main() with the probes answered for it (v5.51)."""
+
+    def _run(self, health=UP, days=None, history=(), number=1, now=None):
+        now = now or dt.datetime(2026, 12, 26, 23, 0, tzinfo=dt.timezone.utc)
+        runs = [{"conclusion": c, "run_started_at": (now - dt.timedelta(hours=5 * (i + 1))).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")} for i, c in enumerate(history)]
+        self.pushed = []
+        env = {"JT_BASE": "https://x.test", "RAILWAY_ORIGIN_HOST": "o.test", "GITHUB_RUN_NUMBER": str(number)}
+
+        def expiry(*_a):
+            if isinstance(days, Exception):
+                raise days
+            return days
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.multiple(
+                    M, probe_open_health=lambda b: health, probe_guard=lambda b: (True, "GUARDED", "", 302),
+                    cert_days_left=expiry, recent_runs=lambda *a, **k: runs[:M.HISTORY], CONFIRM_WAIT=0,
+                    _utc_now=lambda: now,
+                    notify=lambda title, msg, priority=1: self.pushed.append((title, priority))):
+            code = M.main()
+        self.out = out.getvalue()
+        return code
+
+    def test_a_long_outage_keeps_reminding(self):
+        # Only so many runs are read back, so the count stopped at 13 and
+        # nothing was said again however long the site stayed down.
+        reminders = 0
+        for n in range(1, 61):
+            self._run(DOWN, history=["failure"] * (n - 1), number=1000 + n)
+            reminders += bool(self.pushed)
+        self.assertGreaterEqual(reminders, 60 // M.REALERT_EVERY)
+        self.assertLessEqual(reminders, 60 // M.REALERT_EVERY + 2)
+
+    def test_a_certificate_running_out_is_not_a_red_run(self):
+        # It was, for two weeks; and an outage in those weeks was "already
+        # alerted", so the one alert that matters stayed silent.
+        self.assertEqual(self._run(days=9), 0)
+        self.assertEqual(self.pushed, [("Dashboard: CERTIFICATE EXPIRING", 0)])
+        self.assertIn("::warning title=CERTIFICATE EXPIRING::", self.out)
+        self.assertEqual(self._run(DOWN, days=9, history=["success"] * 12), 1)
+        self.assertEqual(self.pushed, [("Dashboard: ORIGIN CERTIFICATE", 1)])
+
+    def test_the_warning_comes_once_a_day_in_the_evening(self):
+        start, said = dt.datetime(2026, 12, 20, 1, 0, tzinfo=dt.timezone.utc), []
+        for i in range(24):                      # five days, a run every five hours
+            now = start + dt.timedelta(hours=5 * i)
+            self._run(days=9, history=["success"] * min(i, M.HISTORY), now=now)
+            said += [now] if self.pushed else []
+        self.assertIn(len(said), (5, 6))
+        self.assertTrue(all(t.hour >= 22 or t.hour < 4 for t in said[1:]), said)
+
+    def test_the_last_days_are_louder(self):
+        self._run(days=M.CERT_CRITICAL_DAYS)
+        self.assertEqual(self.pushed, [("Dashboard: CERTIFICATE EXPIRING", 1)])
+
+    def test_a_site_that_answers_is_up_whatever_its_certificate_says(self):
+        # On Cloudflare's "Full" an expired certificate stops nobody.
+        for days in (-1, -2, OSError("no answer")):
+            self.assertEqual(self._run(days=days), 0, days)
+            self.assertEqual(len(self.pushed), 1)
+
+    def test_with_nothing_else_to_go_on_an_expired_certificate_is_an_outage(self):
+        self.assertEqual(self._run(NOT_SET_UP, days=-1), 1)
+        self.assertEqual(self.pushed, [("Dashboard: CERTIFICATE EXPIRED", 1)])
 
 
 class TheAlertItselfMustNotGoMissing(unittest.TestCase):

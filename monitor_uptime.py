@@ -35,7 +35,7 @@ THE CHECK THAT PREVENTS RATHER THAN REPORTS
 
 Given the origin host, the certificate's expiry is readable directly, and a
 warning fourteen days out turns a market-hours outage into a calm evening's
-work. The origin host is optional: without it the other two probes still
+work. It is a warning, once a day in the evening, and never a red run. The origin host is optional: without it the other two probes still
 run, and the monitor says the check was skipped rather than implying it
 passed.
 """
@@ -67,6 +67,8 @@ RUNBOOK = ("Cloudflare -> SSL/TLS -> Overview -> set it to Full, not Full "
 # is the app's own watch now (front_door.py); this is the backstop for the
 # day the app itself is what died.
 REALERT_EVERY = 6
+HISTORY = 12               # earlier runs read back to tell a new failure from an old one
+WARN_DAY_STARTS = 22       # UTC, about 5 PM in New York: the certificate warning is evening work
 
 NTFY_DEFAULT = "https://ntfy.sh"
 
@@ -207,11 +209,34 @@ def consecutive_failures(conclusions):
     return n
 
 
-def should_alert(failures):
-    """First failure, then once an hour. Never silent on a new outage."""
+def should_alert(failures, run_number=0):
+    """First failure, then every sixth. Never silent on a new outage.
+
+    Past HISTORY failures the count stands still, because no more runs are
+    read back, and the reminders stopped for good (v5.51). From there the
+    workflow's own run number, which goes up by one a run, keeps the beat."""
     if failures <= 0:
         return False
+    if failures > HISTORY and run_number:
+        failures = run_number
     return failures == 1 or failures % REALERT_EVERY == 0
+
+
+def _warn_day(when):
+    return (when - _dt.timedelta(hours=WARN_DAY_STARTS)).date()
+
+
+def first_run_of_the_day(runs, now):
+    """Has no earlier run looked since the day's warning became due? With no
+    history to read the answer is yes: noisier, never quieter."""
+    for r in runs:
+        try:
+            then = _dt.datetime.fromisoformat(str(r.get("run_started_at")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if _warn_day(then) == _warn_day(now):
+            return False
+    return True
 
 
 # ── probes ──────────────────────────────────────────────────────────────────
@@ -339,8 +364,12 @@ def notify(title, message, priority=1):
     return sent
 
 
-def recent_conclusions(repo, workflow, token, limit=12):
-    """Conclusions of this workflow's previous runs, newest first.
+def _utc_now():
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
+def recent_runs(repo, workflow, token, limit=HISTORY):
+    """This workflow's previous runs, newest first.
 
     Used only to decide how NOISY to be. If it cannot be read, the monitor
     treats the failure as new and alerts — erring towards telling you.
@@ -358,7 +387,7 @@ def recent_conclusions(repo, workflow, token, limit=12):
     except Exception as exc:  # noqa: BLE001
         print(f"[history] {exc}", file=sys.stderr)
         return []
-    return [r.get("conclusion") for r in data.get("workflow_runs", [])]
+    return data.get("workflow_runs") or []
 
 
 # ── entry point ─────────────────────────────────────────────────────────────
@@ -403,13 +432,20 @@ def main():
     else:
         cert_ok, cert_code, cert_msg = classify_cert(days)
 
+    # A certificate that is only going to be a problem, or one that stops
+    # nobody because the site answers, is a warning (v5.51). As a red run it
+    # used up the first failure, and an outage in the two weeks before the
+    # expiry was "already alerted". Only when nothing else can say whether
+    # the site is up does a bad certificate stand for an outage.
+    cert_down = health_ok is None and days is not None and days < 0
+
     word = {True: "PASS", False: "FAIL", None: "NOT WATCHING"}[health_ok]
     lines = [
         f"health  {word}  [{health_code}] {health_msg}"
         f"  (http {health_status})",
         f"guard   {'PASS' if guard_ok else 'FAIL'}  [{guard_code}] {guard_msg}"
         f"  (http {guard_status})",
-        f"cert    {'PASS' if cert_ok else 'FAIL'}  [{cert_code}] {cert_msg}",
+        f"cert    {'PASS' if cert_ok else 'FAIL' if cert_down else 'WARN'}  [{cert_code}] {cert_msg}",
     ]
     report = "\n".join(lines)
     print(report)
@@ -418,14 +454,23 @@ def main():
         # Not an outage, so not a red run and an email every few hours; but
         # not a quiet green either. GitHub shows this on the run's page.
         print(f"::warning title=The site alarm is only half on::{health_msg}")
-    if health_ok is not False and guard_ok and cert_ok:
+    down = health_ok is False or not guard_ok or cert_down
+    if not down and cert_ok:
         return 0
 
-    history = recent_conclusions(os.environ.get("GITHUB_REPOSITORY", ""),
-                                 os.environ.get("MONITOR_WORKFLOW_FILE", "uptime.yml"),
-                                 os.environ.get("GITHUB_TOKEN", ""))
-    failures = consecutive_failures(["failure"] + history)
-    if should_alert(failures):
+    runs = recent_runs(os.environ.get("GITHUB_REPOSITORY", ""),
+                       os.environ.get("MONITOR_WORKFLOW_FILE", "uptime.yml"),
+                       os.environ.get("GITHUB_TOKEN", ""))
+    if not down:
+        print(f"::warning title={cert_code}::{cert_msg}")
+        if first_run_of_the_day(runs, _utc_now()):
+            notify(f"Dashboard: {cert_code}", report + f"\n\n{base}",
+                   priority=0 if days is not None and days > CERT_CRITICAL_DAYS else 1)
+        return 0
+
+    failures = consecutive_failures(["failure"] + [r.get("conclusion") for r in runs])
+    number = os.environ.get("GITHUB_RUN_NUMBER", "")
+    if should_alert(failures, int(number) if number.isdigit() else 0):
         headline = next(c for ok_, c in
                         ((health_ok is not False, health_code), (guard_ok, guard_code), (cert_ok, cert_code))
                         if not ok_)
