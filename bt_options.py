@@ -391,9 +391,11 @@ def simulate_position(bars: list, i_signal: int, structure: str,
             worst = max(-legs_value(legs, b["high"], iv_k, days_left),
                         -legs_value(legs, b["low"], iv_k, days_left))
             if stop_x is not None and worst >= credit * stop_x:
-                px = credit * stop_x
-                events.append({"date": b["date"][:10], "type": "stop",
-                               "detail": f"buy-back at {stop_x}× credit{sold}"})
+                # Opened past the stop: it fills at the open (v5.51).
+                px = max(credit * stop_x, -legs_value(legs, b["open"], iv_k, days_left))
+                at = (f"opened past the {stop_x}× stop, bought back at {px / credit:.1f}× credit"
+                      if px > credit * stop_x else f"buy-back at {stop_x}× credit")
+                events.append({"date": b["date"][:10], "type": "stop", "detail": at + sold})
                 spr = sum(option_spread(abs(L["entry_px"]), b["close"], L["strike"], days_left) for L in legs)
                 return make_trade(-(px + spr), b["date"][:10], "stop", stock_cash)
             if pt is not None and cost_close <= credit * (1 - pt / 100.0):
@@ -412,7 +414,8 @@ def simulate_position(bars: list, i_signal: int, structure: str,
             worst = min(legs_value(legs, b["high"], iv_k, days_left),
                         legs_value(legs, b["low"], iv_k, days_left))
             if stop_x is not None and worst <= debit * (1 - min(stop_x, 1.0)):
-                px = max(0.0, debit * (1 - min(stop_x, 1.0)))
+                px = max(0.0, min(debit * (1 - min(stop_x, 1.0)),
+                                  legs_value(legs, b["open"], iv_k, days_left)))
                 events.append({"date": b["date"][:10], "type": "stop", "detail": "debit stop"})
                 return make_trade(px - option_spread(px, b["close"], legs[0]["strike"], days_left),
                                   b["date"][:10], "stop")
