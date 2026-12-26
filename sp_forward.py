@@ -40,7 +40,9 @@ import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-SP_FORWARD_VERSION = "sp-forward-1.0.0"
+import market_calendar
+
+SP_FORWARD_VERSION = "sp-forward-1.1.0"      # 1.1: settled on the expiration's own close, once (v5.51)
 
 _DATA_DIR: Path | None = None
 _BARS_FN = None
@@ -188,24 +190,38 @@ def _grades_path(day: str) -> Path | None:
     return None if _DATA_DIR is None else _DATA_DIR / "sell" / "grades" / f"{day}.jsonl"
 
 
+def _settle_day(exp: date) -> date:
+    """The session whose close settles this expiration: its own day, or the
+    one before when that is a holiday."""
+    return exp if market_calendar.is_session(exp) else market_calendar.previous_session(exp)
+
+
 def load_grades(days: int = 400) -> list[dict]:
+    """The stored grades, one per trade, the newest kept. Before v5.51 a grade
+    could be made on a close from before the expiration, or several times over
+    after restarts. Those rows stay on disk and are not read: the trade counts
+    as ungraded, and `grade_pending` grades it properly."""
     if _DATA_DIR is None:
         return []
     folder = _DATA_DIR / "sell" / "grades"
     if not folder.exists():
         return []
     d0 = date.today() - timedelta(days=int(days))
-    out = []
+    out: dict = {}
     for p in sorted(folder.glob("*.jsonl")):
         try:
             if date.fromisoformat(p.stem) < d0:
                 continue
             for line in p.read_text().splitlines():
-                if line.strip():
-                    out.append(json.loads(line))
+                if not line.strip():
+                    continue
+                g = json.loads(line)
+                settle = _settle_day(date.fromisoformat(str(g.get("expiration"))[:10]))
+                if str(g.get("bars_through"))[:10] == settle.isoformat():
+                    out[f"{g.get('day')}|{g.get('key')}"] = g
         except Exception:  # noqa: BLE001
             continue
-    return out
+    return list(out.values())
 
 
 def _graded_keys() -> set:
@@ -230,7 +246,7 @@ def grade_record(rec: dict, bars: list[dict], today: date | None = None) -> dict
     if not window:
         return None
     last = date.fromisoformat(str(window[-1]["date"])[:10])
-    if (exp - last).days > 4:      # bars stop short of expiration — not gradable yet
+    if last != _settle_day(exp):   # bars stop short of the settling close — not gradable yet
         return None
     side = rec.get("side")
     ks = float(rec["short_strike"])
@@ -428,9 +444,10 @@ def calibration(refresh: bool = False, min_n: int = MIN_N_DEFAULT) -> dict:
     if not refresh and p is not None and p.exists():
         try:
             data = json.loads(p.read_text())
-            with _LOCK:
-                _STATE["calibration"] = data
-            return data
+            if data.get("version") == SP_FORWARD_VERSION:      # else it counted copies: build it again
+                with _LOCK:
+                    _STATE["calibration"] = data
+                return data
         except Exception:  # noqa: BLE001
             pass
     data = build_calibration(load_grades(), min_n=min_n)

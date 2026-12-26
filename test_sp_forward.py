@@ -20,6 +20,7 @@ import unittest
 from datetime import date, timedelta
 from pathlib import Path
 
+import market_calendar
 import sp_forward as fw
 
 
@@ -103,6 +104,21 @@ class GradeRecord(unittest.TestCase):
     def test_not_graded_when_bars_stop_short(self):
         bars = _bars(date(2026, 1, 6), [100] * 5)      # ends Jan 12, expiry Jan 30
         self.assertIsNone(fw.grade_record(_rec(), bars, TODAY))
+
+    def test_the_close_that_settles_it_must_be_there(self):
+        """v5.51: bars ending a day or two before the expiration were graded on
+        that earlier close, and the grade was final. A put that finished $3 in
+        the money on Friday went down as a win on Thursday's price."""
+        week = _bars(date(2026, 1, 26), [100, 99, 98, 97, 87])     # Monday to Friday January 30
+        self.assertIsNone(fw.grade_record(_rec(), week[:4], TODAY), "Friday's bar has not arrived")
+        g = fw.grade_record(_rec(), week, TODAY)
+        self.assertEqual(("2026-01-30", 0), (g["bars_through"], g["expired_worthless"]))
+
+    def test_a_holiday_friday_settles_on_thursday(self):
+        rec = _rec(day="2025-04-14", expiration="2025-04-18")      # Good Friday
+        week = _bars(date(2025, 4, 15), [100, 99, 87])             # Tuesday to Thursday
+        self.assertIsNone(fw.grade_record(rec, week[:2], TODAY))
+        self.assertEqual("2025-04-17", fw.grade_record(rec, week, TODAY)["bars_through"])
 
     def test_entry_bar_excluded_from_window(self):
         # a low on the entry day itself must not count as a touch
@@ -218,6 +234,76 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(cal["n_graded"], 1)
         self.assertTrue(Path(tmp, "sell", "calibration.json").exists())
         ss._DATA_DIR = None
+
+
+class TheStoreCountsEachTradeOnce(unittest.TestCase):
+    """v5.51: the list of what was already recorded today lived in memory only,
+    so every restart wrote today's sales again, and each copy was graded and
+    counted in the calibration."""
+
+    C = {"symbol": "XYZ", "strategy": "cash_secured_put", "side": "put", "short_strike": 95.0, "spot": 100.0,
+         "dte": 3, "dte_bucket": "1-7", "legs": 1, "quote": {"bid": 0.5, "ask": 0.55, "iv": 0.4},
+         "credit": 0.5, "net_credit": 0.493, "probability": {"p0_model": 0.9}}
+
+    def setUp(self):
+        import sell_scan as ss
+        self.ss = ss
+        self.dir = tempfile.TemporaryDirectory(prefix="spf_")
+        self.addCleanup(self.dir.cleanup)
+        # A Monday sale for that Friday, two or three weeks ago.
+        self.mon = date.today() - timedelta(days=date.today().weekday() + 21)
+        self.fri = market_calendar.weekly_expiry(self.mon + timedelta(days=4))
+        self.sale = {**self.C, "expiration": self.fri.isoformat()}
+        ss.configure(data_dir=self.dir.name, now_fn=lambda: self.mon)
+        ss._STATE["recorded"].clear()
+        fw._STATE.update(graded_keys=None, calibration=None)
+        days = [self.mon + timedelta(days=i) for i in range(7)]
+        self.bars = [{"date": d.isoformat(), "open": 100, "high": 101, "low": 99, "close": 100}
+                     for d in days if market_calendar.is_session(d)]
+        fw.configure(data_dir=self.dir.name, bars_fn=lambda s: self.bars)
+
+        def reset():
+            ss.configure(data_dir=None)
+            fw.configure()
+            ss._STATE["recorded"].clear()
+            fw._STATE.update(graded_keys=None, calibration=None)
+        self.addCleanup(reset)
+
+    def files(self, sub):
+        return sorted(Path(self.dir.name, "sell", sub).glob("*.jsonl"))
+
+    def test_a_restart_does_not_record_it_again(self):
+        for _ in range(3):
+            self.ss._STATE["recorded"].clear()                    # what a restart leaves
+            self.ss._record_predictions([self.sale], "balanced", "h")
+        self.assertEqual(1, len(self.files("predictions")[0].read_text().splitlines()))
+
+    def test_copies_already_on_disk_count_once(self):
+        self.ss._record_predictions([self.sale], "balanced", "h")
+        p = self.files("predictions")[0]
+        p.write_text(p.read_text() * 4)
+        self.assertEqual(1, len(self.ss.predictions(60)))
+        self.assertEqual(1, fw.grade_pending()["graded_now"])
+        g = self.files("grades")[0]
+        g.write_text(g.read_text() * 4)                           # copies graded before the fix
+        self.assertEqual(1, len(fw.load_grades()))
+        self.assertEqual(1, fw.calibration(refresh=True)["n_graded"])
+        self.assertEqual(4, len(g.read_text().splitlines()), "nothing on disk is thrown away")
+
+    def test_a_grade_made_too_early_is_made_again(self):
+        self.ss._record_predictions([self.sale], "balanced", "h")
+        rec = self.ss.predictions(60)[0]
+        early = {**fw.grade_record(rec, self.bars, date.today()),
+                 "bars_through": self.bars[-2]["date"], "expired_worthless": 0}
+        Path(self.dir.name, "sell", "grades", f"{date.today()}.jsonl").write_text(json.dumps(early) + "\n")
+        self.assertEqual([], fw.load_grades(), "it was settled on the wrong day's close")
+        self.assertEqual(1, fw.grade_pending()["graded_now"])
+        self.assertEqual([1], [g["expired_worthless"] for g in fw.load_grades()])
+
+    def test_a_calibration_counted_the_old_way_is_not_served(self):
+        old = Path(self.dir.name, "sell", "calibration.json")
+        old.write_text(json.dumps({"version": "sp-forward-1.0.0", "n_graded": 40}))
+        self.assertEqual(0, fw.calibration()["n_graded"])
 
 
 if __name__ == "__main__":
