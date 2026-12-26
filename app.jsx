@@ -3532,7 +3532,7 @@ function App() {
                 const refrLeft = sw.refresh_remaining_days;
                 return (
                   <div className={`src-badge src-badge-schwab${sw.needs_refresh_soon ? " src-badge-warn" : ""}`}
-                       title={`Schwab live · access token ${accLeft}m left · refresh ${refrLeft}d left`}>
+                       title={`Schwab live · access token ${accLeft}m left · sign-in ${refrLeft == null ? "days left unknown until the next one" : `${refrLeft}d left`}`}>
                     <span className="src-dot" /> Schwab live
                   </div>
                 );
