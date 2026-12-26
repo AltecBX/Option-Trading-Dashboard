@@ -10723,7 +10723,7 @@ function MarketEarningsCard({ e, expanded, extra, live, compact, onToggle, onSwi
           </div>
           <div className="mc-stat-grid mc-stat-extra">
             <div className="mc-stat"><span className="mc-stat-k">Implied move</span><span className="mc-stat-v accent">{extra ? (extra.implied_move_pct == null ? "—" : `±${extra.implied_move_pct}%`) : "…"}</span></div>
-            <div className="mc-stat"><span className="mc-stat-k">Avg post-ER</span><span className="mc-stat-v">{extra ? (extra.avg_post_earnings_move_pct == null ? "—" : `${extra.avg_post_earnings_move_pct}%`) : "…"}</span></div>
+            <div className="mc-stat" title="Average move on the recent reports (up to 8), up or down: from the close before each one to the close after it."><span className="mc-stat-k">Avg post-ER</span><span className="mc-stat-v">{extra ? (extra.avg_post_earnings_move_pct == null ? "—" : `${extra.avg_post_earnings_move_pct}%`) : "…"}</span></div>
             <div className="mc-stat"><span className="mc-stat-k">Options vol</span><span className="mc-stat-v">{extra ? mcInt(extra.options_volume) : "…"}</span></div>
           </div>
         </div>
@@ -14283,7 +14283,7 @@ function ExpectedMoveCard({ apiFetch, ticker, onBand }) {
           </div>
         )}
         {cmp.post_earnings_avg_pct != null && (
-          <div className="emx-cmp-row" title={`Average absolute move the stock ACTUALLY made the day after its recent earnings reports. Earnings in ${cmp.days_to_earnings} day${cmp.days_to_earnings === 1 ? "" : "s"} (${fmtUSDate(cmp.next_earnings)}). If the EM is far below this, the market may be underpricing the event.`}>
+          <div className="emx-cmp-row" title={`Average move the stock ACTUALLY made on its recent earnings reports (up to 8), up or down: from the close before each report to the close after it. Earnings in ${cmp.days_to_earnings} day${cmp.days_to_earnings === 1 ? "" : "s"} (${fmtUSDate(cmp.next_earnings)}). If the EM is far below this, the market may be underpricing the event.`}>
             <span className="emx-cmp-lbl">Avg post-earnings move</span>
             <b>±{Number(cmp.post_earnings_avg_pct).toFixed(2)}%</b>
             <span className="emx-chip earn">earnings in {cmp.days_to_earnings}d</span>

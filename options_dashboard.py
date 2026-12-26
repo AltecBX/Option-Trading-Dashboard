@@ -2601,9 +2601,9 @@ def _strike_for_delta(spot: float, target_delta: float, T: float, sigma: float,
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Earnings IV crush ladder (#3) — for the past N earnings dates, compute
-# implied move (synthetic ATM straddle as % of spot) vs realized move
-# (actual abs % move next day).
+# Earnings ladder (#3) — for the past N earnings dates, the move the report
+# made (close before it to close after it) against the stock's usual 5-day
+# move going in.
 # ─────────────────────────────────────────────────────────────────────────
 def _ttl_memoize(ttl_seconds: float):
     """In-memory TTL memoization for pure-ish per-symbol builders. Keys on the
@@ -2636,20 +2636,30 @@ def _ttl_memoize(ttl_seconds: float):
     return deco
 
 
+def _finished_closes(pairs) -> dict:
+    """{iso date: close} without today's while the market is trading: a close
+    so far is not a close."""
+    import market_calendar as _mktcal
+    now = datetime.now(_ET) if _ET is not None else datetime.now()
+    live = now.date().isoformat() if _mktcal.is_open(now) else None
+    return {d: float(c) for d, c in pairs if d != live}
+
+
 @_ttl_memoize(900)        # earnings dates don't change intraday
 def build_earnings_ladder(symbol: str, n_events: int = 8) -> dict:
     """For the past N earnings events on `symbol`, compute:
-        - implied_move_pct: synthetic ATM straddle / spot the day before
-        - realized_move_pct: abs % open-to-close move the day after
-        - winner: 'sellers' if implied > realized, 'buyers' otherwise
-    Returns {ticker, events: [...], summary: {sellers_pct, n}, source}.
-    Synthetic IV = HV20 (B1 approach). Confidence ~0.83 for ATM moves.
-    """
+        - realized_move_pct: abs % move, the close before the report to the
+          close after it (earnings_scan.earnings_reactions)
+        - usual_move_pct: a 5-day ATM straddle priced from the stock's own
+          20-day volatility going in, as % of spot
+        - inside_usual: the report moved it no more than that
+    Returns {ticker, events: [...], summary: {inside_usual, n, ...}, source}.
+    No past option price is in here, so nothing about who won (v5.51): the
+    20 quiet days before a report are not what its options cost."""
     import math
-    out = {"ticker": symbol, "events": [], "summary": {}, "source": "synthetic-hv20"}
+    out = {"ticker": symbol, "events": [], "summary": {}, "source": "hv20"}
     try:
         import yfinance as yf
-        import pandas as pd
     except Exception as exc:
         out["error"] = f"yfinance not available: {exc}"
         return out
@@ -2696,71 +2706,40 @@ def build_earnings_ladder(symbol: str, n_events: int = 8) -> dict:
         if hist is None or len(hist) == 0:
             out["error"] = "Price history empty"
             return out
-        hist_dates = [d.date() for d in hist.index]
-        closes = list(hist["Close"].astype(float))
-        opens = list(hist["Open"].astype(float))
-        # For each earnings event, compute implied move and realized move
-        sellers_won = 0
+        by_day = _finished_closes((str(d.date()), c) for d, c in hist["Close"].dropna().items())
+        hist_dates, closes = list(by_day), list(by_day.values())
+        import earnings_scan as _es
         events_out = []
-        for earn_dt in past:
-            earn_date = earn_dt.date()
-            # Find the trading day on or just before earnings — yfinance
-            # earnings dates are in ET so the relevant close depends on
-            # whether the report was BMO (before market open) or AMC
-            # (after market close). Without that detail, use the close
-            # immediately preceding earn_date as the pre-earnings spot.
-            pre_idx = None
-            for i in range(len(hist_dates) - 1, -1, -1):
-                if hist_dates[i] < earn_date:
-                    pre_idx = i
-                    break
-            # Post-earnings open is the next trading day's open after earnings
-            post_idx = None
-            for i in range(len(hist_dates)):
-                if hist_dates[i] > earn_date:
-                    post_idx = i
-                    break
-            if pre_idx is None or post_idx is None or pre_idx < 21:
+        for r in reversed(_es.earnings_reactions(ed.index, by_day)[-n_events:]):
+            pre_idx = hist_dates.index(r["before"])
+            if pre_idx < 21:
                 continue
             spot = closes[pre_idx]
-            # HV20 leading into earnings, used as IV proxy
+            # HV20 leading into earnings
             window_closes = closes[pre_idx - 21:pre_idx + 1]
-            iv_proxy = _hv_realized(window_closes, window=20)
-            if iv_proxy is None or iv_proxy <= 0 or spot <= 0:
+            hv20 = _hv_realized(window_closes, window=20)
+            if hv20 is None or hv20 <= 0 or spot <= 0:
                 continue
-            # Synthetic ATM straddle for ~next-Friday expiration (~3 DTE
-            # average for typical earnings overlay; use 5 calendar days)
             T = 5.0 / 365.0
-            call_px = _bs_price(spot, spot, T, iv_proxy, "call")
-            put_px = _bs_price(spot, spot, T, iv_proxy, "put")
-            implied_move_dollars = call_px + put_px
-            implied_move_pct = (implied_move_dollars / spot) * 100.0
-            # Realized: abs open-to-close % move on the post-earnings day
-            post_open = opens[post_idx]
-            post_close = closes[post_idx]
-            realized_move_pct = abs((post_close - post_open) / post_open) * 100.0
-            # Winner attribution
-            sellers = implied_move_pct > realized_move_pct
-            if sellers:
-                sellers_won += 1
+            usual = (_bs_price(spot, spot, T, hv20, "call")
+                     + _bs_price(spot, spot, T, hv20, "put")) / spot * 100.0
+            moved = abs(r["move_pct"])
             events_out.append({
-                "date": earn_date.isoformat(),
+                "date": r["date"],
                 "spot": round(spot, 2),
-                "iv_proxy_pct": round(iv_proxy * 100, 1),
-                "implied_move_pct": round(implied_move_pct, 2),
-                "realized_move_pct": round(realized_move_pct, 2),
-                "winner": "sellers" if sellers else "buyers",
-                "edge_pct": round(implied_move_pct - realized_move_pct, 2),
+                "hv20_pct": round(hv20 * 100, 1),
+                "usual_move_pct": round(usual, 2),
+                "realized_move_pct": round(moved, 2),
+                "inside_usual": moved <= usual,
             })
         out["events"] = events_out
         if events_out:
             n = len(events_out)
             out["summary"] = {
                 "n": n,
-                "sellers_pct": round(100.0 * sellers_won / n, 1),
-                "avg_implied": round(sum(e["implied_move_pct"] for e in events_out) / n, 2),
+                "inside_usual": sum(e["inside_usual"] for e in events_out),
+                "avg_usual": round(sum(e["usual_move_pct"] for e in events_out) / n, 2),
                 "avg_realized": round(sum(e["realized_move_pct"] for e in events_out) / n, 2),
-                "avg_edge": round(sum(e["edge_pct"] for e in events_out) / n, 2),
             }
     except Exception as exc:  # noqa: BLE001
         import traceback
@@ -5852,37 +5831,29 @@ _EDGE_EARN_CACHE: dict = {}
 
 
 def _edge_earn_moves(symbol: str):
-    """Historical earnings-day reaction sizes (MEASURED close-to-close
-    across past earnings dates) for the edge engine's event-variance
-    adjustment. Cached 6h; None (never a guess) when history is thin."""
+    """Average earnings-day reaction over the last 8 reports (MEASURED close
+    to close, earnings_scan.earnings_reactions: the ladder's average) for
+    the edge engine's event-variance adjustment. Cached 6h; None (never a guess) when history is thin. A
+    lookup that failed is asked again after 5 minutes (v5.51)."""
     key = symbol.upper()
     hit = _EDGE_EARN_CACHE.get(key)
-    if hit and time.time() - hit[0] < 6 * 3600:
+    if hit and time.time() - hit[0] < hit[2]:
         return hit[1]
-    out = None
+    out, ttl = None, 300
     try:
-        eh = load_earnings_history(symbol, weeks=110) or {}
-        past = [str(d)[:10] for d in (eh.get("past") or [])]
-        bars = load_daily(symbol, 780) or []
-        closes = {(b.get("date") or "")[:10]: float(b.get("close") or 0)
-                  for b in bars if b.get("close")}
-        days = sorted(closes)
-        moves = []
-        for ed in past:
-            after = [d for d in days if d >= ed]
-            before = [d for d in days if d < ed]
-            if not after or not before:
-                continue
-            c1, c0 = closes[after[0]], closes[before[-1]]
-            if c0 > 0 and c1 > 0:
-                m = abs(c1 / c0 - 1.0) * 100.0
-                if m < 80:                      # drop split/data glitches
-                    moves.append(m)
-        if len(moves) >= 3:
-            out = {"avg_abs": round(sum(moves) / len(moves), 2), "n": len(moves)}
-    except Exception:
-        out = None
-    _EDGE_EARN_CACHE[key] = (time.time(), out)
+        import earnings_scan as _es
+        ed = _earnings_dates(symbol)
+        bars = load_daily(symbol, 780) if ed is not None and not ed.empty else None
+        if bars:
+            ttl = 6 * 3600
+            closes = _finished_closes((str(b.get("date"))[:10], b["close"]) for b in bars if b.get("close"))
+            stats = _es.hist_earnings_stats(
+                [r["move_pct"] for r in _es.earnings_reactions(ed.index, closes)[-8:]])
+            if stats:
+                out = {"avg_abs": stats["avg_abs"], "n": stats["n"]}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[edge] earnings moves {symbol}: {exc}", file=sys.stderr)
+    _EDGE_EARN_CACHE[key] = (time.time(), out, ttl)
     return out
 
 

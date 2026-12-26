@@ -28,6 +28,7 @@ test suite exercises them without any network.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import statistics
@@ -519,6 +520,32 @@ def _earnings_timing(ts) -> str:
         return "unknown"
 
 
+def earnings_reactions(stamps, closes: dict) -> list[dict]:
+    """How far the stock moved on each report, close to close: one rule for
+    this tab, the earnings ladder and the premium engine (v5.51; the other
+    two each measured the wrong day).
+
+    A report before the open is judged on that day's close, one after the
+    close on the next session's. When Yahoo gives no usable hour, either day
+    could be the reaction, so the report is left out. `stamps` are Yahoo's
+    Eastern report times, `closes` {iso date: close} of finished sessions.
+    -> oldest first: [{"date", "timing", "before", "after", "move_pct"}]"""
+    days, out = sorted(closes), []
+    for ts in sorted(stamps):
+        d, timing = ts.date().isoformat(), _earnings_timing(ts)
+        if d in closes and timing == "unknown":
+            continue
+        same_day = timing == "BMO" and d in closes
+        i = bisect.bisect_left(days, d) if same_day else bisect.bisect_right(days, d)
+        if not 0 < i < len(days):
+            continue
+        before, after = days[i - 1], days[i]
+        if closes[before] > 0:
+            out.append({"date": d, "timing": timing, "before": before, "after": after,
+                        "move_pct": (closes[after] / closes[before] - 1) * 100})
+    return out
+
+
 def _yf_daily(symbol: str, days: int = 400):
     if not _YF_OK:
         return None
@@ -543,32 +570,9 @@ def _hist_moves(symbol: str) -> tuple[dict | None, dict | None]:
         if daily is not None:
             closes = {str(k.date()): float(v) for k, v in daily["Close"].dropna().items()}
         today = _et_now().date()
-        moves, next_ev = [], None
-        dates = sorted(closes.keys()) if closes else []
-        for ts in sorted(ed.index):
-            d = ts.date()
-            timing = _earnings_timing(ts)
-            if d > today:
-                if next_ev is None:
-                    next_ev = {"date": d.isoformat(), "timing": timing}
-                continue
-            if not closes:
-                continue
-            react_day = d.isoformat() if timing == "BMO" else None
-            before_day = None
-            if timing == "BMO":
-                prior = [x for x in dates if x < d.isoformat()]
-                before_day = prior[-1] if prior else None
-                react_day = d.isoformat() if d.isoformat() in closes else None
-            else:  # AMC or unknown → reaction is next session
-                before_day = d.isoformat() if d.isoformat() in closes else None
-                if before_day is None:
-                    prior = [x for x in dates if x < d.isoformat()]
-                    before_day = prior[-1] if prior else None
-                after = [x for x in dates if x > d.isoformat()]
-                react_day = after[0] if after else None
-            if before_day and react_day and before_day in closes and react_day in closes:
-                moves.append((closes[react_day] / closes[before_day] - 1) * 100)
+        moves = [m["move_pct"] for m in earnings_reactions(ed.index, closes or {})]
+        next_ev = next(({"date": ts.date().isoformat(), "timing": _earnings_timing(ts)}
+                        for ts in sorted(ed.index) if ts.date() > today), None)
         return hist_earnings_stats(moves), next_ev
     except Exception as exc:  # noqa: BLE001
         print(f"[earnscan] hist {symbol}: {exc}", file=sys.stderr)

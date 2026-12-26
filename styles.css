@@ -2846,10 +2846,9 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
 
 /* Earnings ladder */
 .ladder-summary {
-  display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
   margin-bottom: 14px;
 }
-@media (max-width: 760px) { .ladder-summary { grid-template-columns: repeat(2, 1fr); } }
 .ladder-stat {
   background: var(--bg-3); border: 1px solid var(--line);
   border-radius: 8px; padding: 10px 12px;

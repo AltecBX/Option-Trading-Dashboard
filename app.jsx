@@ -7669,14 +7669,15 @@ function App() {
         </div>
         </CardErrorBoundary>
 
-        {/* Earnings IV crush ladder (#3) — for the past N earnings dates,
-            compute synthetic implied move (HV20-based) vs realized move. */}
+        {/* Earnings ladder (#3) — for the past N earnings dates, the report's
+            move, close to close, vs the stock's usual 5-day move going in.
+            No past option prices, so no "who won" (v5.51). */}
         <CardErrorBoundary label="Earnings ladder">
         <div className="card" style={{marginBottom: "var(--row-gap)"}}>
           <div className="card-head">
             <div>
-              <div className="kicker">Past earnings · {ticker} · synthetic IV (HV20 proxy)</div>
-              <div className="card-title">Earnings IV crush ladder</div>
+              <div className="kicker">Past earnings · {ticker} · close before to close after</div>
+              <div className="card-title">Earnings move ladder</div>
             </div>
             <button className="research-run-btn"
                     disabled={earningsLoading}
@@ -7700,7 +7701,7 @@ function App() {
           </div>
           {!earningsLadder && !earningsError && !earningsLoading && (
             <div className="research-empty">
-              Click <b>Run analysis</b> to compute implied vs realized moves for the past 8 earnings reports on {ticker}.
+              Click <b>Run analysis</b> to see how far the past 8 earnings reports moved {ticker}, next to its usual 5-day move.
             </div>
           )}
           {earningsError && (
@@ -7710,23 +7711,17 @@ function App() {
             <>
               <div className="ladder-summary">
                 <div className="ladder-stat">
-                  <div className="ladder-stat-lbl">Sellers won</div>
+                  <div className="ladder-stat-lbl">Avg report move</div>
+                  <div className="ladder-stat-val">±{earningsLadder.summary.avg_realized}%</div>
+                </div>
+                <div className="ladder-stat">
+                  <div className="ladder-stat-lbl">Avg usual 5-day move</div>
+                  <div className="ladder-stat-val">±{earningsLadder.summary.avg_usual}%</div>
+                </div>
+                <div className="ladder-stat">
+                  <div className="ladder-stat-lbl">Within the usual move</div>
                   <div className="ladder-stat-val">
-                    {earningsLadder.summary.sellers_pct}% <span className="ladder-stat-sub">of {earningsLadder.summary.n}</span>
-                  </div>
-                </div>
-                <div className="ladder-stat">
-                  <div className="ladder-stat-lbl">Avg implied move</div>
-                  <div className="ladder-stat-val">{earningsLadder.summary.avg_implied}%</div>
-                </div>
-                <div className="ladder-stat">
-                  <div className="ladder-stat-lbl">Avg realized move</div>
-                  <div className="ladder-stat-val">{earningsLadder.summary.avg_realized}%</div>
-                </div>
-                <div className="ladder-stat">
-                  <div className="ladder-stat-lbl">Avg edge (impl − real)</div>
-                  <div className={`ladder-stat-val ${earningsLadder.summary.avg_edge >= 0 ? "up" : "down"}`}>
-                    {earningsLadder.summary.avg_edge >= 0 ? "+" : ""}{earningsLadder.summary.avg_edge}%
+                    {earningsLadder.summary.inside_usual} <span className="ladder-stat-sub">of {earningsLadder.summary.n}</span>
                   </div>
                 </div>
               </div>
@@ -7734,28 +7729,24 @@ function App() {
                 <thead>
                   <tr>
                     <th title="The earnings report date this row measures.">Date</th>
-                    <th className="num" title="The stock price going into that report.">Spot</th>
-                    <th className="num" title="The implied-volatility estimate used to derive the implied move for this event. A PROXY rebuilt from price action — historical option IV is not available from free sources — so read it as an estimate, not a quote.">IV proxy</th>
-                    <th className="num" title="The ± percentage move the options market was pricing for this report. This is what a premium seller was being paid to cover.">Implied move</th>
-                    <th className="num" title="How far the stock ACTUALLY moved on the report — compare against the implied move to its left.">Realized move</th>
-                    <th className="num" title="Implied move minus realized move. Positive = options overpriced the event and premium SELLERS kept the difference; negative = the move exceeded what was priced, favouring buyers.">Edge</th>
-                    <th title="Who came out ahead on this event — the option seller or the option buyer.">Winner</th>
+                    <th className="num" title="The last close before the report.">Spot</th>
+                    <th className="num" title="How much the stock had been moving over the 20 trading days before the report, as a yearly rate.">20-day vol</th>
+                    <th className="num" title="The ± move the stock would usually make in 5 days at that volatility. Worked out from its price only, not from what its options cost.">Usual 5-day move</th>
+                    <th className="num" title="How far the stock moved on the report: from the close before it to the close after it, up or down. A report before the open counts to that day's close, one after the close to the next day's.">Report move</th>
+                    <th title="Whether the report moved the stock more than its usual 5-day move.">Size</th>
                   </tr>
                 </thead>
                 <tbody>
                   {earningsLadder.events.map(e => (
-                    <tr key={e.date} className={e.winner === "sellers" ? "ladder-row-sell" : "ladder-row-buy"}>
+                    <tr key={e.date} className={e.inside_usual ? "ladder-row-sell" : "ladder-row-buy"}>
                       <td>{fmtUSDate(e.date)}</td>
                       <td className="num">${e.spot}</td>
-                      <td className="num">{e.iv_proxy_pct}%</td>
-                      <td className="num">{e.implied_move_pct}%</td>
-                      <td className="num">{e.realized_move_pct}%</td>
-                      <td className={`num ${e.edge_pct >= 0 ? "up" : "down"}`}>
-                        {e.edge_pct >= 0 ? "+" : ""}{e.edge_pct}%
-                      </td>
+                      <td className="num">{e.hv20_pct}%</td>
+                      <td className="num">±{e.usual_move_pct}%</td>
+                      <td className="num">±{e.realized_move_pct}%</td>
                       <td className="ladder-winner">
-                        <span className={`ladder-pill ladder-pill-${e.winner}`}>
-                          {e.winner === "sellers" ? "SELLERS" : "BUYERS"}
+                        <span className={`ladder-pill ladder-pill-${e.inside_usual ? "sellers" : "buyers"}`}>
+                          {e.inside_usual ? "USUAL" : "BIGGER"}
                         </span>
                       </td>
                     </tr>
@@ -7763,7 +7754,7 @@ function App() {
                 </tbody>
               </table>
               <div className="research-disclaimer">
-                Synthetic IV uses HV20 as a proxy. Real IV typically runs 10-25% higher than HV (vol risk premium), so this analysis is conservatively biased — i.e. real-world sellers' edge is usually larger than shown here.
+                Past option prices are not in this table, so it cannot say whether option sellers or buyers came out ahead. Options cost more before a report than on a usual week: compare the average report move with what they price now.
               </div>
             </>
           )}
