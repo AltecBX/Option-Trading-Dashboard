@@ -471,6 +471,51 @@ class TestManagementAndFinalHour(unittest.TestCase):
         self.assertIn("PENNIES", fh["recommend"])
         self.assertTrue(fh["exercise_watch"]["active"])
 
+    def _fair(self, strike, spot=100.0, iv=0.60, mins=30, kind="call"):
+        """The final hour of an option quoted at exactly what it is worth."""
+        cfg, _ = te.config()
+        rp = te.reprice_intraday(spot, spot, strike, kind, iv, mins, mins)
+        mid = rp["premium"]
+        snap = {"spot": spot, "strike": strike, "kind": kind, "iv": iv, "minutes_remaining": mins,
+                "bid": mid, "spread_frac": 0.02, "trend_dir": 0, "widen": False,
+                "limits": te._limits_for("income_only", cfg)}
+        sim = te.simulate(snap, cfg, 7)
+        return sim, lambda mid=mid: te._final_hour(spot, strike, kind, mid, mid, mins, rp, sim, cfg)
+
+    def test_a_fairly_priced_option_is_not_a_reason_to_buy_back(self):
+        """v5.51: the expected loss was P(ITM) times today's distance to the
+        strike. That is zero at the money, where the risk is highest, and
+        twice the option's worth a little further out, where every fairly
+        priced call read BUY TO CLOSE. The mean loss over the simulated
+        closes is about what the option costs."""
+        Harness()
+        for spot, strike, kind in ((100, 99.7, "call"), (100, 100, "call"), (100, 100.25, "call"),
+                                   (500, 502.5, "call"), (500, 498, "put"), (500, 501, "put")):
+            _, fh = self._fair(strike, spot, kind=kind)
+            got = fh()
+            # 2,000 simulated closes: give or take a few hundredths, a tenth further out.
+            self.assertAlmostEqual(1.0, got["risk_per_penny"], delta=0.25, msg=(strike, kind))
+            self.assertIsNone(got["recommend"], (strike, kind))
+
+    def test_an_underpaid_risk_is(self):
+        Harness()
+        sim, fh = self._fair(100.0)
+        cheap = fh(mid=round(sim["expected_loss"] / 2, 2))
+        self.assertGreater(cheap["risk_per_penny"], 1.5)
+        self.assertIn("BUY TO CLOSE", cheap["recommend"])
+
+    def test_the_open_position_says_the_same(self):
+        exp = date.today().isoformat()
+        Harness(chain=make_chain(expiry=exp, iv=0.60))
+        now, te._now_et = te._now_et, lambda: datetime.combine(date.today(), _dtime(12, 0), tzinfo=ET)
+        try:
+            m = te.manage_position({"symbol": "TST", "strike": 940.0, "kind": "call", "expiry": exp,
+                                    "credit": 9.0, "contracts": 1})
+        finally:
+            te._now_et = now
+        self.assertGreater(m["risk_per_remaining_dollar"], 0.3, "at the money is not free of risk")
+        self.assertLess(m["risk_per_remaining_dollar"], 1.5)
+
     def test_final_hour_inactive_outside_window(self):
         cfg, _ = te.config()
         fh = te._final_hour(940.0, 990.0, "call", 1.0, 1.05, 200,
@@ -550,6 +595,46 @@ class TestFillsEventsTape(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestReplayClock(unittest.TestCase):
+    """v5.51: the 1 PM, 3:30 PM and fill times of a past day were read at a
+    fixed UTC-4, an hour early from November to March."""
+
+    def _replay(self, day):
+        Harness()
+        start = datetime.fromisoformat(f"{day}T09:30").replace(tzinfo=ET)
+        # One bar a minute, and the price is the minute of the day: 13:00 = 780.
+        te._MINUTE_DAY_FN = lambda sym, d: [
+            {"ts": (start + timedelta(minutes=i)).timestamp() * 1000,
+             **{k: float(570 + i) for k in ("open", "high", "low", "close")}} for i in range(391)]
+        self.addCleanup(setattr, te, "_MINUTE_DAY_FN", None)
+        return te.replay_day(day, [{"symbol": "AAA", "strike": 640.0, "kind": "call", "fill_et": "10:30",
+                                    "credit": 5.0},
+                                   {"symbol": "BBB", "strike": 1000.0, "kind": "call"}])
+
+    def test_the_hours_are_new_yorks_all_year(self):
+        for day in ("2026-01-15", "2026-07-15"):
+            out = self._replay(day)
+            self.assertEqual(930.0, out["trades"][0]["final_hour_330pm"]["spot"], day)
+            self.assertEqual(round((780 - 570) / 570 * 100, 2),
+                             out["portfolio_1pm"]["moves"][0]["pct_from_open_at_1pm"], day)
+
+    def test_the_fill_is_priced_at_its_own_time(self):
+        """The volatility comes from the credit, the price at the fill and the
+        minutes left: 630 and 330 at half past ten, whatever the season."""
+        want = te.implied_vol_intraday(5.0, 630.0, 640.0, 330, "call")
+        for day in ("2026-01-15", "2026-07-15"):
+            self.assertAlmostEqual(want, self._replay(day)["trades"][0]["modeled"]["iv_from_your_fill"],
+                                   places=2, msg=day)
+
+    def test_a_replay_saved_with_the_wrong_hour_is_made_again(self):
+        Harness()
+        for day, kept in (("2026-01-15", False), ("2026-07-15", True)):
+            (te._timing_dir() / f"replay_{day}.json").write_text(json.dumps({"day": day, "trades": []}))
+            self.assertEqual(kept, te.cached_replay(day) is not None, day)
+        self._replay("2026-01-15")
+        self.assertIsNotNone(te.cached_replay("2026-01-15"))
 
 
 class TestSessionVarianceEdge(unittest.TestCase):
