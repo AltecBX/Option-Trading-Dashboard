@@ -4622,12 +4622,15 @@ function App() {
                 </div>
                 <div className="seg ma-toggles">
                   <button className={showEMA21 ? "active ema21" : "ema21"}
+                          style={showEMA21 ? {color: MA_COLORS.ema21, borderColor: MA_COLORS.ema21} : undefined}
                           onClick={() => setShowEMA21(v => !v)}
                           title="Toggle EMA21 (TradingView ta.ema, length 21)">EMA21</button>
                   <button className={showMA50 ? "active ma50" : "ma50"}
+                          style={showMA50 ? {color: MA_COLORS.ma50, borderColor: MA_COLORS.ma50} : undefined}
                           onClick={() => setShowMA50(v => !v)}
                           title="Toggle 50-day moving average">MA50</button>
                   <button className={showMA200 ? "active ma200" : "ma200"}
+                          style={showMA200 ? {color: MA_COLORS.ma200, borderColor: MA_COLORS.ma200} : undefined}
                           onClick={() => setShowMA200(v => !v)}
                           title="Toggle 200-day moving average">MA200</button>
                   <button className={showRSI ? "active rsi" : "rsi"}
@@ -4799,9 +4802,9 @@ function App() {
                   <span className="swatch" style={{background: "rgba(56,189,248,0.9)", height: 2}}></span>Shares outstanding · dot = a filing
                 </span>
               )}
-              {showEMA21 && <span className="item"><span className="swatch" style={{background: "rgb(80, 160, 255)", height: 2}}></span>EMA 21</span>}
-              {showMA50 && <span className="item"><span className="swatch" style={{background: chartColors.warn, height: 2}}></span>MA 50</span>}
-              {showMA200 && <span className="item"><span className="swatch" style={{background: chartColors.accent, height: 2}}></span>MA 200</span>}
+              {showEMA21 && <span className="item"><span className="swatch" style={{background: MA_COLORS.ema21, height: 2}}></span>EMA 21</span>}
+              {showMA50 && <span className="item"><span className="swatch" style={{background: MA_COLORS.ma50, height: 2}}></span>MA 50</span>}
+              {showMA200 && <span className="item"><span className="swatch" style={{background: MA_COLORS.ma200, height: 2}}></span>MA 200</span>}
               {showProbCone && <span className="item"><span className="swatch" style={window.LightweightCharts
                 ? {background: CONE_COLOR, height: 2} : {background: chartColors.accent, opacity: 0.22, height: 10}}></span>Prob cone ±1σ/±2σ</span>}
               {showRSI && <span className="item" title={"RSI 14 (Wilder) in the band under the volume: above 70 overbought, below 30 oversold."

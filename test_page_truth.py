@@ -833,6 +833,68 @@ class ThePageTellsTheTruth(unittest.TestCase):
             self.assertEqual("N", key("n")[2])
         self.assertFalse(page.errors, page.errors[:2])
 
+    # ── 12. the phone's own lists ─────────────────────────────────────────
+    def test_the_phones_lists_are_live_and_keep_apart(self):
+        """The watchlist card put the change of the last scan beside the live
+        price, and Daily Low went on listing the names of Daily High until
+        its own answer came, or for good when it never did."""
+        row = {"symbol": "AAPL", "company": "Apple", "sector": "Tech", "last": 250, "open": 250, "change": 1.2,
+               "flow_available": False, "market_cap": 5e10}
+        page = self.open(tab="watchlist", phone=True, ls={"jerry_highlow_tab_v1": "dailyHigh"}, api={
+            "/api/watchlist_table": ans({"rows": [row], "status": {"scanning": False}}),
+            "/api/quote": ans({"results": {"AAPL": {"last": 225, "open": 250, "change_pct": -10.0}}}),
+            "/api/daily_highs": ans({"rows": [{"symbol": "NVDA", "last": 180, "change": 5.0, "from_high": 0,
+                                               "day_high": 180, "hit_ts": 1}]}),
+            "/api/daily_lows": ans({"error": "quotes are down", "rows": []}, 500, delay=400)})
+        page.wait(600)
+        with self.subTest("the card's change"):
+            self.assertEqual(["$225.00", "-10.00%"], [page.text(".wl-card-px"), page.text(".wl-card-chg")])
+            self.assertEqual(1, page.p.locator(".wl-card-chg.down").count())
+        page.tab("trade")
+        page.press("details summary", "Market", wait=600)
+        self.shows(page.text(".hlc-body"), "NVDA", "+5.00%")
+        page.press(".hlc-tab", "Daily Low", wait=100)
+        with self.subTest("another list's names"):
+            self.hides(page.text(".hlc-body"), "NVDA")
+            self.shows(page.text(".hlc-body"), "Loading this list")
+        page.wait(700)
+        with self.subTest("a list that did not load"):
+            self.assertEqual("This list did not load. Trying again shortly.", page.text(".hlc-body"))
+        self.assertFalse(page.errors, page.errors[:2])
+
+    # ── 13. the legend's colours are the lines' ───────────────────────────
+    def test_the_legend_names_the_line_it_colours(self):
+        """Blue was "EMA 21" in the legend and the 200-day on the chart, and
+        the green the legend gave the MA 200 was no line at all."""
+        page = self.open(ls={SETTINGS: {"ticker": "AAPL", "weeks": 32, "baseline": "friday",
+                                        "showEMA21": True, "showMA50": True, "showMA200": True}})
+        # Watch the chart library, then draw the daily chart again.
+        page.p.evaluate("""() => { window.__lines = []; const real = window.LightweightCharts;
+            window.LightweightCharts = { ...real, createChart: (...a) => { const c = real.createChart(...a);
+                const add = c.addLineSeries.bind(c); c.addLineSeries = (o) => { const s = add(o); const set = s.setData.bind(s);
+                    s.setData = (d) => { __lines.push([o.color, d.length ? d[d.length - 1].value : null]); return set(d); };
+                    return s; }; return c; } }; }""")
+        page.press(".toolbar .seg button", "1-Min", wait=300)
+        page.press(".toolbar .seg button", "Daily", wait=600)
+        rgb = """c => { const e = document.createElement('i'); e.style.color = c; document.body.append(e);
+                 const v = getComputedStyle(e).color; e.remove(); return v; }"""
+        drawn = {round(v, 2): page.p.evaluate(rgb, c) for c, v in page.p.evaluate("window.__lines") if v}
+        legend = dict(page.p.evaluate("""() => [...document.querySelectorAll('.legend .item')]
+            .map(e => [e.innerText.trim(), getComputedStyle(e.querySelector('.swatch')).backgroundColor])"""))
+        buttons = dict(page.p.evaluate("""() => [...document.querySelectorAll('.ma-toggles button.active')]
+            .map(e => [e.innerText, getComputedStyle(e).color])"""))
+        closes = [b["close"] for b in self.payload()["body"]["daily"]]
+        for name, button, value in (("MA 50", "MA50", sum(closes[-50:]) / 50), ("MA 200", "MA200", sum(closes[-200:]) / 200)):
+            with self.subTest(name):
+                line = drawn.get(round(value, 2))
+                self.assertIsNotNone(line, f"no line ends at {value:.2f}: {drawn}")
+                self.assertEqual([line, line], [legend[name], buttons[button]])
+        with self.subTest("EMA 21"):
+            self.assertIn(legend["EMA 21"], drawn.values())
+            self.assertEqual(3, len({legend[k] for k in ("EMA 21", "MA 50", "MA 200")}))
+            self.assertEqual(legend["EMA 21"], buttons["EMA21"])
+        self.assertFalse(page.errors, page.errors[:2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

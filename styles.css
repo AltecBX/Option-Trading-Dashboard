@@ -1330,9 +1330,6 @@ input, select, textarea {
   font-family: var(--font-mono); font-size: 11px; font-weight: 700;
   letter-spacing: 0.06em;
 }
-.ma-toggles button.ma50.active   { color: var(--warn); border-color: var(--warn); }
-.ma-toggles button.ma200.active  { color: var(--accent); border-color: var(--accent); }
-.ma-toggles button.ema21.active  { color: rgb(80, 160, 255); border-color: rgb(80, 160, 255); }
 .ma-toggles button.rsi.active    { color: rgb(190, 130, 255); border-color: rgb(190, 130, 255); }
 
 /* Vol Rank pill */

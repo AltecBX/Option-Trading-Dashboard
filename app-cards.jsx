@@ -4104,8 +4104,8 @@ function WatchlistTableCard({ apiFetch, onSwitchTicker, market, onRemoveSymbol, 
                     </span>
                     <span className="wl-card-co">{r.company || "—"}</span>
                     <span className="wl-card-px">{fmtUsd(liveLast(r), 2)}</span>
-                    <span className={`wl-card-chg ${(r.change || 0) >= 0 ? "up" : "down"}`}>
-                      {r.change == null ? "—" : `${r.change >= 0 ? "+" : ""}${Number(r.change).toFixed(2)}%`}
+                    <span className={`wl-card-chg ${(chgVal(r) || 0) >= 0 ? "up" : "down"}`}>
+                      {chgVal(r) == null ? "—" : `${chgVal(r) >= 0 ? "+" : ""}${Number(chgVal(r)).toFixed(2)}%`}
                     </span>
                   </button>
                   <div className="wl-card-meta">
@@ -12096,6 +12096,7 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
   // a loading rail empty would collapse it on every page load and snap the
   // frame open again a second later.
   const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
   const vpRef = useRef(null);
 
   // Data source. Scan kinds: candidate set from the shared watchlist board,
@@ -12109,11 +12110,10 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
           const d = await sharedJson(apiFetch, "/api/watchlist_table", 30000);
           if (!stop) { setScanRows(cfg.scanPick((d && d.rows) || [])); if (d) setLoaded(true); }
         } else {
-          const r = await apiFetch(cfg.source);
-          const d = await r.json();
+          const d = await okJson(await apiFetch(cfg.source));
           if (!stop) { setSrvRows((d && d.rows) || []); if (d && Array.isArray(d.rows)) setLoaded(true); }
         }
-      } catch (_) {}
+      } catch (_) { if (!stop) setFailed(true); }   // the rows already here stay
       if (!stop) t = setTimeout(load, isScan ? 60000 : 30000);
     };
     load();
@@ -12225,6 +12225,8 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
   }, [kind, railEmpty]);
 
   if (!rows.length) {
+    const note = loaded ? cfg.emptyNote || "No names on this list right now."
+      : failed ? "This list did not load. Trying again shortly." : "Loading this list…";
     // Daily rails keep their frame with a note (pre-open nothing qualifies —
     // vanishing read as a missing feature); 52W rails simply hide. In panel
     // form nothing may vanish: the tab you picked must answer, even if the
@@ -12232,7 +12234,7 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
     if (asPanel) {
       return (
         <div className="hlc-list hlc-empty" title={cfg.emptyTip || cfg.headTip}>
-          {cfg.emptyNote || "No names on this list right now."}
+          {note}
         </div>
       );
     }
@@ -12240,7 +12242,7 @@ function ExtremeRail({ kind, apiFetch, onSwitchTicker, variant }) {
     return (
       <div className={`${cfg.wrapCls}${railEmpty ? " lrail--empty" : ""}`} aria-label={cfg.aria}>
         <div className={cfg.titleCls} title={`${cfg.emptyTip} ${cfg.headTip}.`}>{cfg.heading}</div>
-        <div className="lrail-empty" title={cfg.emptyTip}>{cfg.emptyNote}</div>
+        <div className="lrail-empty" title={cfg.emptyTip}>{note}</div>
       </div>
     );
   }
@@ -12353,7 +12355,7 @@ function HighLowCard({ apiFetch, onSwitchTicker }) {
         ))}
       </div>
       <div className="hlc-body" title={cur.tip}>
-        <ExtremeRail kind={kind} variant="panel" apiFetch={apiFetch}
+        <ExtremeRail key={kind} kind={kind} variant="panel" apiFetch={apiFetch}
                      onSwitchTicker={onSwitchTicker} />
       </div>
     </div>
