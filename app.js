@@ -3219,47 +3219,17 @@ function App() {
     });
     setPositions(prev => [pos, ...prev]);
   };
+  // Positions from the chain builder. Closing one keeps the stock's price
+  // that day, not what each leg closed at, so there is no profit to put in
+  // the trade journal; My positions writes there (v5.51).
   const closePosition = (id, exitPrice) => {
-    setPositions(prev => {
-      const updated = prev.map(p => p.id === id ? {
-        ...p,
-        status: "closed",
-        closedAt: new Date().toISOString(),
-        exitPrice
-      } : p);
-      // v1.15: persist to trade journal so the win-rate tracker picks
-      // it up. Best-effort POST: if the request fails, the position
-      // local state still updates correctly.
-      const closed = updated.find(p => p.id === id);
-      if (closed && (closed.type === "call" || closed.type === "put" || closed.kind === "call" || closed.kind === "put")) {
-        const journalEntry = {
-          ticker: closed.ticker || closed.symbol || "",
-          type: closed.type || closed.kind,
-          strike: closed.strike != null ? Number(closed.strike) : null,
-          expiration: closed.expDate || closed.expiration || null,
-          qty: closed.contracts != null ? -Math.abs(Number(closed.contracts)) : closed.qty || -1,
-          entry_premium: closed.entryPrice != null ? Number(closed.entryPrice) : closed.entryPremium || 0,
-          closed_premium: exitPrice != null ? Number(exitPrice) : 0,
-          entry_delta: closed.entryDelta != null ? Number(closed.entryDelta) : null,
-          opened_at: closed.openedAt || null,
-          closed_at: closed.closedAt || new Date().toISOString()
-        };
-        try {
-          apiFetch("/api/trade_journal", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify(journalEntry)
-          }).then(() => window.dispatchEvent(new CustomEvent("jerry:position-closed", {
-            detail: journalEntry
-          }))).catch(e => console.warn("trade journal write failed", e));
-        } catch (e) {
-          console.warn("trade journal write threw", e);
-        }
-      }
-      return updated;
-    });
+    setPositions(prev => prev.map(p => p.id === id ? {
+      ...p,
+      closed: true,
+      status: "closed",
+      closedAt: new Date().toISOString(),
+      exitPrice
+    } : p));
   };
   const deletePosition = id => {
     setPositions(prev => prev.filter(p => p.id !== id));
@@ -5774,7 +5744,7 @@ function App() {
     if (!liveEarnings || !liveEarnings.next) return null;
     const nd = new Date(liveEarnings.next + "T16:00:00");
     if (Number.isNaN(nd.getTime())) return null;
-    const days = Math.ceil((nd.getTime() - Date.now()) / 86400000);
+    const days = daysUntil(liveEarnings.next);
     if (days < 0 || days > 60) return null;
     const cls = days <= 7 ? "earn-pill urgent" : days <= 14 ? "earn-pill close" : "earn-pill";
     const label = nd.toLocaleDateString("en-US", {
@@ -5783,7 +5753,7 @@ function App() {
     });
     return /*#__PURE__*/React.createElement("span", {
       className: cls
-    }, "Earnings in ", days, "d \xB7 ", label);
+    }, "Earnings ", days === 0 ? "today" : `in ${days}d`, " \xB7 ", label);
   })())), /*#__PURE__*/React.createElement("div", {
     className: "toolbar"
   }, /*#__PURE__*/React.createElement("div", {
@@ -6354,15 +6324,13 @@ function App() {
     className: "strikes-head-right"
   }, liveEarnings && liveEarnings.next && (() => {
     const dt = new Date(liveEarnings.next + "T16:00:00");
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const days = Math.round((dt - today) / 86400000);
+    const days = daysUntil(liveEarnings.next);
     const dateStr = dt.toLocaleDateString("en-US", {
       month: "short",
       day: "numeric"
     });
     const tone = days <= 7 ? "warn-strong" : days <= 14 ? "warn" : "soft";
-    const label = days < 0 ? `Past · ${dateStr}` : days === 0 ? `Today · ${dateStr}` : days <= 7 ? `This week · ${dateStr}` : days <= 14 ? `Next week · ${dateStr}` : `${dateStr} · ${days}d`;
+    const label = days < 0 ? `Past · ${dateStr}` : days === 0 ? `Today · ${dateStr}` : `${dateStr} · ${days}d`;
     return /*#__PURE__*/React.createElement("div", {
       className: `earn-badge earn-${tone}`
     }, /*#__PURE__*/React.createElement("span", {
@@ -6519,7 +6487,7 @@ function App() {
           })} inside exp · CAUTION`;
           earnCls = "cat-caution";
         } else if (!isNaN(d)) {
-          const days = Math.round((d - new Date()) / 86400000);
+          const days = daysUntil(earnDateStr);
           earnLabel = `Earnings in ${days}d · clean for this exp`;
         }
       } catch {}
@@ -10572,7 +10540,7 @@ function App() {
         className: "pos-btn pos-btn-close",
         onClick: () => {
           const exitP = p.ticker === ticker ? currentPrice : null;
-          if (window.confirm(`Close this ${p.ticker} position?`)) {
+          if (window.confirm(`Close this ${p.ticker} position?\n\nIt keeps the stock's price at the close, not what each option closed at, so it is not added to the trade journal or the win rate.`)) {
             closePosition(p.id, exitP);
           }
         }

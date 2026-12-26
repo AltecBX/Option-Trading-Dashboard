@@ -287,6 +287,7 @@ function MarketPosture({
   const [mkt, setMkt] = useState(null); // macro strip (for regime + VIX)
   const [loading, setLoading] = useState(true);
   const [logged, setLogged] = useState(() => new Set()); // journaled this session
+  const [logErr, setLogErr] = useState(null); // why the last one was not
   const [chainTk, setChainTk] = useState({}); // sym -> chain-validated contract
 
   useEffect(() => {
@@ -559,17 +560,20 @@ function MarketPosture({
       score: v.score,
       regime: v.regime ? v.regime.label : null
     };
+    setLogErr(null);
     try {
-      await apiFetch("/api/pick_journal", {
+      await okJson(await apiFetch("/api/pick_journal", {
         method: "POST",
         body: JSON.stringify(snap)
-      });
+      }));
       setLogged(s => {
         const n = new Set(s);
         n.add(p.symbol);
         return n;
       });
-    } catch (_) {/* best-effort */}
+    } catch (e) {
+      setLogErr(`${p.symbol} not saved: ${e.message}`);
+    }
   };
   return /*#__PURE__*/React.createElement("div", {
     className: "posture-card"
@@ -669,7 +673,10 @@ function MarketPosture({
     }, isLogged ? "✓" : "＋"));
   }) : /*#__PURE__*/React.createElement("div", {
     className: "pc-empty"
-  }, "No fresh setups \u2014 tape's extended, sit tight.")));
+  }, "No fresh setups \u2014 tape's extended, sit tight."), logErr && /*#__PURE__*/React.createElement("div", {
+    className: "pc-empty down",
+    role: "alert"
+  }, logErr)));
 }
 function TickerLogo({
   ticker
@@ -8333,8 +8340,11 @@ function LevelRepriceCard({
           fade
         })
       });
-      if (r.ok) setSaved(true);
-    } catch (e) {/* non-fatal */}
+      await okJson(r);
+      if (still()) setSaved(true);
+    } catch (e) {
+      setErr(`${ticker} fade not saved: ${e.message}`);
+    }
   };
   const live = livePrice ?? currentPrice;
   let status = "Waiting",
@@ -8672,9 +8682,10 @@ function WinRateCard({
     setLoading(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/trade_journal");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      // Fresh (v5.51): right after a close, the cached answer lacks it.
+      const j = await okJson(await apiFetch("/api/trade_journal", {
+        noCache: true
+      }));
       setTrades(Array.isArray(j.trades) ? j.trades : []);
     } catch (e) {
       setError(String(e.message || e));
@@ -13497,6 +13508,7 @@ function PositionsCard({
     setPositions(list => list.filter(p => p.id !== id));
   }
   function closePosition(p) {
+    if (sending.current.has(p.id)) return; // the second click of a double click
     const v = valuate(p);
     const suggested = v.currentPremium != null ? v.currentPremium.toFixed(2) : "";
     const promptMsg = `Closing ${p.ticker} ${p.type} ${p.strike ? "$" + p.strike : ""}\n\nClose price ($/share or $/contract):`;
@@ -13507,12 +13519,48 @@ function PositionsCard({
       alert("Invalid number.");
       return;
     }
-    setPositions(list => list.map(x => x.id === p.id ? {
-      ...x,
+    const done = {
+      ...p,
       closed: true,
       status: "closed",
       closedPremium,
-      closedDate: new Date().toISOString().slice(0, 10)
+      closedDate: mcEtToday(),
+      closedAt: new Date().toISOString(),
+      journaled: p.type === "stock" ? undefined : false
+    };
+    setPositions(list => list.map(x => x.id === p.id ? done : x));
+    journal(done);
+  }
+
+  // Writes a closed option to the trade journal, which is what the win rate
+  // counts (v5.51: nothing ever did). The row says it is missing there, and
+  // why, until the server has it. A second click finds the first one here;
+  // sending it again later is the same trade to the server.
+  const sending = React.useRef(new Set());
+  async function journal(p) {
+    const trade = window.JournalUtil.closedTrade(p);
+    if (!trade || sending.current.has(p.id)) return;
+    sending.current.add(p.id);
+    let why = null;
+    try {
+      await okJson(await apiFetch("/api/trade_journal", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(trade)
+      }));
+      window.dispatchEvent(new CustomEvent("jerry:position-closed", {
+        detail: trade
+      }));
+    } catch (e) {
+      why = String(e.message || e);
+    }
+    sending.current.delete(p.id);
+    setPositions(list => list.map(x => x.id === p.id ? {
+      ...x,
+      journaled: !why,
+      journalError: why
     } : x));
   }
   return /*#__PURE__*/React.createElement("div", {
@@ -13602,7 +13650,13 @@ function PositionsCard({
     }, v.status === "live" ? "● live" : v.status === "estimate" ? "○ estimate" : v.status === "closed" ? "✓ closed" : "load " + p.ticker)), v.rollFlag && /*#__PURE__*/React.createElement("div", {
       className: "pos-roll-flag",
       title: "Position is approaching in-the-money near expiration. Common short-options heuristic: roll out (and possibly down for puts, up for calls) when DTE < 7 and |\u0394| > 0.40 to defer assignment and collect more premium."
-    }, "\u26A0 ", v.rollFlag)), /*#__PURE__*/React.createElement("div", {
+    }, "\u26A0 ", v.rollFlag), p.closed && p.journaled === false && !sending.current.has(p.id) && /*#__PURE__*/React.createElement("div", {
+      className: "pos-roll-flag",
+      title: "The win rate, the P/L chart and the CSV export count only what is in the trade journal."
+    }, "Not saved to the trade journal: ", window.JournalUtil.closedTrade(p) ? /*#__PURE__*/React.createElement(React.Fragment, null, p.journalError || "the page was closed first", " ", /*#__PURE__*/React.createElement("button", {
+      className: "pos-action",
+      onClick: () => journal(p)
+    }, "Save again")) : "its entry price is missing")), /*#__PURE__*/React.createElement("div", {
       className: "pos-row-pnl"
     }, v.pnl != null ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
       className: `pos-pnl ${v.pnl >= 0 ? "up" : "down"}`
@@ -16939,13 +16993,17 @@ function PicksJournalCard({
   onSwitchTicker
 }) {
   const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
   const load = React.useCallback(async () => {
     try {
-      const r = await apiFetch("/api/pick_journal");
-      const d = await r.json();
-      setData(d);
-    } catch (_) {}
+      setData(await okJson(await apiFetch("/api/pick_journal", {
+        noCache: true
+      })));
+      setErr(null);
+    } catch (e) {
+      setErr("Your picks did not load: " + e.message);
+    }
     setLoading(false);
   }, [apiFetch]);
   useEffect(() => {
@@ -16968,14 +17026,16 @@ function PicksJournalCard({
   }, [load]);
   const del = async id => {
     try {
-      await apiFetch("/api/pick_journal/delete", {
+      await okJson(await apiFetch("/api/pick_journal/delete", {
         method: "POST",
         body: JSON.stringify({
           id
         })
-      });
+      }));
       load();
-    } catch (_) {}
+    } catch (e) {
+      setErr("Not removed: " + e.message);
+    }
   };
   const picks = data && data.picks || [];
   const stats = useMemo(() => {
@@ -17009,12 +17069,19 @@ function PicksJournalCard({
     className: stats.hit >= 50 ? "up" : "down"
   }, stats.hit, "%")) : null, stats.avg != null ? /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 avg ", /*#__PURE__*/React.createElement("b", {
     className: stats.avg >= 0 ? "up" : "down"
-  }, stats.avg > 0 ? "+" : "", stats.avg, "%"), " toward thesis") : null)), !picks.length ? /*#__PURE__*/React.createElement(CardNote, {
+  }, stats.avg > 0 ? "+" : "", stats.avg, "%"), " toward thesis") : null)), err && /*#__PURE__*/React.createElement(CardNote, {
+    kind: "error",
+    onRetry: load
+  }, err), !picks.length ? !err && /*#__PURE__*/React.createElement(CardNote, {
     kind: "empty"
   }, "No picks logged yet. On the Market Posture card up top, hit the \uFF0B on an early mover to snapshot it here \u2014 price, time, the ticket and the full reasoning.") : /*#__PURE__*/React.createElement("div", {
     className: "pj-list"
   }, picks.map(p => {
     const t = p.pct_toward;
+    // A radar signal has a plan instead of a ticket, and said which
+    // way in `side` alone until v5.51.
+    const radar = p.kind === "radar",
+      dir = p.dir || p.side || "?";
     return /*#__PURE__*/React.createElement("div", {
       key: p.id,
       className: "pj-entry"
@@ -17029,7 +17096,7 @@ function PicksJournalCard({
       title: "When you logged it"
     }, pjWhen(p.saved_at)), /*#__PURE__*/React.createElement("span", {
       className: `pj-tkt ${p.action === "buy" ? "buy" : "sell"}`
-    }, p.ticket), t != null && /*#__PURE__*/React.createElement("span", {
+    }, radar ? `Radar ${dir} · stop $${pj2(p.stop)} · T1 $${pj2(p.t1)} · T2 $${pj2(p.t2)}` : p.ticket), t != null && /*#__PURE__*/React.createElement("span", {
       className: `pj-move ${t >= 0 ? "up" : "down"}`,
       title: "Move toward the pick's thesis since you logged it (long \u2192 up is good, short \u2192 down is good)"
     }, t > 0 ? "+" : "", t, "%"), /*#__PURE__*/React.createElement("button", {
@@ -17039,9 +17106,9 @@ function PicksJournalCard({
       "aria-label": "Delete"
     }, "\u2715")), /*#__PURE__*/React.createElement("div", {
       className: "pj-row2"
-    }, "logged @ ", /*#__PURE__*/React.createElement("b", null, "$", pj2(p.price)), p.now_price != null && /*#__PURE__*/React.createElement(React.Fragment, null, " \u2192 now ", /*#__PURE__*/React.createElement("b", null, "$", pj2(p.now_price))), " · ", p.dir || "?", " \xB7 ", p.swing_pct != null ? Math.round(p.swing_pct) : "?", "% into a ", p.swing_med_pct != null ? Math.round(p.swing_med_pct) : "?", "% move", p.edge != null && /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 edge ", p.edge > 0 ? "+" : "", p.edge), p.posture ? /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 ", p.posture, p.score != null ? ` (${p.score})` : "") : null, p.regime ? ` · ${p.regime}` : ""), p.why && /*#__PURE__*/React.createElement("div", {
+    }, "logged @ ", /*#__PURE__*/React.createElement("b", null, "$", pj2(p.price)), p.now_price != null && /*#__PURE__*/React.createElement(React.Fragment, null, " \u2192 now ", /*#__PURE__*/React.createElement("b", null, "$", pj2(p.now_price))), " · ", dir, " \xB7 ", radar ? `score ${p.score ?? "?"}` : /*#__PURE__*/React.createElement(React.Fragment, null, p.swing_pct != null ? Math.round(p.swing_pct) : "?", "% into a ", p.swing_med_pct != null ? Math.round(p.swing_med_pct) : "?", "% move"), p.edge != null && /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 edge ", p.edge > 0 ? "+" : "", p.edge), p.posture ? /*#__PURE__*/React.createElement(React.Fragment, null, " \xB7 ", p.posture, p.score != null ? ` (${p.score})` : "") : null, p.regime ? ` · ${p.regime}` : ""), (p.why || p.note) && /*#__PURE__*/React.createElement("div", {
       className: "pj-why"
-    }, p.why));
+    }, p.why || p.note));
   })));
 }
 
@@ -18902,11 +18969,15 @@ function RRRow({
   apiFetch
 }) {
   const [logged, setLogged] = useState(false);
+  const [logErr, setLogErr] = useState(null);
   const scoreCls = r.score >= 80 ? "rr-hot" : r.score >= 70 ? "rr-warm" : "rr-cool";
   const tk = r.ticket || {};
   const logPick = async () => {
+    setLogErr(null);
     try {
-      await apiFetch("/api/pick_journal", {
+      // `dir` is what the server scores by (v5.51): without it a short that
+      // worked was counted as a miss.
+      await okJson(await apiFetch("/api/pick_journal", {
         method: "POST",
         headers: {
           "Content-Type": "application/json"
@@ -18915,6 +18986,7 @@ function RRRow({
           symbol: r.symbol,
           kind: "radar",
           side: r.side,
+          dir: r.side,
           score: r.score,
           price: tk.entry,
           stop: tk.stop,
@@ -18922,10 +18994,10 @@ function RRRow({
           t2: tk.t2,
           note: `Radar ${r.side} ${r.score}: ${(r.reasons || []).join("; ")}`
         })
-      });
+      }));
       setLogged(true);
     } catch (e) {
-      console.warn("radar log failed", e);
+      setLogErr("Not saved: " + e.message);
     }
   };
   return /*#__PURE__*/React.createElement("div", {
@@ -18988,7 +19060,10 @@ function RRRow({
     onClick: logPick,
     disabled: logged,
     title: "Write this signal + plan into the Picks Journal. (Signals scoring 70+ are also auto-logged server-side for the hit-rate report.)"
-  }, logged ? "Logged ✓" : "Log pick"))));
+  }, logged ? "Logged ✓" : "Log pick"), logErr && /*#__PURE__*/React.createElement("span", {
+    className: "down",
+    role: "alert"
+  }, logErr))));
 }
 function ReversalRadarCard({
   apiFetch,
@@ -22034,12 +22109,7 @@ function FridayCard({
   // Days out is then derived from that date rather than computed a second
   // time, so there is nothing for the two to disagree about.
   const fridayISO = etNextFridayISO(now);
-  const daysOut = (() => {
-    if (!fridayISO) return null;
-    const today = etTodayISO(now);
-    if (!today) return null;
-    return Math.round((Date.parse(fridayISO + "T00:00:00Z") - Date.parse(today + "T00:00:00Z")) / 86400000);
-  })();
+  const daysOut = daysUntil(fridayISO, now);
   if (daysOut == null) return null;
   // v5.51: expiry day, not "Friday": a holiday Friday's weeklies die Thursday.
   const zeroDte = daysOut === 0 && et.mins < CLOSE;
@@ -22086,23 +22156,6 @@ function FridayCard({
     className: "fri-link",
     onClick: () => onOpenTab("trade")
   }, "The per-symbol strike lives on Trade") : null));
-}
-
-// Today, on New York's calendar — the other half of the day count, and the
-// same shape as etNextFridayISO so the two subtract cleanly.
-function etTodayISO(now) {
-  try {
-    const p = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit"
-    }).formatToParts(now || new Date());
-    const get = t => (p.find(x => x.type === t) || {}).value;
-    return `${get("year")}-${get("month")}-${get("day")}`;
-  } catch (_) {
-    return null;
-  }
 }
 
 // "Sep 25" from an ISO date, read as a calendar date rather than an instant

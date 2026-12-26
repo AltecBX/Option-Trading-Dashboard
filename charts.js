@@ -1766,7 +1766,7 @@ function PriceChart({
     const projW = Math.max(0, xRight - xLast);
     const frac = Math.min(1, daysAway / projDays);
     const xE = xLast + frac * projW;
-    const dteLabel = daysAway >= 30 ? `${Math.round(daysAway)}d` : `${Math.ceil(daysAway)}d`;
+    const dteLabel = `${window.daysUntil(earnings.next)}d`; // from today, not from the last bar (v5.51)
     const isClose = daysAway <= 14;
     return /*#__PURE__*/React.createElement("g", null, /*#__PURE__*/React.createElement("line", {
       x1: xE,

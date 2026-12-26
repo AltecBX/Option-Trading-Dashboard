@@ -791,6 +791,7 @@ class TheFrameStaysOnScreen(unittest.TestCase):
         self._crush = crush
         self.ewhispers_urls = []
         pw = sync_playwright().start()
+        self.addCleanup(pw.stop)        # left open by a failure, it fails every test after it (v5.51)
         kw = {"executable_path": CHROMIUM} if Path(CHROMIUM).exists() else {}
         browser = pw.chromium.launch(**kw)
         ctx = browser.new_context(viewport={"width": width, "height": height},

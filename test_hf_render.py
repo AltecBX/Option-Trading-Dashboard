@@ -209,6 +209,7 @@ class TheHedgeTabDraws(unittest.TestCase):
         scripts served locally so the browser runs what production runs."""
         from playwright.sync_api import sync_playwright
         pw = sync_playwright().start()
+        self.addCleanup(pw.stop)        # left open by a failure, it fails every test after it (v5.51)
         kw = {"executable_path": CHROMIUM} if Path(CHROMIUM).exists() else {}
         browser = pw.chromium.launch(**kw)
         page = browser.new_page(viewport={"width": width, "height": height})
