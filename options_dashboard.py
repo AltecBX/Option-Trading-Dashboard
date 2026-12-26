@@ -13371,7 +13371,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 with _VAL_LOCK:
                     if len(_VAL_CACHE) > 300:
                         _VAL_CACHE.pop(next(iter(_VAL_CACHE)))
-                    _VAL_CACHE[symbol] = (now, payload)
+                    # No history is often a read that failed: asked again in ten
+                    # minutes, not in six hours (v5.51).
+                    _VAL_CACHE[symbol] = (now if years else now - 6 * 3600 + 600, payload)
                 self._send_json(payload)
             except Exception as exc:  # noqa: BLE001
                 _log_warn("*", "api/valuation", exc)

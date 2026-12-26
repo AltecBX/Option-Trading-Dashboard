@@ -1,8 +1,12 @@
 """test_pe_history.py (v5.51) — the valuation card's five-year P/E history.
 Stubbed Yahoo; no network. Run:  python3 -m unittest test_pe_history
 """
+import http.client
 import os
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
+from unittest import mock
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
@@ -42,6 +46,31 @@ class TestCurrency(unittest.TestCase):
 
     def test_an_unknown_currency_gives_no_history(self):
         self.assertEqual([], self.years({}, [10.0, 8.0, 5.0]))
+
+
+class TestAFailedReadIsAskedAgain(unittest.TestCase):
+    def test_in_ten_minutes_and_a_good_one_is_kept_six_hours(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), OD.DashboardHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        asked = []
+
+        def ask(at, years):
+            def read(sym):
+                asked.append(at)
+                return years
+            with mock.patch.object(OD, "_valuation_history", read), mock.patch.object(OD.yf, "Ticker", lambda s: Ticker({}, [])), \
+                    mock.patch.object(OD.time, "time", return_value=1_800_000_000.0 + at):
+                con = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=20)
+                con.request("GET", "/api/valuation?symbol=ZZPE")
+                self.assertEqual(200, con.getresponse().status)
+                con.close()
+        ask(0, [])
+        ask(300, [])
+        ask(700, [{"year": 2025, "pe": 20.0}])
+        ask(4000, [])
+        self.assertEqual([0, 700], asked)
 
 
 if __name__ == "__main__":
