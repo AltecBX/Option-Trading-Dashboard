@@ -951,6 +951,23 @@ function throttleWaiting() { return Date.now() < _THROTTLE.until; }
 
 function throttleClear() { _THROTTLE.until = 0; _THROTTLE.tries = 0; }
 
+// ── an answer belongs to the question it was asked for (v5.51) ──────────
+//
+// Switch from AAPL to TSLA while AAPL's answer is still on its way, and the
+// late answer was drawn under TSLA's name. Pass what the answer will be
+// about; the function that comes back says, when the answer lands, whether
+// the card still shows what it showed when the request was made:
+//   const still = useStillOn(ticker);
+//   const load = async () => { const d = await …; if (still()) setData(d); };
+// Clearing the old numbers on a switch is the card's own effect.
+function useStillOn(...about) {
+  const key = about.join("|");
+  const now = useRef(key);
+  now.current = key;
+  useEffect(() => () => { now.current = null; }, []);   // off the page: nobody is asking
+  return () => now.current === key;
+}
+
 // Shared US date format (M-D-YYYY, e.g. 6-19-2026) used app-wide.
 function fmtUSDate(s) {
   if (!s) return "—";
@@ -959,4 +976,4 @@ function fmtUSDate(s) {
   return `${+m[2]}-${+m[3]}-${m[1]}`;
 }
 
-Object.assign(window, { etNextFridayISO, fridayIsHoliday, useState, useEffect, useMemo, useRef, skipWhenHidden, ACCENT_PRESETS, fmt$M, fmtPct, fmtVol, fmt$, CardErrorBoundary, TABS, TAB_KEY, TAB_GROUPS, RootErrorBoundary, fmtUSDate, sharedJson, sharedJsonAge, loadChunk, LazyTab, useBoundedList, FINVIZ, TVIEW, UWHALES, SWST, HELPER_LATEST, throttleHit, throttleWaiting, throttleClear, sectorSourceTip, PHONE_Q, PHONE_FRAME_Q, FOCUS_FRAME_Q, useMediaQuery, useIsPhone, useIsPhoneFrame, workspaceEl, workspaceScrollTop, scrollWorkspaceTo, DATA_STATUS, DataStatus, fmtStatusAt, SectionNav, PanelMethod, PanelVerdict });
+Object.assign(window, { etNextFridayISO, fridayIsHoliday, useState, useEffect, useMemo, useRef, skipWhenHidden, useStillOn, ACCENT_PRESETS, fmt$M, fmtPct, fmtVol, fmt$, CardErrorBoundary, TABS, TAB_KEY, TAB_GROUPS, RootErrorBoundary, fmtUSDate, sharedJson, sharedJsonAge, loadChunk, LazyTab, useBoundedList, FINVIZ, TVIEW, UWHALES, SWST, HELPER_LATEST, throttleHit, throttleWaiting, throttleClear, sectorSourceTip, PHONE_Q, PHONE_FRAME_Q, FOCUS_FRAME_Q, useMediaQuery, useIsPhone, useIsPhoneFrame, workspaceEl, workspaceScrollTop, scrollWorkspaceTo, DATA_STATUS, DataStatus, fmtStatusAt, SectionNav, PanelMethod, PanelVerdict });

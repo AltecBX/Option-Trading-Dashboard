@@ -1138,12 +1138,12 @@ function App() {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (j.error) throw new Error(j.error);
-      setEmaBacktest(j);
+      if (emaStill()) setEmaBacktest(j);
     } catch (err) {
       console.warn("ema backtest failed:", err);
-      setEmaBacktestError(err.message || "Backtest failed");
+      if (emaStill()) setEmaBacktestError(err.message || "Backtest failed");
     } finally {
-      setEmaBacktestRunning(false);
+      if (emaStill()) setEmaBacktestRunning(false);
     }
   };
 
@@ -1171,15 +1171,16 @@ function App() {
         } catch (e) {
           next[sym] = {symbol: sym, error: String(e)};
         }
+        if (!emaScanStill()) return;   // LONG or SHORT was switched: these rows are the other one's
         setEmaScanProgress({done: i + 1, total: symbols.length});
         setEmaScan({...next});
       }
       setEmaScanAt(Date.now());
     } catch (err) {
       console.warn("ema scan failed:", err);
-      setEmaScanError(err.message || "Scan failed");
+      if (emaScanStill()) setEmaScanError(err.message || "Scan failed");
     } finally {
-      setEmaScanRunning(false);
+      if (emaScanStill()) setEmaScanRunning(false);
     }
   };
   // "Run all scanners" (v3.98) — one button for the whole Scanners tab.
@@ -2814,19 +2815,34 @@ function App() {
   const [emaScanError, setEmaScanError] = useState(null);
   const [emaScanProgress, setEmaScanProgress] = useState({done: 0, total: 0});
   const [emaScanAt, setEmaScanAt] = useState(null);
-  // Reset backtest when ticker changes.
+  // What each result was asked for, so a late answer to an earlier question
+  // is dropped (v5.51), and a result is cleared when its question changes.
+  // "Running" is cleared too: that answer is no longer wanted.
+  const emaStill = useStillOn(ticker, emaDirection, emaFast);
   useEffect(() => {
     setEmaBacktest(null);
     setEmaBacktestError(null);
-  }, [ticker]);
-
-  // Reset research caches when ticker changes — they're per-symbol.
+    setEmaBacktestRunning(false);
+  }, [ticker, emaDirection, emaFast]);
+  const emaScanStill = useStillOn(emaDirection, emaFast);
+  useEffect(() => {
+    setEmaScan({});
+    setEmaScanAt(null);
+    setEmaScanError(null);
+    setEmaScanRunning(false);
+  }, [emaDirection, emaFast]);
+  const ladderStill = useStillOn(ticker);
   useEffect(() => {
     setEarningsLadder(null);
     setEarningsError(null);
+    setEarningsLoading(false);
+  }, [ticker]);
+  const backtestStill = useStillOn(ticker, backtestStrategy, backtestWeeks);
+  useEffect(() => {
     setBacktest(null);
     setBacktestError(null);
-  }, [ticker]);
+    setBacktestLoading(false);
+  }, [ticker, backtestStrategy, backtestWeeks]);
 
   useEffect(() => {
     setManualCallStrike(null); setManualPutStrike(null);
@@ -6610,11 +6626,11 @@ function App() {
             <div className="research-controls">
               <div className="ema-dir-toggle" title="Long = uptrend pullback to fast EMA. Short = downtrend bounce to fast EMA.">
                 <button className={emaDirection === "long" ? "active up" : ""}
-                        onClick={() => { setEmaDirection("long"); setEmaBacktest(null); setEmaScan({}); }}>
+                        onClick={() => setEmaDirection("long")}>
                   LONG
                 </button>
                 <button className={emaDirection === "short" ? "active down" : ""}
-                        onClick={() => { setEmaDirection("short"); setEmaBacktest(null); setEmaScan({}); }}>
+                        onClick={() => setEmaDirection("short")}>
                   SHORT
                 </button>
               </div>
@@ -6629,7 +6645,7 @@ function App() {
               <span className="ema-param-lbl">EMA</span>
               <input type="number" min="2" max="50" step="1"
                      value={emaFast}
-                     onChange={e => { const v = Math.max(2, Math.min(50, parseInt(e.target.value) || 9)); setEmaFast(v); setEmaBacktest(null); }} />
+                     onChange={e => { const v = Math.max(2, Math.min(50, parseInt(e.target.value) || 9)); setEmaFast(v); }} />
             </div>
           </div>
 
@@ -7723,12 +7739,13 @@ function App() {
                         const r = await apiFetch(`/api/earnings_ladder?symbol=${encodeURIComponent(ticker)}&n=8`);
                         if (!r.ok) throw new Error(`HTTP ${r.status}`);
                         const data = await r.json();
+                        if (!ladderStill()) return;
                         if (data.error) setEarningsError(data.error);
                         else setEarningsLadder(data);
                       } catch (e) {
-                        setEarningsError(e.message || "Request failed");
+                        if (ladderStill()) setEarningsError(e.message || "Request failed");
                       } finally {
-                        setEarningsLoading(false);
+                        if (ladderStill()) setEarningsLoading(false);
                       }
                     }}>
               {earningsLoading ? "Loading…" : earningsLadder ? "Refresh" : "Run analysis"}
@@ -7836,12 +7853,13 @@ function App() {
                           const r = await apiFetch(`/api/backtest?symbol=${encodeURIComponent(ticker)}&strategy=${backtestStrategy}&weeks=${backtestWeeks}&delta=0.20`);
                           if (!r.ok) throw new Error(`HTTP ${r.status}`);
                           const data = await r.json();
+                          if (!backtestStill()) return;
                           if (data.error) setBacktestError(data.error);
                           else setBacktest(data);
                         } catch (e) {
-                          setBacktestError(e.message || "Request failed");
+                          if (backtestStill()) setBacktestError(e.message || "Request failed");
                         } finally {
-                          setBacktestLoading(false);
+                          if (backtestStill()) setBacktestLoading(false);
                         }
                       }}>
                 {backtestLoading ? "Running…" : backtest ? "Refresh" : "Run backtest"}

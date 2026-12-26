@@ -114,6 +114,13 @@ class Page:
         (loc.last if last else loc.first).click()
         self.wait(wait)
 
+    def press(self, sel, text="", wait=50):
+        """A click without the waiting for the element to hold still: for a
+        check that has to leave the symbol while the answer is on its way."""
+        self.p.evaluate("""([s, t]) => [...document.querySelectorAll(s)]
+            .find(e => e.innerText.toLowerCase().includes(t.toLowerCase()))?.click()""", [sel, text])
+        self.wait(wait)
+
     def visible(self, yes):
         """What the page is told when its tab is hidden or shown again."""
         self.p.evaluate("""yes => { const set = (k, v) => Object.defineProperty(document, k, { value: v, configurable: true });
@@ -296,6 +303,192 @@ class ThePageTellsTheTruth(unittest.TestCase):
         page.wait(100)
         self.assertEqual({"AAPL": True, "TSLA": False, "NVDA": False}, saved()[-1])
         self.assertEqual(2, len(saved()))
+        self.assertFalse(page.errors, page.errors[:2])
+
+    # ── 5. one symbol's answer never under another's name ─────────────────
+    # Each check starts on TSLA, asks for something whose answer is slow,
+    # goes back to AAPL, and reads the card after TSLA's answer has landed.
+    LATE = 900
+
+    def leave(self, page, *cards):
+        page.symbol("AAPL", wait=250)
+        at_once = page.text(", ".join(cards))
+        page.wait(self.LATE + 300)
+        return at_once, page.text(", ".join(cards))
+
+    def test_a_late_answer_for_the_last_symbol_is_dropped_on_the_trade_side(self):
+        late = lambda body: ans(body, delay=self.LATE)
+        stats = lambda med: {"n": 100, "short": {"n": 100, "median": med, "p25": 1, "p75": 2, "p90": 3, "mean": 1,
+                                                 "open_eq_low_pct": 5, "thresholds": []},
+                             "long": {"n": 100, "median": med, "p25": 1, "p75": 2, "p90": 3, "mean": 1,
+                                      "open_eq_high_pct": 5, "thresholds": []}}
+        profile = lambda med: {"samples": 100, "lookback_days": 180, "overall": stats(med), "gap_up": {"n": 0},
+                               "gap_down": {"n": 0}, "strong_gap": None, "high_rvol": None}
+        exp = (date.today() + timedelta(days=6)).isoformat()
+        leg = lambda k: {"strike": k, "bid": 6.1, "ask": 6.3, "last": 6.2, "delta": 0.3, "iv": 0.4}
+        multi = lambda k: {"rows": [{"expiration": exp, "dte": 6, "put": {"strike": k, "mid": 1, "annualized_pct": 9},
+                                     "call": {"strike": k, "mid": 1.0, "annualized_pct": 9.0, "pop_pct": 80}}]}
+        page = self.open(api={
+            "/api/trade_builder/multi_exp?symbol=TSLA": late(multi(777)),
+            "/api/trade_builder/multi_exp?symbol=AAPL": ans(multi(133)),
+            "/api/reprice/chain?symbol=TSLA": ans({"expirations": [{"date": exp, "dte": 6}], "chains": {
+                exp: {"calls": [leg(611), leg(612)], "puts": [leg(611), leg(612)]}}}),
+            "/api/reprice/chain?symbol=AAPL": ans({"error": "no chain"}, 502, delay=500),
+            "POST /api/reprice": late({"implied_vol_now": 0.4, "current_price_used": 6.2, "levels": [
+                {"label": k, "price": 9.87, "delta": 0.3} for k in ("now", "flat", "ivup", "ivdn5", "ivdn10")]}),
+            "/api/perfection?symbol=TSLA": ans(delay=1700, body={"header": {"symbol": "TSLA", "price": 611}, "score": 70,
+                                                 "classification": "High", "components": {}}),
+            "/api/perfection?symbol=AAPL": ans({"header": {"symbol": "AAPL", "price": 100}, "score": 30,
+                                                "classification": "Low", "components": {}}),
+            "/api/pullback_profile?symbol=TSLA": ans(profile(4.44)),
+            "/api/pullback_profile?symbol=AAPL": ans(profile(1.11), delay=500),
+            "/api/basing?symbol=TSLA": ans({"session_open": 611.0, "session_low": 600.0, "session_high": 620.0,
+                                            "prev_close": 600.0, "last_price": 615.0, "today_dow": "Mon", "bins": [],
+                                            "typical_dow": {"median": 1, "p10": 0, "p90": 2, "samples": 9}}),
+            "/api/basing?symbol=AAPL": ans({"error": "no bars"}, delay=500),
+            "/api/pullback_backtest?symbol=TSLA": late({"samples": 100, "qualified_days": 88, "lookback_days": 180,
+                                                        "hit_rate": 86.4, "hits": 76, "misses": 12})})
+        page.symbol("TSLA")
+        self.shows(page.text(".level-reprice-card select"), "611.00")
+        page.p.fill(".level-reprice-card input[placeholder='target price']", "650")
+        page.press(".level-reprice-card .lr-run")
+        page.press(".trade-multi-exp-toggle")
+        self.shows(page.text(".level-reprice-card .lr-run"), "Working")
+        at_once, _after = self.leave(page, ".level-reprice-card")
+        with self.subTest("Level Reprice: strikes"):
+            self.hides(at_once, "611.00")
+        with self.subTest("Level Reprice: result"):
+            self.assertEqual("", page.text(".lr-results"))
+            self.shows(page.text(".level-reprice-card .lr-run"), "Reprice at target")
+        with self.subTest("Trade Builder: across expirations"):
+            page.press(".trade-multi-exp-toggle", wait=300)
+            self.shows(page.text(".trade-multi-exp-table"), "$133")
+
+        page.symbol("TSLA", wait=300)
+        page.tab("analyze")
+        page.press(".pbb-run")
+        at_once, after = self.leave(page, ".pullback-card", ".basing-card")
+        with self.subTest("Pullback profile: the last symbol's numbers go at once"):
+            self.hides(at_once, "4.44%")
+            self.shows(after, "1.11%")
+        with self.subTest("Basing levels and today's open"):
+            self.hides(at_once, "$611")
+            self.hides(after, "$611")
+        with self.subTest("Custom backtest"):
+            self.hides(after, "86.4%")
+        with self.subTest("Priced for Perfection"):
+            self.shows(page.text(".pf-card"), "AAPL")
+            self.hides(page.text(".pf-card"), "TSLA")
+        self.assertFalse(page.errors, page.errors[:2])
+
+    def test_a_late_answer_for_the_last_symbol_is_dropped_on_the_research_side(self):
+        def late(body):
+            return ans(body, delay=self.LATE)
+
+        def swings(sym, px):
+            return {"symbol": sym, "bars": [], "swings": [], "down_swings": [], "params": {"zigzag": {}},
+                    "analysis": None, "reversal": {
+                        "ok": True, "direction": "down", "summary": f"{sym} is down 10% from ${px}", "zone": None,
+                        "current": {"from_date": "2026-12-01", "from_price": px, "price": px, "pct": -10,
+                                    "extreme_abs_pct": 11, "extreme_date": "2026-12-20", "extreme_price": px,
+                                    "days": 15, "off_extreme_pct": 1},
+                        "cohort": {"n": 10, "n_direction": 20, "share_of_history_already_exceeded_pct": 50},
+                        "next": {"pct_median": 12, "pct_p25": 8, "pct_p75": 15, "target_median_price": px,
+                                 "target_p25_price": px, "target_p75_price": px, "target_basis": "x"},
+                        "remaining": {"more_move_p75_pct": 5, "to_median_pct": -3, "to_median_dollars": -5,
+                                      "reversed_within": []}, "what_if": None, "status": {}}}
+
+        def invest(sym):
+            return {"ok": True, "symbol": sym, "entity_name": f"{sym} Company", "price": 77.0, "cik": "1",
+                    "entry": {"verdict": "WAIT", "reasons": []}, "verdict": {"verdict": "WAIT", "reasons": []},
+                    "peers": {"status": "ok"}, "stored_days": 3}
+
+        def gex(sym, spot):
+            return {"ok": True, "symbol": sym, "spot": spot, "source": "schwab", "profile": {"flip": spot},
+                    "strikes": [{"strike": spot, "net_gex": 1e6, "total_oi": 10, "call_oi": 5, "put_oi": 5}],
+                    "summary": {"net_gex": 5e6, "call_gex": 1e6, "put_gex": -1e6},
+                    "available_expirations": [self.EXP], "selected_expirations": [self.EXP]}
+
+        def patterns(sym):
+            return {"symbol": sym, "patterns": [], "from": "2024-12-01", "to": "2026-12-24", "bars": 500,
+                    "candidates_searched": 9}
+
+        page = self.open(tab="scanners", api={
+            "/api/strategy/ema_pullback?symbol=TSLA": late({
+                "symbol": "TSLA", "n_trades": 7, "win_rate_pct": 71.3, "total_R": 9, "expectancy_R": 1.2,
+                "win_R_avg": 2, "loss_R_avg": -1, "profit_factor": 3, "total_return_pct": 9, "trades": []}),
+            "/api/earnings_ladder?symbol=TSLA": late({
+                "summary": {"sellers_pct": 72.4, "n": 8, "avg_implied": 6, "avg_realized": 5, "avg_edge": 1},
+                "events": [{"date": "2026-10-20", "spot": 611, "iv_proxy_pct": 50, "implied_move_pct": 6,
+                            "realized_move_pct": 5, "edge_pct": 1, "winner": "sellers"}]}),
+            "/api/backtest?symbol=TSLA": late({
+                "summary": {"win_rate_pct": 73.5, "wins": 38, "n_cycles": 52, "total_pl": 9, "avg_pl": 1,
+                            "annual_return_pct": 9}, "trades": [{}]}),
+            "/api/strategy/ema_pullback_state": ans({"symbol": "AAPL", "state": "confirmed", "close": 123.45},
+                                                    delay=self.LATE),
+            "/api/swings?symbol=TSLA": ans(swings("TSLA", 611)),
+            "/api/swings?symbol=TSLA&sens=standard&period=10y&wt=12&ws=5": late(swings("TSLA", 611)),
+            "/api/swings?symbol=AAPL": ans(swings("AAPL", 100)),
+            "/api/patterns?symbol=TSLA": late(patterns("TSLA")),
+            "/api/patterns?symbol=AAPL": ans(patterns("AAPL")),
+            "/api/news?symbol=TSLA": late({"items": [{"title": "TSLA recalls every car", "source": "x"}]}),
+            "/api/news?symbol=AAPL": ans({"items": [{"title": "AAPL opens a store", "source": "x"}]}, delay=500),
+            "/api/invest?symbol=TSLA": late(invest("TSLA")),
+            "/api/invest?symbol=AAPL": ans(invest("AAPL"), delay=500),
+            "/api/gex?symbol=TSLA": ans(gex("TSLA", 611)),
+            "/api/gex?symbol=AAPL": ans(fail=True, delay=500)})
+
+        page.symbol("TSLA")
+        page.press("button[title^='Run the strategy on this ticker']")
+        page.press(".research-run-btn", "Run analysis")
+        page.press("button.research-run-btn:not([title])", "Run backtest")
+        _, after = self.leave(page, ".tab-panel[data-tab=scanners]")
+        with self.subTest("EMA backtest"):
+            self.hides(after, "71.3%")
+            self.shows(after, "to test the long EMA pullback strategy on AAPL")
+        with self.subTest("Earnings ladder"):
+            self.hides(after, "72.4%")
+            self.shows(after, "for the past 8 earnings reports on AAPL")
+        with self.subTest("Walk-forward backtest"):
+            self.hides(after, "73.5%")
+        with self.subTest("EMA scan, LONG then SHORT"):
+            page.press(".ema-section .research-run-btn", "Scan ")
+            page.press(".ema-dir-toggle button", "short", wait=self.LATE + 300)
+            self.shows(page.text(".ema-section"), "currently in short setup")
+            self.hides(page.text(".ema-section"), "1 confirmed")
+
+        page.symbol("TSLA", wait=50)
+        page.tab("patterns", wait=100)
+        _, after = self.leave(page, ".pd-card")
+        with self.subTest("Pattern Discovery"):
+            self.shows(after, "AAPL — what this stock")
+        page.symbol("TSLA")
+        page.press(".rev-whatif button")
+        _, after = self.leave(page, ".tab-panel[data-tab=patterns]")
+        with self.subTest("What if I took this trade"):
+            self.shows(after, "AAPL is down 10% from $100")
+            self.hides(after, "TSLA is down")
+
+        for tab, card, aapl, tsla in (("news", ".newshub", "AAPL opens a store", "TSLA recalls"),
+                                      ("invest", ".inv-hero-name", "AAPL Company · AAPL", "TSLA Company")):
+            page.tab(tab)
+            page.symbol("TSLA", wait=300)
+            at_once, after = self.leave(page, card)
+            with self.subTest(tab):
+                self.hides(at_once + after, tsla)
+                self.shows(after, aapl)
+        with self.subTest("invest: a load for each letter"):
+            n = len(page.calls("/api/invest"))
+            page.p.locator(".inv-sym").press_sequentially("X", delay=30)
+            page.wait(100)
+            self.assertEqual(n, len(page.calls("/api/invest")))
+
+        page.tab("gex")
+        page.symbol("TSLA")
+        self.shows(page.text(".st-tab-gex"), "last $611.00")
+        at_once, after = self.leave(page, ".st-tab-gex")
+        with self.subTest("Gamma tab, AAPL's chain fails"):
+            self.hides(at_once + after, "611")
         self.assertFalse(page.errors, page.errors[:2])
 
 

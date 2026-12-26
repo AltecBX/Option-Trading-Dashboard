@@ -257,19 +257,22 @@ function PDIntraday({ apiFetch, ticker }) {
   const [progress, setProgress] = useState(null);
   const [err, setErr] = useState(null);
   const pollRef = useRef(null);
+  const still = useStillOn(ticker);
   useEffect(() => {
-    setRes(null); setErr(null);
+    setRes(null); setErr(null); setProgress(null);
     apiFetch(`/api/patterns/intraday?symbol=${encodeURIComponent(ticker)}`)
-      .then(r => r.json()).then(d => { if (d && d.sequences) setRes(d); }).catch(() => {});
+      .then(r => r.json()).then(d => { if (still() && d && d.sequences) setRes(d); }).catch(() => {});
     return () => { if (pollRef.current) clearInterval(pollRef.current); };
   }, [ticker]);
   const mine = () => {
     setErr(null); setProgress({ phase: "starting", done: 0, total: 1 });
     apiFetch("/api/patterns/intraday", { method: "POST", body: JSON.stringify({ symbol: ticker }) })
       .then(r => r.json()).then(d => {
+        if (!still()) return;
         if (!d.job) { setProgress(null); setErr(d.error || "could not start"); return; }
         pollRef.current = setInterval(() => {
           apiFetch(`/api/patterns/intraday?job=${d.job}`).then(r => r.json()).then(s => {
+            if (!still()) return;
             if (s.progress) setProgress(s.progress);
             if (s.status === "done" || s.status === "error") {
               clearInterval(pollRef.current); pollRef.current = null; setProgress(null);
@@ -278,7 +281,7 @@ function PDIntraday({ apiFetch, ticker }) {
             }
           }).catch(() => {});
         }, 1500);
-      }).catch(e => { setProgress(null); setErr(String(e)); });
+      }).catch(e => { if (still()) { setProgress(null); setErr(String(e)); } });
   };
   return (
     <div className="pd-intra">
@@ -317,20 +320,21 @@ function PatternDiscoveryCard({ apiFetch, ticker, onOpenBacktest }) {
   const [filter, setFilter] = useState("all");
   const [watches, setWatches] = useState([]);
   const symRef = useRef(null);
+  const still = useStillOn(ticker);
 
   const load = (sym) => {
     setLoading(true); setErr(null);
     apiFetch(`/api/patterns?symbol=${encodeURIComponent(sym)}`)
       .then(r => r.json())
-      .then(d => { setLoading(false); if (d.error) setErr(d.error); else setData(d); })
-      .catch(e => { setLoading(false); setErr(String(e)); });
+      .then(d => { if (!still()) return; setLoading(false); if (d.error) setErr(d.error); else setData(d); })
+      .catch(e => { if (still()) { setLoading(false); setErr(String(e)); } });
   };
   const loadWatches = () => {
     apiFetch("/api/patterns/watches").then(r => r.json())
       .then(d => setWatches(d.watches || [])).catch(() => {});
   };
   useEffect(() => {
-    if (ticker && ticker !== symRef.current) { symRef.current = ticker; load(ticker); }
+    if (ticker && ticker !== symRef.current) { symRef.current = ticker; setData(null); load(ticker); }
     loadWatches();
   }, [ticker]);
 

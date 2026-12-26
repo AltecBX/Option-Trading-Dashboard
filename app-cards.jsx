@@ -1281,6 +1281,7 @@ function NewsCard({ apiFetch, ticker, companyName }) {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(null);
   const [src, setSrc] = useState("all");
+  const still = useStillOn(ticker);
 
   const load = async (sym) => {
     if (!sym) return;
@@ -1289,10 +1290,12 @@ function NewsCard({ apiFetch, ticker, companyName }) {
       const nm = companyName ? `&name=${encodeURIComponent(companyName)}` : "";
       const r = await apiFetch(`/api/news?symbol=${encodeURIComponent(sym)}${nm}`);
       const d = await r.json();
+      if (!still()) return;
       if (d.error && !(d.items || []).length) setErr(d.error); else setData(d);
-    } catch (e) { setErr(String(e)); }
-    setLoading(false);
+    } catch (e) { if (still()) setErr(String(e)); }
+    if (still()) setLoading(false);
   };
+  useEffect(() => { setData(null); }, [ticker]);
   useEffect(() => { setSrc("all"); load(ticker); /* eslint-disable-next-line */ }, [ticker, companyName]);
 
   const items = (data && data.items) || [];
@@ -1978,6 +1981,7 @@ function SwingWhatIf({ apiFetch, ticker, sens, reversal, onResult }) {
   const [tgt, setTgt] = useState("");
   const [stp, setStp] = useState("");
   const [busy, setBusy] = useState(false);
+  const still = useStillOn(ticker, sens);
   // The SETUP identity (v4.51). Prefills used to be filled only when the
   // field was empty, so a target computed for one ticker survived into the
   // next one and silently raced the wrong number. Anything that changes what
@@ -2000,7 +2004,7 @@ function SwingWhatIf({ apiFetch, ticker, sens, reversal, onResult }) {
       const r = await apiFetch(`/api/swings?symbol=${encodeURIComponent(ticker)}&sens=${sens}&period=10y&wt=${t}&ws=${s}`);
       const d = await r.json();
       // Only publish if the setup is still the one that was raced.
-      if (!d.error && d.symbol === ticker) onResult(d);
+      if (still() && !d.error && d.symbol === ticker) onResult(d);
     } catch (e) { /* leave the previous payload */ }
     setBusy(false);
   };
@@ -5517,6 +5521,7 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
   const expISOprop = activeExpDate ? activeExpDate.toISOString().slice(0, 10) : undefined;
   useEffect(() => {
     let alive = true;
+    setWeekChains(null); setExpDate(null);   // the last symbol's strikes and quotes (v5.51)
     if (!ticker || !apiFetch) return;
     (async () => {
       try {
@@ -5679,6 +5684,11 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  // A result belongs to the contract it was worked out for (v5.51).
+  const still = useStillOn(ticker, kind, selExp);
+  useEffect(() => {
+    setOut(null); setFade(null); setErr(null); setBusy(false); setSaved(false);
+  }, [ticker, kind, selExp]);
 
   const fmt = (n, d = 2) => (n == null || isNaN(n)) ? "—" : Number(n).toFixed(d);
   const base = () => ({
@@ -5707,6 +5717,7 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
         body: JSON.stringify({ ...base(), spot_now: sNow, levels }),
       });
       const d = await r.json();
+      if (!still()) return;
       if (!r.ok || d.error) throw new Error(d.error || "reprice failed");
       const rows = {}; d.levels.forEach(x => { rows[x.label] = x; });
       const q = d.current_price_used != null ? d.current_price_used : legMid;
@@ -5723,7 +5734,7 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
         ],
         tgt, sNow,
       });
-    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+    } catch (e) { if (still()) setErr(e.message); } finally { if (still()) setBusy(false); }
   };
 
   const runFade = async () => {
@@ -5740,10 +5751,11 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
           stop_spot: stopS, hours_held: parseFloat(hoursHeld) || 0, contracts: parseInt(contracts, 10) || 1 }),
       });
       const d = await r.json();
+      if (!still()) return;
       if (!r.ok || d.error) throw new Error(d.error || "fade failed");
       d._sellS = sellS; d._coverS = coverS; d._stopS = stopS;
       setFade(d);
-    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+    } catch (e) { if (still()) setErr(e.message); } finally { if (still()) setBusy(false); }
   };
 
   const saveFade = async () => {
@@ -8017,6 +8029,7 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
   const [showFlow, setShowFlow] = useState(false);
   const [flowTrades, setFlowTrades] = useState(null);
   const [flowTradesLoading, setFlowTradesLoading] = useState(false);
+  const still = useStillOn(ticker);
 
   // Market-hours check — same logic the rest of the app uses informally.
   // 9:30am-4:00pm ET, Mon-Fri.
@@ -8076,6 +8089,7 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
   useEffect(() => {
     setScore(null);
     setFlowTrades(null);
+    setFlowTradesLoading(false);
     setShowFlow(false);
     setError(null);
   }, [ticker]);
@@ -8224,11 +8238,11 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
                       const r = await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`);
                       if (!r.ok) throw new Error(`HTTP ${r.status}`);
                       const j = await r.json();
-                      setFlowTrades(j.data || []);
+                      if (still()) setFlowTrades(j.data || []);
                     } catch (_) {
-                      setFlowTrades([]);
+                      if (still()) setFlowTrades([]);
                     } finally {
-                      setFlowTradesLoading(false);
+                      if (still()) setFlowTradesLoading(false);
                     }
                   }
                 }}
@@ -8327,6 +8341,7 @@ function PullbackBacktest({ ticker, direction, defaultTarget, apiFetch }) {
     } catch {}
   }, [targetStr, minGapStr, days]);
 
+  const still = useStillOn(ticker, direction);
   const runBacktest = async () => {
     const tgt = parseFloat(targetStr);
     if (!isFinite(tgt) || tgt <= 0) {
@@ -8342,6 +8357,7 @@ function PullbackBacktest({ ticker, direction, defaultTarget, apiFetch }) {
       const r = await apiFetch(url);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
+      if (!still()) return;
       if (j.error) {
         setError(j.error);
         setResult(null);
@@ -8350,16 +8366,17 @@ function PullbackBacktest({ ticker, direction, defaultTarget, apiFetch }) {
         setError(null);
       }
     } catch (e) {
+      if (!still()) return;
       setError(String(e));
       setResult(null);
     } finally {
-      setLoading(false);
+      if (still()) setLoading(false);
     }
   };
 
   // Re-run when direction changes — different math, different sample
   useEffect(() => {
-    setResult(null);
+    setResult(null); setError(null); setLoading(false);
   }, [direction, ticker]);
 
   const hitRateColor = result?.hit_rate != null
@@ -8558,8 +8575,10 @@ function TradeBuilderCard({
   useEffect(() => {
     setMultiExp(null);
     setMultiExpError(null);
+    setMultiExpLoading(false);
     setMultiExpExpanded(false);
   }, [ticker]);
+  const still = useStillOn(ticker);
 
   const fetchMultiExp = async () => {
     if (!apiFetch || multiExpLoading) return;
@@ -8569,6 +8588,7 @@ function TradeBuilderCard({
       const r = await apiFetch(`/api/trade_builder/multi_exp?symbol=${encodeURIComponent(ticker)}&max_weeks=8`);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
+      if (!still()) return;
       if (j.error) {
         setMultiExpError(j.error);
         setMultiExp(null);
@@ -8576,9 +8596,9 @@ function TradeBuilderCard({
         setMultiExp(j);
       }
     } catch (e) {
-      setMultiExpError(String(e));
+      if (still()) setMultiExpError(String(e));
     } finally {
-      setMultiExpLoading(false);
+      if (still()) setMultiExpLoading(false);
     }
   };
   // Mid prices — same logic as the rest of the dashboard
@@ -9311,6 +9331,8 @@ function PullbackProfileCard({ ticker, currentPrice, livePrice, apiFetch }) {
   // Historical pullback profile — fetch once per ticker
   useEffect(() => {
     let cancelled = false;
+    // The last symbol's statistics and session go at once (v5.51).
+    setData(null); setBasingData(null); setError(null);
     (async () => {
       setLoading(true);
       try {
@@ -9753,6 +9775,7 @@ function BasingCard({ ticker, weeks, apiFetch, livePrice }) {
 
   useEffect(() => {
     let cancelled = false;
+    setData(null); setError(null);   // the last symbol's levels go at once (v5.51)
     const tick = async () => {
       // Outside market hours: still fetch once on mount so we can show
       // a snapshot, but don't keep polling.
@@ -13768,11 +13791,12 @@ function PerfectionCard({ apiFetch, ticker }) {
     if (bust) u += `&_r=${bust}`;
     return u;
   };
+  const still = useStillOn(ticker);
   const load = (withAsm, bust) => {
     setLoading(true); setErr(null);
     sharedJson(apiFetch, url(withAsm, bust), 10 * 60 * 1000)
-      .then(x => { setD(x); setLoading(false); })
-      .catch(e => { setErr(String(e)); setLoading(false); });
+      .then(x => { if (still()) { setD(x); setLoading(false); } })
+      .catch(e => { if (still()) { setErr(String(e)); setLoading(false); } });
   };
   useEffect(() => { setD(null); setAsm({}); setOpenComp(null); setWhy(false); load(false); }, [ticker]);
   const applyAsm = (reset) => load(!reset);

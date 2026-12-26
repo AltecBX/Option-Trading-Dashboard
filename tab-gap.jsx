@@ -1798,7 +1798,7 @@ function KoreaLead({ apiFetch, symbol, onSymbol }) {
           </div>
           {open && <KlDetails d={d} />}
           {open && <KlForward apiFetch={apiFetch} symbol={symbol} />}
-          {open && <KlResearch apiFetch={apiFetch} symbol={symbol} window={win} />}
+          {open && <KlResearch key={symbol} apiFetch={apiFetch} symbol={symbol} window={win} />}
         </div>
       )}
     </div>
