@@ -11416,13 +11416,14 @@ function TradeBuilderCard({
 
   // Math for the call-side trade (selling covered calls)
   const callStrike = callAtSug?.strike || 0;
-  const callDelta = Math.abs(callAtSug?.delta ?? 0.20);
+  // No delta quoted, no odds (v5.51): it stood in as 0.20, an invented 80%.
+  const callDelta = callAtSug?.delta ? Math.abs(callAtSug.delta) : null;
   const callBreakeven = callStrike + callMid; // assignment-adjusted breakeven
   const callPctOfStock = currentPrice > 0 ? callMid / currentPrice * 100 : 0;
   const callAnnualizedPct = FRONT_DTE > 0 && currentPrice > 0 ? callMid / currentPrice * (365 / FRONT_DTE) * 100 : 0;
   // Probability of profit: stock stays below strike at expiration.
   // Approximation: 1 - delta. (Standard short-options PoP heuristic.)
-  const callPoP = (1 - callDelta) * 100;
+  const callPoP = callDelta != null ? (1 - callDelta) * 100 : null;
   // Max profit if stock stays below strike: just the premium collected
   const callMaxProfit = callMid * 100; // per contract
   // Max upside if assigned: gain to strike + premium
@@ -11430,11 +11431,12 @@ function TradeBuilderCard({
 
   // Math for the put-side trade (selling cash-secured puts)
   const putStrike = putAtSug?.strike || 0;
-  const putDelta = Math.abs(putAtSug?.delta ?? 0.20);
+  const putDelta = putAtSug?.delta ? Math.abs(putAtSug.delta) : null;
   const putBreakeven = putStrike - putMid; // effective cost basis if assigned
   const putPctOfStock = currentPrice > 0 ? putMid / currentPrice * 100 : 0;
   const putAnnualizedPct = FRONT_DTE > 0 && putStrike > 0 ? putMid / putStrike * (365 / FRONT_DTE) * 100 : 0;
-  const putPoP = (1 - putDelta) * 100;
+  const putPoP = putDelta != null ? (1 - putDelta) * 100 : null;
+  const oddsText = (d, pop) => d != null ? `delta ${d.toFixed(2)}, PoP ${pop.toFixed(0)}%` : "no delta quoted";
   const putMaxProfit = putMid * 100;
   const putCapitalRequired = putStrike * 100; // 1 contract = 100 shares
   const putBreakevenDiscount = currentPrice > 0 ? (currentPrice - putBreakeven) / currentPrice * 100 : 0;
@@ -11541,7 +11543,7 @@ function TradeBuilderCard({
       detail: `Sell the $${callStrike.toFixed(2)} call expiring ${activeExpDate.toLocaleDateString("en-US", {
         month: "short",
         day: "numeric"
-      })} for $${callMid.toFixed(2)} (delta ${callDelta.toFixed(2)}, PoP ${callPoP.toFixed(0)}%, $${callMaxProfit.toFixed(0)} per contract).`
+      })} for $${callMid.toFixed(2)} (${oddsText(callDelta, callPoP)}, $${callMaxProfit.toFixed(0)} per contract).`
     };
   } else if (_cspEligible && putScore >= 30 && (!_ccEligible || putScore > callScore)) {
     frontRunner = {
@@ -11552,7 +11554,7 @@ function TradeBuilderCard({
       detail: `Sell the $${putStrike.toFixed(2)} put expiring ${activeExpDate.toLocaleDateString("en-US", {
         month: "short",
         day: "numeric"
-      })} for $${putMid.toFixed(2)} (delta ${putDelta.toFixed(2)}, PoP ${putPoP.toFixed(0)}%, $${putMaxProfit.toFixed(0)} per contract). Effective cost basis if assigned: $${putBreakeven.toFixed(2)}.`
+      })} for $${putMid.toFixed(2)} (${oddsText(putDelta, putPoP)}, $${putMaxProfit.toFixed(0)} per contract). Effective cost basis if assigned: $${putBreakeven.toFixed(2)}.`
     };
   } else if (_ccEligible && _cspEligible && callScore >= 30 && putScore >= 30) {
     // Both pass threshold and tied on score — pick whichever has higher annualized.
@@ -11642,7 +11644,7 @@ function TradeBuilderCard({
     title: "Strike picked by the dashboard's 0.20-delta target. The call you'd sell."
   }, "$", callStrike.toFixed(2), " ", /*#__PURE__*/React.createElement("span", {
     className: "trade-side-strike-meta"
-  }, ((callStrike / currentPrice - 1) * 100).toFixed(1), "% OTM \xB7 ", callDelta.toFixed(2), "\u0394")), /*#__PURE__*/React.createElement("div", {
+  }, ((callStrike / currentPrice - 1) * 100).toFixed(1), "% OTM \xB7 ", callDelta != null ? callDelta.toFixed(2) : "—", "\u0394")), /*#__PURE__*/React.createElement("div", {
     className: "trade-side-rows"
   }, /*#__PURE__*/React.createElement("div", {
     className: "trade-row",
@@ -11674,7 +11676,7 @@ function TradeBuilderCard({
     className: "trade-lbl"
   }, "PoP"), /*#__PURE__*/React.createElement("span", {
     className: `trade-val ${callPoP > 70 ? "up" : ""}`
-  }, callPoP.toFixed(0), "%")), /*#__PURE__*/React.createElement("div", {
+  }, callPoP != null ? callPoP.toFixed(0) + "%" : "—")), /*#__PURE__*/React.createElement("div", {
     className: "trade-row",
     title: "Stock price at which the trade breaks even on assignment. = strike + premium collected. Above this, you start losing on the underlying."
   }, /*#__PURE__*/React.createElement("span", {
@@ -11709,7 +11711,7 @@ function TradeBuilderCard({
     title: "Strike picked by the dashboard's 0.20-delta target. The put you'd sell."
   }, "$", putStrike.toFixed(2), " ", /*#__PURE__*/React.createElement("span", {
     className: "trade-side-strike-meta"
-  }, ((1 - putStrike / currentPrice) * 100).toFixed(1), "% OTM \xB7 ", putDelta.toFixed(2), "\u0394")), /*#__PURE__*/React.createElement("div", {
+  }, ((1 - putStrike / currentPrice) * 100).toFixed(1), "% OTM \xB7 ", putDelta != null ? putDelta.toFixed(2) : "—", "\u0394")), /*#__PURE__*/React.createElement("div", {
     className: "trade-side-rows"
   }, /*#__PURE__*/React.createElement("div", {
     className: "trade-row",
@@ -11741,7 +11743,7 @@ function TradeBuilderCard({
     className: "trade-lbl"
   }, "PoP"), /*#__PURE__*/React.createElement("span", {
     className: `trade-val ${putPoP > 70 ? "up" : ""}`
-  }, putPoP.toFixed(0), "%")), /*#__PURE__*/React.createElement("div", {
+  }, putPoP != null ? putPoP.toFixed(0) + "%" : "—")), /*#__PURE__*/React.createElement("div", {
     className: "trade-row",
     title: "Effective cost basis if assigned: strike - premium. The price per share you'd own the stock at if put to you."
   }, /*#__PURE__*/React.createElement("span", {
@@ -21724,7 +21726,9 @@ function WeeklySellSetupCard({
   }, plan ? "Sell where history and the option market both say it is safe" : "Sell puts near the lows · calls near the highs")), dte != null && expiration && /*#__PURE__*/React.createElement("span", {
     className: "wos-dte",
     title: `Selected weekly expiration ${expiration} — ${dte} days away${plan ? `, ${plan.sessions} trading session${plan.sessions === 1 ? "" : "s"} of risk` : ""}.`
-  }, "EXP FRI ", expiration.slice(5).replace("-", "/"), " \xB7 ", /*#__PURE__*/React.createElement("b", null, dte, "d")), plan && plan.earnings && plan.earnings.inside && /*#__PURE__*/React.createElement("span", {
+  }, "EXP ", new Date(expiration + "T12:00:00").toLocaleDateString("en-US", {
+    weekday: "short"
+  }).toUpperCase(), " ", expiration.slice(5).replace("-", "/"), " \xB7 ", /*#__PURE__*/React.createElement("b", null, dte, "d")), plan && plan.earnings && plan.earnings.inside && /*#__PURE__*/React.createElement("span", {
     className: "wos-earn-warn",
     title: `Earnings are due ${plan.earnings.date}, inside this expiry. The history behind these numbers is mostly ordinary weeks, so it understates the risk here.`
   }, "EARNINGS INSIDE"), /*#__PURE__*/React.createElement("span", {

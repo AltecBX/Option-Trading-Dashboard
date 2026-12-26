@@ -5132,7 +5132,7 @@ function App() {
                     <div className="price-big"><small>$</small>{sugCall.toFixed(2)}</div>
                     <div className="meta">
                       <span><Term k="premium">Premium</Term> <b>${callAtSug.bid.toFixed(2)}</b></span>
-                      <span><Term k="delta">Δ</Term> <b>{callAtSug.delta.toFixed(2)}</b></span>
+                      <span><Term k="delta">Δ</Term> <b>{callAtSug.delta != null ? callAtSug.delta.toFixed(2) : "—"}</b></span>
                     </div>
                     <div className="meta">
                       <span><Term k="oi">OI</Term> <b>{callAtSug.openInterest.toLocaleString()}</b></span>
@@ -5164,7 +5164,7 @@ function App() {
                     <div className="price-big"><small>$</small>{sugPut.toFixed(2)}</div>
                     <div className="meta">
                       <span><Term k="premium">Premium</Term> <b>${putAtSug.bid.toFixed(2)}</b></span>
-                      <span><Term k="delta">Δ</Term> <b>{putAtSug.delta.toFixed(2)}</b></span>
+                      <span><Term k="delta">Δ</Term> <b>{putAtSug.delta != null ? putAtSug.delta.toFixed(2) : "—"}</b></span>
                     </div>
                     <div className="meta">
                       <span><Term k="oi">OI</Term> <b>{putAtSug.openInterest.toLocaleString()}</b></span>
@@ -5285,7 +5285,7 @@ function App() {
                       <span>Yield</span><b>{(pick._yieldPct || 0).toFixed(2)}%</b>
                     </div>
                     <div className="pick-row">
-                      <span>Δ</span><b>{(pick.delta || 0).toFixed(2)}</b>
+                      <span>Δ</span><b>{pick.delta ? pick.delta.toFixed(2) : "—"}</b>
                     </div>
                     <div className="pick-row">
                       <span>POP</span><b>{pop != null ? pop.toFixed(0) + "%" : "—"}</b>

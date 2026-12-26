@@ -21,6 +21,7 @@ os.environ.setdefault("JERRY_DATA_DIR", tempfile.mkdtemp(prefix="jerry_chain_"))
 os.environ.pop("API_KEY", None)
 os.environ.pop("ORIGIN_SECRET", None)
 
+import market_calendar as mc  # noqa: E402
 import options_dashboard as od  # noqa: E402
 from schwab_client import SchwabClient  # noqa: E402
 
@@ -40,6 +41,47 @@ def raw_chain(call_vol=30.0, call_greek=0.5, put_vol=30.0):
 
 def call_row(**k):
     return SchwabClient._normalize_chain(raw_chain(**k))["chains"][EXP]["calls"][0]
+
+
+class NoVolatilityNoDelta(unittest.TestCase):
+    """Without an IV the delta was filled in as 0.50, whatever the strike."""
+
+    def test_the_backfill(self):
+        k = dict(r=0.04, q=0.0)
+        for iv in (0.0, None):
+            self.assertIsNone(od._delta_from_iv(100.0, 160.0, 0.02, iv, "call", **k))
+        self.assertAlmostEqual(0.5, od._delta_from_iv(100.0, 100.0, 0.02, 0.30, "call", **k), delta=0.03)
+        self.assertLess(od._delta_from_iv(100.0, 160.0, 0.02, 0.30, "call", **k), 0.01)
+
+    def test_the_page_chain_says_missing(self):
+        exp = mc.weekly_expiry(mc.expiry_friday(TODAY + timedelta(days=7))).isoformat()
+        raw = json.loads(json.dumps(raw_chain(call_vol=-999.0, call_greek=-999.0)).replace(EXP, exp))
+        sc = mock.Mock(); sc.get_option_chain.return_value = SchwabClient._normalize_chain(raw)
+        with mock.patch.object(od, "_schwab", return_value=sc):
+            calls = od.load_option_chain("XYZ", TODAY, exp)[0]
+        self.assertEqual(100.0, calls[0]["strike"])
+        self.assertIsNone(calls[0]["delta"])
+
+
+class NobodyIsBidding(unittest.TestCase):
+    """The reprice panel gave a strike without a bid 97% of an old trade."""
+
+    def test_the_quote_rule(self):
+        self.assertEqual({"bid": 0, "ask": 0.05, "quote_est": False, "last": 1.2}, od._leg_quote(0, 0.05, 1.2))
+        est = od._leg_quote(0, 0, 2.0)
+        self.assertEqual((1.94, 2.06, True), (est["bid"], est["ask"], est["quote_est"]))
+        self.assertEqual({"bid": 1.0, "ask": 1.2, "quote_est": False, "last": 1.1}, od._leg_quote(1.0, 1.2, 0))
+
+    def test_the_reprice_panel_and_the_single_quote(self):
+        raw = raw_chain()
+        leg = raw["callExpDateMap"][EXP + ":6"]["100.0"][0]
+        leg.update(bid=0, ask=0.10, last=3.0)
+        sc = mock.Mock(); sc.get_option_chain.return_value = SchwabClient._normalize_chain(raw)
+        with mock.patch.object(od, "_schwab", return_value=sc), mock.patch.object(od, "_greek_inputs", return_value=(0.04, 0.0)):
+            row = od._reprice_week_chains("XYZ")["chains"][EXP]["calls"][0]
+        self.assertEqual((0, 0.10), (row["bid"], row["ask"]))
+        with mock.patch.object(od, "load_option_chain", return_value=([row], [], EXP, [EXP])):
+            self.assertEqual(0.05, od._live_contract_mid("XYZ", 100.0, "call", EXP)["mid"])
 
 
 class Normalize(unittest.TestCase):

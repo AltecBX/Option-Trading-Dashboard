@@ -13,16 +13,18 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 os.environ.setdefault("JERRY_DATA_DIR", tempfile.mkdtemp(prefix="jerry_state_"))
 os.environ.pop("API_KEY", None)
 os.environ.pop("ORIGIN_SECRET", None)
 
+import market_calendar  # noqa: E402
 import options_dashboard as od  # noqa: E402
 import storage  # noqa: E402
 
@@ -58,12 +60,26 @@ class Files(unittest.TestCase):
         return sorted(p for p in self.dir.rglob(f"{name}.unreadable-*"))
 
 
+NOW = datetime(2026, 12, 23, 15, 0, tzinfo=ZoneInfo("America/New_York"))      # a Wednesday, market open
+
+
 def year_of_iv(n=251):
-    start = date.today() - timedelta(days=n + 10)
-    return [{"date": (start + timedelta(days=i)).isoformat(), "iv": 0.2 + i / 1000} for i in range(n)]
+    """The n market days before NOW: a reading on any other day is ignored."""
+    days, d = [], NOW.date()
+    while len(days) < n:
+        d -= timedelta(days=1)
+        if market_calendar.is_session(d):
+            days.append(d.isoformat())
+    return [{"date": d, "iv": 0.2 + i / 1000} for i, d in enumerate(reversed(days))]
 
 
 class IvHistory(Files):
+    def setUp(self):
+        super().setUp()
+        clock = mock.patch.object(storage, "_et_now", return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+
     def seed(self, sym="NVDA", rows=None):
         p = storage._iv_history_path(sym)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +149,7 @@ class IvHistory(Files):
         storage._iv_history_append("NVDA", 0.33)
         rows = storage._iv_history_load("NVDA")
         self.assertEqual(len(rows), 252)
-        self.assertEqual((rows[-1]["date"], rows[-1]["iv"]), (date.today().isoformat(), 0.33))
+        self.assertEqual((rows[-1]["date"], rows[-1]["iv"]), (NOW.date().isoformat(), 0.33))
         self.assertEqual(self.aside("NVDA.json"), [])
 
 

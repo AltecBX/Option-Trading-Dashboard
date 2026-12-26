@@ -2474,23 +2474,16 @@ def load_option_chain(
                                 delta_est = delta is None
                                 theta_est = theta is None
                                 if delta is None:
-                                    delta = _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq)
+                                    delta = _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq)
                                 if theta is None:
                                     theta = _bs_theta(spot, strike, T, iv, side, r=_gr, q=_gq)
                                 if gamma is None:
                                     gamma = _bs_gamma(spot, strike, T, iv, r=_gr, q=_gq)
                                 if vega is None:
                                     vega = _bs_vega(spot, strike, T, iv, r=_gr, q=_gq)
-                                mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
-                                # Built from the last trade only when there is no quote at all:
-                                # a zero bid under a live ask means nobody is buying (v5.51).
-                                quote_est = bid <= 0 and ask <= 0 and last > 0
                                 out.append({
                                     "strike": strike,
-                                    "bid": last * 0.97 if quote_est else bid,
-                                    "ask": last * 1.03 if quote_est else ask,
-                                    "quote_est": quote_est,
-                                    "last": last or mid,
+                                    **_leg_quote(bid, ask, last),
                                     "volume": int(r.get("volume") or 0),
                                     "openInterest": int(r.get("openInterest") or 0),
                                     "iv": iv,
@@ -2558,18 +2551,13 @@ def load_option_chain(
             ask = safe_float(getattr(r, "ask", 0))
             last = safe_float(getattr(r, "lastPrice", 0))
             iv = safe_float(getattr(r, "impliedVolatility", 0))
-            mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
-            quote_est = bid <= 0 and ask <= 0 and last > 0      # same rule as Schwab's, above
             out.append({
                 "strike": strike,
-                "bid": last * 0.97 if quote_est else bid,
-                "ask": last * 1.03 if quote_est else ask,
-                "quote_est": quote_est,
-                "last": last or mid,
+                **_leg_quote(bid, ask, last),
                 "volume": safe_int(getattr(r, "volume", 0)),
                 "openInterest": safe_int(getattr(r, "openInterest", 0)),
                 "iv": iv,
-                "delta": _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq),
+                "delta": _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq),
                 "theta": _bs_theta(spot, strike, T, iv, side, r=_gr, q=_gq),
                 "gamma": _bs_gamma(spot, strike, T, iv, r=_gr, q=_gq),
                 "vega": _bs_vega(spot, strike, T, iv, r=_gr, q=_gq),
@@ -3801,7 +3789,7 @@ def build_weekly_range(symbol: str) -> dict:
                 if d is None or d != d:  # NaN check
                     iv = float(r.get("iv") or 0)
                     if iv <= 0: continue
-                    d = _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq)
+                    d = _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq)
                 out_rows.append((strike, abs(float(d)), r))
             return out_rows
 
@@ -4003,6 +3991,22 @@ def _dividend_yield_cached(symbol: str) -> float:
     except Exception:
         pass
     return 0.0
+
+
+def _leg_quote(bid: float, ask: float, last: float) -> dict:
+    """The quote fields of one chain row. Built from the last trade only when
+    there is no quote at all, and marked: a zero bid under a live ask means
+    nobody is buying (v5.51)."""
+    est = bid <= 0 and ask <= 0 and last > 0
+    mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
+    return {"bid": last * 0.97 if est else bid, "ask": last * 1.03 if est else ask,
+            "quote_est": est, "last": last or mid}
+
+
+def _delta_from_iv(spot, strike, T, iv, side, r, q) -> float | None:
+    """The delta an IV gives, or None without one (v5.51): _bs_delta answers
+    0.50 then, and a strike far out of the money read as an even bet."""
+    return _bs_delta(spot, strike, T, iv, side, r=r, q=q) if iv and iv > 0 else None
 
 
 def _greek_inputs(symbol: str) -> tuple[float, float]:
@@ -7170,7 +7174,8 @@ def _live_contract_mid(symbol: str, strike: float, kind: str,
     of the app uses (load_option_chain → Schwab primary, yfinance
     fallback, extended hours honored). Returns dict with mid, bid, ask,
     last, iv, source, exp, or None when the contract is not found.
-    Mid is (bid+ask)/2 falling back to last, identical to the chain."""
+    Mid is (bid+ask)/2, half the ask when nobody bids; the chain already
+    fills both from the last trade when there is no quote at all."""
     try:
         tgt = pd.Timestamp(target_exp).date() if target_exp else None
     except Exception:
@@ -7190,7 +7195,7 @@ def _live_contract_mid(symbol: str, strike: float, kind: str,
     bid = float(best.get("bid") or 0)
     ask = float(best.get("ask") or 0)
     last = float(best.get("last") or 0)
-    mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
+    mid = (bid + ask) / 2 if ask > 0 else bid
     return {
         "mid": round(mid, 4) if mid else None,
         "bid": bid or None,
@@ -7249,13 +7254,10 @@ def _reprice_week_chains(symbol: str, max_days: int = 8):
                             iv = float(r.get("iv") or 0)
                             delta = r.get("delta")
                             if delta is None or delta != delta:
-                                delta = _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq)
-                            mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
+                                delta = _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq)
                             res.append({
                                 "strike": strike,
-                                "bid": bid or (mid * 0.97 if mid else 0),
-                                "ask": ask or (mid * 1.03 if mid else 0),
-                                "last": last or mid,
+                                **_leg_quote(bid, ask, last),
                                 "iv": iv,
                                 "delta": delta,
                             })
@@ -7302,14 +7304,11 @@ def _reprice_week_chains(symbol: str, max_days: int = 8):
                         continue
                     if strike != strike:
                         continue
-                    mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
                     res.append({
                         "strike": strike,
-                        "bid": bid or (mid * 0.97 if mid else 0),
-                        "ask": ask or (mid * 1.03 if mid else 0),
-                        "last": last or mid,
+                        **_leg_quote(bid, ask, last),
                         "iv": iv,
-                        "delta": _bs_delta(spot, strike, T, iv, side, r=_gr, q=_gq),
+                        "delta": _delta_from_iv(spot, strike, T, iv, side, r=_gr, q=_gq),
                     })
                 return sorted(res, key=lambda x: x["strike"])
             _add(e, _norm(opt.calls, "call"), _norm(opt.puts, "put"))
@@ -8351,8 +8350,11 @@ def _earnings_crush(horizon_days: int) -> dict:
         try:
             rows = _earnings_crush_rows(horizon_days)
             with _CRUSH_LOCK:
-                # Nothing at all is tried again in half an hour, not kept.
-                _CRUSH.update(key=key, rows=rows,
+                # Nothing at all is asked again in half an hour, and until
+                # then the last good rows stand, less the reports now past.
+                kept = [r for r in _CRUSH["rows"] if _CRUSH["key"] == key
+                        and r["next_earnings"] >= _et_today().isoformat()]
+                _CRUSH.update(key=key, rows=rows or kept,
                               ts=time.time() if rows else time.time() - _CRUSH_TTL + 1800)
         except Exception as exc:  # noqa: BLE001
             _log_warn("*", "earnings_iv_crush", exc)

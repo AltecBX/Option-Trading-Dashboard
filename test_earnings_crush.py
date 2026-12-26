@@ -89,6 +89,22 @@ class TheList(unittest.TestCase):
                    for i in range(400)], sc)
         self.assertLessEqual(sc.get_option_chain.call_count, od._CRUSH_MAX)
 
+    def test_a_refresh_that_got_nothing_keeps_the_reports_still_ahead(self):
+        import threading
+        old = {**od._CRUSH, "key": 14, "ts": 0.0, "running": False,
+               "rows": [{"symbol": "PAST", "next_earnings": "2026-12-01"}, {"symbol": "AHEAD", "next_earnings": "2027-01-07"}]}
+
+        class Now(threading.Thread):
+            def start(self):
+                self.run()
+        with mock.patch.object(od, "_CRUSH", old), mock.patch.dict(od.os.environ), \
+                mock.patch.object(od, "_et_today", return_value=TODAY), \
+                mock.patch.object(od, "_earnings_crush_rows", return_value=[]), \
+                mock.patch.object(od.threading, "Thread", Now):
+            od.os.environ.pop("JERRY_NO_NET", None)
+            od._earnings_crush(14)
+            self.assertEqual(["AHEAD"], [r["symbol"] for r in old["rows"]])
+
     def test_without_the_broker_there_is_no_guess(self):
         self.assertEqual([], self.rows([{"symbol": "AAA", "days_to_earnings": 10, "next_earnings": "2027-01-07"}], None))
 
