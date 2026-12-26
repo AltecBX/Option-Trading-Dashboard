@@ -240,6 +240,26 @@ const TABS = [{
 //
 // One definition, and the arithmetic is done in UTC on the Eastern Y/M/D so
 // no zone can drag it across a midnight.
+function fridayIsHoliday(f) {
+  // A Friday the NYSE is closed (market_calendar.py's rules; f is a UTC date).
+  const y = f.getUTCFullYear(),
+    m = f.getUTCMonth() + 1,
+    d = f.getUTCDate();
+  if (m === 1 && d === 1) return true;
+  if (m === 6 && (d === 19 || d === 18)) return true; // Juneteenth, or observed from Saturday
+  if (m === 7 && (d === 4 || d === 3)) return true;
+  if (m === 12 && (d === 25 || d === 24)) return true;
+  // Good Friday: two days before Easter Sunday (Gregorian).
+  const a = y % 19,
+    b = Math.floor(y / 100),
+    c = y % 100,
+    h = (19 * a + b - (b >> 2) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+  const l = (32 + 2 * (b % 4) + 2 * (c >> 2) - h - c % 4) % 7;
+  const k = Math.floor((a + 11 * h + 22 * l) / 451),
+    n = h + l - 7 * k + 114;
+  const easter = Date.UTC(y, Math.floor(n / 31) - 1, n % 31 + 1);
+  return f.getTime() === easter - 2 * 864e5;
+}
 function etNextFridayISO(now) {
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -255,11 +275,17 @@ function etNextFridayISO(now) {
     const dow = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(get("weekday"));
     if (dow < 0) return null;
     const hour = parseInt(get("hour"), 10) % 24; // some ICU builds say "24"
-    let add = (5 - dow + 7) % 7;
-    if (add === 0 && hour >= 16) add = 7; // after Friday's close, next week's
-    const base = new Date(Date.UTC(+get("year"), +get("month") - 1, +get("day")));
-    base.setUTCDate(base.getUTCDate() + add);
-    return base.toISOString().slice(0, 10);
+    const today = Date.UTC(+get("year"), +get("month") - 1, +get("day"));
+    // The weekly expiry closing the week `add` days out: Friday, or the
+    // Thursday before a holiday Friday (v5.51: 2027-01-01).
+    const expiry = add => {
+      const f = new Date(today + add * 864e5);
+      return fridayIsHoliday(f) ? f.getTime() - 864e5 : f.getTime();
+    };
+    const add = (5 - dow + 7) % 7;
+    const exp = expiry(add);
+    const over = exp < today || exp === today && hour >= 16; // after the close, next week's
+    return new Date(over ? expiry(add + 7) : exp).toISOString().slice(0, 10);
   } catch (_) {
     return null;
   }
@@ -1332,6 +1358,7 @@ function fmtUSDate(s) {
 }
 Object.assign(window, {
   etNextFridayISO,
+  fridayIsHoliday,
   useState,
   useEffect,
   useMemo,

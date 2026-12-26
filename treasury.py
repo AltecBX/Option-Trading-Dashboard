@@ -551,8 +551,8 @@ def _fetch_move() -> dict | None:
 # federalreserve.gov/monetarypolicy/fomccalendars.htm), bump
 # valid_through + updated, and run: python3 -m unittest test_schedules
 MACRO_SCHEDULE = {
-    "valid_through": "2026-12-31",   # last date these tables cover
-    "updated": "2026-07-22",
+    "valid_through": "2027-12-31",   # last date these tables cover
+    "updated": "2026-12-26",
     # CPI release dates per the BLS published schedule (8:30 AM ET).
     "cpi": {
         # 2025 (BLS schedule; Sep-data release was shutdown-delayed to Oct 24)
@@ -562,7 +562,19 @@ MACRO_SCHEDULE = {
         "2026": ["2026-01-13", "2026-02-11", "2026-03-11", "2026-04-10", "2026-05-12",
                  "2026-06-10", "2026-07-14", "2026-08-12", "2026-09-11", "2026-10-13",
                  "2026-11-10", "2026-12-10"],
+        # bls.gov/schedule/news_release/cpi.htm, retrieved 2026-12-26.
+        "2027": ["2027-01-13", "2027-02-11", "2027-03-10", "2027-04-13", "2027-05-12",
+                 "2027-06-10", "2027-07-14", "2027-08-11", "2027-09-14", "2027-10-14",
+                 "2027-11-10", "2027-12-10"],
     },
+    # Jobs report (Employment Situation, 8:30 AM ET), v5.51:
+    # bls.gov/schedule/news_release/empsit.htm, retrieved 2026-12-26. The app
+    # used "the first Friday of the month", which is wrong twice in 2027:
+    # January 1 is a holiday (the report is on the 8th), and October's is on
+    # the 8th, not the 1st.
+    "jobs": ["2027-01-08", "2027-02-05", "2027-03-05", "2027-04-02", "2027-05-07",
+             "2027-06-04", "2027-07-02", "2027-08-06", "2027-09-03", "2027-10-08",
+             "2027-11-05", "2027-12-03"],
     # FOMC decision days (2 PM ET statement) — Federal Reserve calendar.
     "fomc": ["2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17",
              "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09",
@@ -595,7 +607,7 @@ def schedule_status(today: date | None = None) -> dict:
     vt = date.fromisoformat(MACRO_SCHEDULE["valid_through"])
 
     series: dict = {}
-    for name in ("cpi", "fomc"):
+    for name in ("cpi", "fomc", "jobs"):
         raw = MACRO_SCHEDULE.get(name) or []
         dates = (sorted(d for ds in raw.values() for d in ds)
                  if isinstance(raw, dict) else sorted(raw))
@@ -626,6 +638,24 @@ def schedule_status(today: date | None = None) -> dict:
     }
 
 
+def next_jobs_report(on_or_after: date) -> tuple[date, str]:
+    """(date, where it came from): the BLS date when published, else the
+    first Friday the market is open, said to be typical."""
+    for d in MACRO_SCHEDULE["jobs"]:
+        if date.fromisoformat(d) >= on_or_after:
+            return date.fromisoformat(d), "BLS schedule (8:30 AM ET)"
+    from market_calendar import is_session
+    y, m = on_or_after.year, on_or_after.month
+    while True:
+        d = date(y, m, 1)
+        d += timedelta(days=(4 - d.weekday()) % 7)
+        while not is_session(d):
+            d += timedelta(days=7)
+        if d >= on_or_after:
+            return d, "typical schedule (first Friday, 8:30 AM ET)"
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+
 def _events() -> dict:
     now = _et_now()
     today = now.date()
@@ -635,14 +665,8 @@ def _events() -> dict:
     if next_cpi == today.isoformat() and (now.hour, now.minute) >= (8, 30):
         next_cpi = next((d for d in all_cpi if date.fromisoformat(d) > today), None)
     next_fomc = next((d for d in FOMC_2026 if date.fromisoformat(d) >= today), None)
-    # Jobs report: first Friday of the month (typical schedule)
-    def first_friday(y, m):
-        d0 = date(y, m, 1)
-        return d0 + timedelta(days=(4 - d0.weekday()) % 7)
-    jobs = first_friday(today.year, today.month)
-    if jobs < today or (jobs == today and (now.hour, now.minute) >= (8, 30)):
-        m2 = today.month % 12 + 1
-        jobs = first_friday(today.year + (1 if m2 == 1 else 0), m2)
+    printed = (now.hour, now.minute) >= (8, 30)
+    jobs, jobs_src = next_jobs_report(today + timedelta(days=1) if printed else today)
     countdown = None
     if next_cpi:
         try:
@@ -674,7 +698,7 @@ def _events() -> dict:
                       "days": (date.fromisoformat(next_fomc) - today).days if next_fomc else None,
                       "status": "ok" if next_fomc else "needs_update",
                       "source": "Federal Reserve meeting calendar"},
-        "next_jobs": {"date": jobs.isoformat(), "source": "typical schedule (first Friday, 8:30 AM ET)"},
+        "next_jobs": {"date": jobs.isoformat(), "source": jobs_src},
         "note_ppi_pce": "PPI typically prints within a few days of CPI; PCE near month-end (BEA). Exact dates: bls.gov / bea.gov schedules.",
         "upcoming_auctions": upcoming_auctions or [],
     }

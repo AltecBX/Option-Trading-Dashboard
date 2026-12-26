@@ -7450,6 +7450,10 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
 .ps-row-val { font-family: var(--font-mono); font-size: 11px; font-weight: 700; }
 .ps-ok { color: var(--up); }
 .ps-err { color: var(--down); }
+/* v5.51: whether anything is watching that the site can be reached. */
+.ps-alarm { font-size: 12px; line-height: 1.5; margin-top: 8px; color: var(--fg-2); }
+.ps-alarm.ps-err { color: var(--down); }
+.ps-alarm.ps-warn { color: var(--amber, #f59e0b); }
 .ps-actions { display: flex; gap: 10px; align-items: center; margin-top: 4px; }
 .ps-test-btn {
   background: var(--accent);

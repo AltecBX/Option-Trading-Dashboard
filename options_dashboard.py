@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import socket
+import statistics
 import functools
 import threading
 import time
@@ -2312,10 +2313,54 @@ def ema_pullback_setup_state(symbol: str, direction: str = "long",
     }
 
 
+def _et_today() -> date:
+    """Today in New York. The server's clock is UTC, a day ahead from 7 or
+    8 PM Eastern."""
+    return datetime.now(_ET).date() if _ET is not None else date.today()
+
+
+def _weekly_expiries(expirations, friday_from: date | None = None, day_from: date | None = None) -> list[date]:
+    """The weekly expiries among `expirations`, soonest first: Fridays, and
+    the Thursday of a week whose Friday is a holiday (v5.51: next week's
+    2026-12-31 was skipped for 2027-01-08). `friday_from` counts by the
+    Friday the week closes on, `day_from` by the expiry day itself."""
+    import market_calendar as _mktcal
+    out = set()
+    for e in expirations or []:
+        try:
+            d = pd.Timestamp(e).date()
+        except Exception:  # noqa: BLE001
+            continue
+        if not _mktcal.is_weekly_expiry(d):
+            continue
+        if friday_from is not None and _mktcal.expiry_friday(d) < friday_from:
+            continue
+        if day_from is not None and d < day_from:
+            continue
+        out.add(d)
+    return sorted(out)
+
+
+def _asked_expiry(target_exp, expirations) -> date | None:
+    """The expiry asked for by name, when it is listed at all (v5.51: a daily
+    or monthly one was silently swapped for the nearest Friday)."""
+    if not target_exp:
+        return None
+    try:
+        req = pd.Timestamp(target_exp).date()
+        return req if any(pd.Timestamp(e).date() == req for e in expirations or []) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def next_friday(from_: date | None = None) -> date:
-    d = from_ or date.today()
-    offset = (4 - d.weekday()) % 7 or 7
-    return d + timedelta(days=offset)
+    """The Friday closing the week to trade: this week's, or next week's from
+    expiry day on (Thursday when the Friday is a holiday). New York's day,
+    not the server's UTC one (v5.51)."""
+    import market_calendar as _mktcal
+    d = from_ or _et_today()
+    fri = _mktcal.expiry_friday(d)
+    return fri if d < _mktcal.weekly_expiry(fri) else fri + timedelta(days=7)
 
 
 def load_option_chain(
@@ -2329,26 +2374,11 @@ def load_option_chain(
         try:
             chain = sc.get_option_chain(symbol)
             if chain and chain.get("expirations"):
-                # Filter to weekly Fridays >= target_fri (same logic as yf path)
-                valid = []
-                for e in chain["expirations"]:
-                    try:
-                        ed = pd.Timestamp(e).date()
-                    except Exception:
-                        continue
-                    if ed.weekday() == 4 and ed >= target_fri:
-                        valid.append(ed)
-                valid.sort()
+                # Weekly expiries from target_fri's week on (same as the yf path)
+                valid = _weekly_expiries(chain["expirations"], friday_from=target_fri)
                 if valid:
                     expirations_str = [e.strftime("%Y-%m-%d") for e in valid[:13]]
-                    if target_exp:
-                        try:
-                            req = pd.Timestamp(target_exp).date()
-                            exp = req if req in valid else valid[0]
-                        except Exception:
-                            exp = valid[0]
-                    else:
-                        exp = valid[0]
+                    exp = _asked_expiry(target_exp, chain["expirations"]) or valid[0]
                     exp_str = exp.strftime("%Y-%m-%d")
                     legs = chain["chains"].get(exp_str)
                     if legs:
@@ -2431,10 +2461,7 @@ def load_option_chain(
     except Exception as exc:
         _log_warn(symbol, "yf.options", exc)
         return [], [], None, []
-    valid = sorted([
-        pd.Timestamp(e).date() for e in exps
-        if pd.Timestamp(e).date().weekday() == 4 and pd.Timestamp(e).date() >= target_fri
-    ])
+    valid = _weekly_expiries(exps, friday_from=target_fri)
     if not valid:
         return [], [], None, []
 
@@ -2442,14 +2469,7 @@ def load_option_chain(
     # dropdown stays scannable. The full list of monthlies remains in yf.
     expirations_str = [e.strftime("%Y-%m-%d") for e in valid[:13]]
 
-    if target_exp:
-        try:
-            req = pd.Timestamp(target_exp).date()
-            exp = req if req in valid else valid[0]
-        except Exception:
-            exp = valid[0]
-    else:
-        exp = valid[0]
+    exp = _asked_expiry(target_exp, exps) or valid[0]
 
     try:
         opt = stock.option_chain(exp.strftime("%Y-%m-%d"))
@@ -3564,17 +3584,8 @@ def build_weekly_range(symbol: str) -> dict:
                     spot = float(q["last"])
                 full = sc.get_option_chain(symbol)
                 if full and full.get("expirations"):
-                    # Use closest weekly Friday >= today
-                    today = date.today()
-                    valid = []
-                    for e in full["expirations"]:
-                        try:
-                            ed = pd.Timestamp(e).date()
-                        except Exception:
-                            continue
-                        if ed.weekday() == 4 and ed >= today:
-                            valid.append(ed)
-                    valid.sort()
+                    # The closest weekly expiry from today on
+                    valid = _weekly_expiries(full["expirations"], day_from=_et_today())
                     if valid:
                         front_exp_str = valid[0].strftime("%Y-%m-%d")
                         chain = full["chains"].get(front_exp_str)
@@ -3593,16 +3604,7 @@ def build_weekly_range(symbol: str) -> dict:
                 exps = list(stock.options or [])
             except Exception:
                 return {"symbol": symbol, "error": "no chain"}
-            today = date.today()
-            valid = []
-            for e in exps:
-                try:
-                    ed = pd.Timestamp(e).date()
-                except Exception:
-                    continue
-                if ed.weekday() == 4 and ed >= today:
-                    valid.append(ed)
-            valid.sort()
+            valid = _weekly_expiries(exps, day_from=_et_today())
             if not valid:
                 return {"symbol": symbol, "spot": round(spot, 2), "error": "no weekly Friday"}
             front_exp_str = valid[0].strftime("%Y-%m-%d")
@@ -5681,6 +5683,12 @@ except Exception as _exc:  # noqa: BLE001
     _whisper_sources = None  # type: ignore
 # ── Earnings Whispers weekly X calendar (v3.87) ────────────────────────────
 try:
+    import front_door as _front_door
+except Exception as _exc:  # noqa: BLE001
+    print(f"[front_door] unavailable: {_exc}", file=sys.stderr)
+    _front_door = None  # type: ignore
+
+try:
     import ewhispers as _ewhispers
     _ewhispers.configure(data_dir=_STABLE_DIR)
     _EWHISPERS_AVAILABLE = True
@@ -5871,7 +5879,7 @@ def _edge_next_earnings(symbol: str) -> dict:
 
 def _edge_macro_events() -> list:
     """Upcoming macro events: CPI + FOMC from treasury's hand-maintained
-    schedule, jobs report = first Friday of the month."""
+    schedule, jobs report from the BLS schedule (v5.51)."""
     from datetime import date as _d, timedelta as _td
     out = []
     try:
@@ -5881,15 +5889,11 @@ def _edge_macro_events() -> list:
             out.extend({"kind": "CPI", "date": dd} for dd in dates if dd >= today)
         out.extend({"kind": "FOMC", "date": dd}
                    for dd in (_tsy.MACRO_SCHEDULE.get("fomc") or []) if dd >= today)
-        t = _d.today()
-        for add in range(3):
-            y = t.year + (t.month - 1 + add) // 12
-            m = (t.month - 1 + add) % 12 + 1
-            dd = _d(y, m, 1)
-            while dd.weekday() != 4:
-                dd += _td(days=1)
-            if dd.isoformat() >= today:
-                out.append({"kind": "JOBS", "date": dd.isoformat()})
+        dd = _d.today()
+        for _ in range(3):
+            dd, _src = _tsy.next_jobs_report(dd)
+            out.append({"kind": "JOBS", "date": dd.isoformat()})
+            dd += _td(days=1)
     except Exception:
         pass
     out.sort(key=lambda e: e["date"])
@@ -7840,6 +7844,42 @@ def _classify_econ(name: str):
     return "low", ""
 
 
+def _us_economic_events(start: date, end: date):
+    """Every U.S. event from `start` to `end`, a page of 100 at a time.
+    Yahoo returns the LATEST events first, all countries together, and caps a
+    page at 100: asked for three weeks it answered with the last day of them,
+    China's CPI included (v5.51). The country filter is a field of the same
+    query; if yfinance changes under it, whole days are paged instead and
+    the other countries dropped here."""
+    cals = yf.Calendars()
+    pages = []
+    try:
+        from yfinance.calendars import CalendarQuery
+        q = cals._get_startdatetime_operators(str(start), str(end))   # noqa: SLF001
+        q = CalendarQuery("and", list(q.operands) + [CalendarQuery("eq", ["country_code", "US"])])
+        for i in range(6):
+            page = cals._get_data("economic_event", q, limit=100, offset=100 * i, force=True)   # noqa: SLF001
+            pages.append(page)
+            if page is None or len(page) < 100:
+                break
+    except Exception as exc:  # noqa: BLE001
+        print(f"[econ] filtered query failed, paging by day: {exc}", file=sys.stderr)
+        pages = []
+        for d in range(min(8, (end - start).days + 1)):
+            day = str(start + timedelta(days=d))
+            for i in range(3):
+                page = cals.get_economic_events_calendar(start=day, end=day + " 23:59", limit=100,
+                                                         offset=100 * i, force=True)
+                pages.append(page)
+                if page is None or len(page) < 100:
+                    break
+    pages = [p for p in pages if p is not None and not p.empty]
+    if not pages:
+        return None
+    df = pd.concat(pages)
+    return df[df["Region"] == "US"]
+
+
 @_ttl_memoize(20 * 60)
 def build_economic_calendar(days: int = 21) -> dict:
     """Upcoming U.S. economic events from yfinance (Reuters-sourced),
@@ -7847,10 +7887,8 @@ def build_economic_calendar(days: int = 21) -> dict:
     Cached 20 min."""
     days = max(1, min(45, days))
     try:
-        cals = yf.Calendars()
-        today = date.today()
-        end = today + timedelta(days=days)
-        df = cals.get_economic_events_calendar(start=str(today), end=str(end), limit=100)
+        today = _et_today()
+        df = _us_economic_events(today, today + timedelta(days=days))
     except Exception as exc:  # noqa: BLE001
         return {"events": [], "days": days, "error": str(exc)}
     if df is None or df.empty:
@@ -7887,6 +7925,7 @@ def build_economic_calendar(days: int = 21) -> dict:
         "days": days,
         "count": len(events),
         "events": events,
+        "us_only": True,
     }
 
 
@@ -8026,6 +8065,8 @@ def _mc_load_disk() -> None:
             with _MC_LOCK:
                 for kind in ("earnings", "economic"):
                     s = saved.get(kind)
+                    if kind == "economic" and not ((s or {}).get("payload") or {}).get("us_only"):
+                        continue               # saved before v5.51: other countries' events
                     if s and s.get("payload"):
                         _MC_STATE[kind].update(
                             {"ts": s.get("ts") or 0.0, "days": s.get("days"),
@@ -8111,6 +8152,133 @@ def _mc_snapshot(kind: str, days: int) -> dict:
 
 
 _mc_load_disk()
+
+# ── Earnings vol crush (v5.51) ──────────────────────────────────────────────
+# The route worked through the whole watchlist inside one request: two Yahoo
+# calls for each of 1,276 names, had it run at all. The board already knows
+# who reports when, so only the soonest _CRUSH_MAX reporters are asked, on a
+# background thread, and the answer is kept.
+
+_CRUSH_MAX = 30
+_CRUSH_TTL = 6 * 3600.0
+_CRUSH_LOCK = threading.Lock()
+_CRUSH: dict = {"key": None, "ts": 0.0, "rows": [], "running": False}
+
+
+def _crush_samples(hist, past_dates: list) -> list[float]:
+    """For each past print, how much realized vol fell from the five sessions
+    before it to the five from it on, in percent."""
+    crush_samples = []
+    for ev in past_dates:
+        # Find the bar on or just after the earnings date.
+        after = [d for d in hist.index if d.date() >= ev]
+        before = [d for d in hist.index if d.date() < ev]
+        if not after or not before:
+            continue
+        # Pre-earnings 5-day realized vol (annualized) as a
+        # rough proxy for the implied 30-day vol the market
+        # was pricing in just before the print.
+        window = [d for d in before[-5:]]
+        if len(window) < 3:
+            continue
+        closes = hist.loc[window]["Close"].values
+        rets = []
+        for i in range(1, len(closes)):
+            if closes[i - 1] > 0:
+                rets.append((closes[i] / closes[i - 1]) - 1.0)
+        if len(rets) < 2:
+            continue
+        stdev = statistics.pstdev(rets)
+        pre_iv_proxy = stdev * (252.0 ** 0.5)
+        # Post-earnings 5-day realized vol.
+        after_window = after[:5]
+        if len(after_window) < 3:
+            continue
+        closes_a = hist.loc[after_window]["Close"].values
+        rets_a = []
+        for i in range(1, len(closes_a)):
+            if closes_a[i - 1] > 0:
+                rets_a.append((closes_a[i] / closes_a[i - 1]) - 1.0)
+        if len(rets_a) < 2:
+            continue
+        stdev_a = statistics.pstdev(rets_a)
+        post_iv_proxy = stdev_a * (252.0 ** 0.5)
+        if pre_iv_proxy <= 0:
+            continue
+        # Crush = drop from pre to post, as a percent of pre.
+        crush_pct = (1.0 - (post_iv_proxy / pre_iv_proxy)) * 100.0
+        crush_samples.append(round(crush_pct, 1))
+    return crush_samples
+
+
+def _earnings_crush_rows(horizon_days: int, lookback_events: int) -> list[dict]:
+    today = _et_today()
+    board = (_wltable.get_board() or {}).get("rows") or [] if _WLTABLE_AVAILABLE else []
+    near = sorted((r["days_to_earnings"], r["symbol"]) for r in board
+                  if r.get("symbol") and isinstance(r.get("days_to_earnings"), (int, float))
+                  and 0 <= r["days_to_earnings"] <= horizon_days)[:_CRUSH_MAX]
+    rows = []
+    for _days, sym in near:
+        try:
+            stock = yf.Ticker(sym)
+            ed = stock.earnings_dates
+            if ed is None or ed.empty:
+                continue
+            days = sorted({d.date() for d in ed.index})
+            future = [d for d in days if d >= today]
+            past = [d for d in days if d < today][::-1][:lookback_events]
+            if not future or (future[0] - today).days > horizon_days or len(past) < 2:
+                continue
+            hist = stock.history(start=str(min(past) - timedelta(days=10)), auto_adjust=False)
+            if hist is None or hist.empty:
+                continue
+            samples = _crush_samples(hist, past)
+            if not samples:
+                continue
+            rows.append({
+                "symbol": sym,
+                "next_earnings": future[0].isoformat(),
+                "days_to_earnings": (future[0] - today).days,
+                # Median is robust to one-off outliers.
+                "median_crush_pct": round(statistics.median(samples), 1),
+                "avg_crush_pct": round(sum(samples) / len(samples), 1),
+                "samples": samples,
+                "sample_count": len(samples),
+            })
+        except Exception as exc:  # noqa: BLE001
+            _log_warn(sym, "earnings_iv_crush.symbol", exc)
+    rows.sort(key=lambda r: r["days_to_earnings"])
+    return rows
+
+
+def _earnings_crush(horizon_days: int, lookback_events: int) -> dict:
+    """The kept answer at once; a stale or missing one is rebuilt behind it."""
+    key = (horizon_days, lookback_events)
+    with _CRUSH_LOCK:
+        same = _CRUSH["key"] == key
+        due = not same or time.time() - _CRUSH["ts"] > _CRUSH_TTL
+        start = due and not _CRUSH["running"] and not os.environ.get("JERRY_NO_NET")
+        if start:
+            _CRUSH["running"] = True
+        out = {"rows": _CRUSH["rows"] if same else [], "horizon_days": horizon_days,
+               "lookback_events": lookback_events, "building": _CRUSH["running"]}
+
+    def work():
+        try:
+            rows = _earnings_crush_rows(horizon_days, lookback_events)
+            with _CRUSH_LOCK:
+                # Nothing at all is tried again in half an hour, not kept.
+                _CRUSH.update(key=key, rows=rows,
+                              ts=time.time() if rows else time.time() - _CRUSH_TTL + 1800)
+        except Exception as exc:  # noqa: BLE001
+            _log_warn("*", "earnings_iv_crush", exc)
+        finally:
+            with _CRUSH_LOCK:
+                _CRUSH["running"] = False
+    if start:
+        threading.Thread(target=work, daemon=True, name="earnings-crush").start()
+    return out
+
 
 # ── "Scan all" orchestrator (v3.98) ─────────────────────────────────────────
 # One button instead of five: runs the board scanners SEQUENTIALLY (one
@@ -11633,7 +11801,6 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         pass
                 if spot is None:
                     try:
-                        import yfinance as yf
                         spot = float(yf.Ticker(symbol).fast_info.last_price)
                     except Exception:
                         spot = None
@@ -12603,146 +12770,19 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": str(exc), "picks": []}, status=500)
             return
         if parsed.path == "/api/earnings_iv_crush":
-            # Estimates typical post-earnings IV crush for symbols with
-            # earnings inside the next N days. Methodology: pull past
-            # 4 to 8 earnings events. For each event, compare implied
-            # 30-day move just before earnings (approximated from the
-            # open-to-close gap on earnings day plus the one-week
-            # realized vol around it) with the next-day actual move.
-            # This is HEURISTIC, not a real IV time-series since
-            # historical IV is not free. Documented as such in the UI.
+            # Estimates the typical post-earnings vol crush for watchlist
+            # names reporting inside the next N days: realized vol in the
+            # five days before past prints against the five after. HEURISTIC,
+            # not a real IV time series (that is paid data), and the card
+            # says so. Built in the background and kept (v5.51).
             qs = parse_qs(parsed.query)
-            try:
-                lookback_events = int(qs.get("events", ["6"])[0])
-            except (TypeError, ValueError):
-                lookback_events = 6
-            lookback_events = max(2, min(12, lookback_events))
-            try:
-                horizon_days = int(qs.get("horizon", ["14"])[0])
-            except (TypeError, ValueError):
-                horizon_days = 14
-            horizon_days = max(1, min(45, horizon_days))
-            try:
-                wl = _load_watchlist()
-                symbols = []
-                if isinstance(wl, dict):
-                    raw_syms = wl.get("symbols") or wl.get("tickers") or []
-                    if isinstance(raw_syms, list):
-                        for s in raw_syms:
-                            if isinstance(s, dict):
-                                sym = (s.get("symbol") or s.get("ticker") or "").upper().strip()
-                            else:
-                                sym = str(s).upper().strip()
-                            if sym and sym not in symbols:
-                                symbols.append(sym)
-                rows = []
-                today = date.today()
-                for sym in symbols:
-                    try:
-                        stock = yf.Ticker(sym)
-                        ed = None
-                        try:
-                            ed = stock.earnings_dates
-                        except Exception:
-                            ed = None
-                        if ed is None or ed.empty:
-                            continue
-                        future_dates = sorted([d.date() for d in ed.index if d.date() >= today])
-                        if not future_dates:
-                            continue
-                        next_earn = future_dates[0]
-                        days_to = (next_earn - today).days
-                        if days_to > horizon_days:
-                            continue
-                        # Past events. yfinance index is descending.
-                        past_dates = sorted([d.date() for d in ed.index if d.date() < today], reverse=True)[:lookback_events]
-                        if len(past_dates) < 2:
-                            continue
-                        # Pull daily history from earliest past event minus
-                        # a week, through today.
-                        start = (min(past_dates) - timedelta(days=10)).strftime("%Y-%m-%d")
-                        try:
-                            hist = stock.history(start=start, auto_adjust=False)
-                        except Exception:
-                            continue
-                        if hist is None or hist.empty:
-                            continue
-                        crush_samples = []
-                        for ev in past_dates:
-                            # Find the bar on or just after the earnings date.
-                            after = [d for d in hist.index if d.date() >= ev]
-                            before = [d for d in hist.index if d.date() < ev]
-                            if not after or not before:
-                                continue
-                            ev_bar = hist.loc[after[0]]
-                            day_before = hist.loc[before[-1]]
-                            # Pre-earnings 5-day realized vol (annualized) as a
-                            # rough proxy for the implied 30-day vol the market
-                            # was pricing in just before the print.
-                            window = [d for d in before[-5:]]
-                            if len(window) < 3:
-                                continue
-                            closes = hist.loc[window]["Close"].values
-                            rets = []
-                            for i in range(1, len(closes)):
-                                if closes[i - 1] > 0:
-                                    rets.append((closes[i] / closes[i - 1]) - 1.0)
-                            if len(rets) < 2:
-                                continue
-                            import statistics
-                            stdev = statistics.pstdev(rets)
-                            pre_iv_proxy = stdev * (252.0 ** 0.5)
-                            # Post-earnings 5-day realized vol.
-                            after_window = after[:5]
-                            if len(after_window) < 3:
-                                continue
-                            closes_a = hist.loc[after_window]["Close"].values
-                            rets_a = []
-                            for i in range(1, len(closes_a)):
-                                if closes_a[i - 1] > 0:
-                                    rets_a.append((closes_a[i] / closes_a[i - 1]) - 1.0)
-                            if len(rets_a) < 2:
-                                continue
-                            stdev_a = statistics.pstdev(rets_a)
-                            post_iv_proxy = stdev_a * (252.0 ** 0.5)
-                            if pre_iv_proxy <= 0:
-                                continue
-                            # Crush = drop from pre to post, as a percent of pre.
-                            crush_pct = (1.0 - (post_iv_proxy / pre_iv_proxy)) * 100.0
-                            crush_samples.append(round(crush_pct, 1))
-                        if not crush_samples:
-                            continue
-                        # Median is robust to one-off outliers.
-                        sorted_c = sorted(crush_samples)
-                        median_crush = sorted_c[len(sorted_c) // 2]
-                        avg_crush = round(sum(crush_samples) / len(crush_samples), 1)
-                        rows.append({
-                            "symbol": sym,
-                            "next_earnings": next_earn.strftime("%Y-%m-%d"),
-                            "days_to_earnings": days_to,
-                            "median_crush_pct": median_crush,
-                            "avg_crush_pct": avg_crush,
-                            "samples": crush_samples,
-                            "sample_count": len(crush_samples),
-                        })
-                    except Exception as exc:  # noqa: BLE001
-                        _log_warn(sym, "earnings_iv_crush.symbol", exc)
-                rows.sort(key=lambda r: r["days_to_earnings"])
-                body = _dumps({
-                    "rows": rows,
-                    "horizon_days": horizon_days,
-                    "lookback_events": lookback_events,
-                }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self._cors_headers()
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except Exception as exc:  # noqa: BLE001
-                _log_warn("*", "api/earnings_iv_crush", exc)
-                self._send_json({"error": str(exc), "rows": []}, status=500)
+
+            def _whole(name, default, lo, hi):
+                try:
+                    return max(lo, min(hi, int(qs.get(name, [str(default)])[0])))
+                except (TypeError, ValueError):
+                    return default
+            self._send_json(_earnings_crush(_whole("horizon", 14, 1, 45), _whole("events", 6, 2, 12)))
             return
         if parsed.path == "/api/push/status":
             # Lightweight status check so the frontend can show a
@@ -12754,6 +12794,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 "pushover_configured": _pushover_configured(),
                 "user_key_set": bool(os.environ.get("PUSHOVER_USER_KEY")),
                 "app_token_set": bool(os.environ.get("PUSHOVER_APP_TOKEN")),
+                # v5.51: is anything watching whether the site can be reached?
+                "site_alarm": _front_door.status(_push_configured()) if _front_door else None,
             })
             return
         if parsed.path == "/api/broker/accounts":
@@ -13424,8 +13466,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 # Today / next-day high-impact macro events.
                 macro = []
                 try:
-                    today_iso = date.today().isoformat()
-                    tom_iso = (date.today() + timedelta(days=1)).isoformat()
+                    today_iso = _et_today().isoformat()
+                    tom_iso = (_et_today() + timedelta(days=1)).isoformat()
                     for e in (build_economic_calendar(3).get("events") or []):
                         if str(e.get("importance")).lower() != "high":
                             continue
@@ -14777,6 +14819,13 @@ def serve(host: str, port: int, weeks: int, friday_baseline: bool) -> None:
     # Friday 0DTE timing engine: tape collector (the asset — a missed
     # Friday of tape can never be recovered) + headless candidate
     # evaluation/alerts + a boot clock-drift measurement (Step 0.5).
+    if _front_door is not None:
+        try:
+            # v5.51: the app asks for its own public address every ten
+            # minutes and pushes when the road to it is broken (Error 526).
+            _front_door.start(lambda t, m: bool((_push_notify(t, m, priority=1) or {}).get("ok")))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[front_door] start failed: {exc}", file=sys.stderr)
     if _TIMING_AVAILABLE:
         try:
             _otape.start_scheduler()

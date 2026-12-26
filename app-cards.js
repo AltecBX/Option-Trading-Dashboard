@@ -8886,6 +8886,7 @@ function EarningsCrushCard({
   onSwitchTicker,
   onOpenEarnOps
 }) {
+  const again = useRef(null);
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -8898,6 +8899,9 @@ function EarningsCrushCard({
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       setRows(Array.isArray(j.rows) ? j.rows : []);
+      // v5.51: the server works it out in the background; look again soon.
+      clearTimeout(again.current);
+      if (j.building) again.current = setTimeout(fetchCrush, 20 * 1000);
     } catch (e) {
       setError(String(e.message || e));
     } finally {
@@ -8908,7 +8912,10 @@ function EarningsCrushCard({
     fetchCrush();
     // Re-fetch every hour. Earnings dates do not change often.
     const id = setInterval(skipWhenHidden(fetchCrush), 60 * 60 * 1000);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      clearTimeout(again.current);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   if (rows.length === 0 && !loading && !error) return null;
@@ -9001,7 +9008,7 @@ function PushSettingsCard({
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          message: "Test push from your dashboard. If you see this, Pushover is wired correctly."
+          message: "Test push from your dashboard. If you see this, phone alerts work."
         })
       });
       const j = await r.json();
@@ -9017,6 +9024,19 @@ function PushSettingsCard({
   };
   if (!status) return null;
   const configured = status.configured;
+  // v5.51: the card named Pushover whichever service was set up.
+  const viaNtfy = status.provider === "ntfy";
+  const service = viaNtfy ? "ntfy" : "Pushover";
+  // Is anything watching whether the site can be reached? It was off from
+  // September to December and nothing said so, so it is said here.
+  const alarm = status.site_alarm || {};
+  const alarmText = {
+    on: "Site alarm: on. The app checks its own address every 10 minutes and pushes to your phone if it can't be reached.",
+    needs_setup: "Site alarm: half on. It can tell if the login disappears, but not if the site goes down. One Cloudflare step switches it on: OPERATIONS.md, “Switching the alarm on”.",
+    no_push: "Site alarm: it is watching, but has no way to reach your phone. Set up push notifications below.",
+    problem: `Site alarm: ${alarm.message || "the site can't be reached from outside."}`,
+    starting: "Site alarm: starting."
+  }[alarm.state];
   return /*#__PURE__*/React.createElement("div", {
     className: "card push-settings-card",
     style: {
@@ -9026,16 +9046,25 @@ function PushSettingsCard({
     className: "card-head"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "kicker",
-    title: configured ? "Pushover env vars detected. Roll flag alerts will fire to your phone with 12-hour dedupe per position." : "Pushover env vars missing. Configure PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY via 'jerry env set' to enable phone alerts."
-  }, "Phone alerts \xB7 Pushover \xB7 ", configured ? "configured" : "not configured"), /*#__PURE__*/React.createElement("div", {
+    title: configured ? `${service} is set up. Roll flag alerts will fire to your phone with 12-hour dedupe per position.` : "Pushover env vars missing. Configure PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY via 'jerry env set' to enable phone alerts."
+  }, "Phone alerts \xB7 ", service, " \xB7 ", configured ? "configured" : "not configured"), /*#__PURE__*/React.createElement("div", {
     className: "card-title"
   }, "Push notifications")), /*#__PURE__*/React.createElement("button", {
     className: "ps-collapse-btn",
     onClick: () => setCollapsed(v => !v),
     title: collapsed ? "Show setup details and test button." : "Hide setup details."
-  }, collapsed ? "Details" : "Hide")), !collapsed && /*#__PURE__*/React.createElement("div", {
+  }, collapsed ? "Details" : "Hide")), alarmText && /*#__PURE__*/React.createElement("div", {
+    className: `ps-alarm ${alarm.state === "problem" ? "ps-err" : alarm.state === "on" ? "" : "ps-warn"}`
+  }, alarmText), !collapsed && /*#__PURE__*/React.createElement("div", {
     className: "ps-body"
-  }, configured ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, configured ? /*#__PURE__*/React.createElement(React.Fragment, null, viaNtfy ? /*#__PURE__*/React.createElement("div", {
+    className: "ps-row"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "ps-row-lbl",
+    title: "The private ntfy topic your phone subscribes to. Set as NTFY_TOPIC on Railway."
+  }, "ntfy topic"), /*#__PURE__*/React.createElement("span", {
+    className: "ps-row-val ps-ok"
+  }, "set")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "ps-row"
   }, /*#__PURE__*/React.createElement("span", {
     className: "ps-row-lbl",
@@ -9049,16 +9078,16 @@ function PushSettingsCard({
     title: "Pushover user key. Set via 'jerry env set PUSHOVER_USER_KEY xxx'."
   }, "User key"), /*#__PURE__*/React.createElement("span", {
     className: "ps-row-val ps-ok"
-  }, "set")), /*#__PURE__*/React.createElement("div", {
+  }, "set"))), /*#__PURE__*/React.createElement("div", {
     className: "ps-actions"
   }, /*#__PURE__*/React.createElement("button", {
     className: "ps-test-btn",
     disabled: testing,
     onClick: sendTest,
-    title: "Send a test push to your phone right now to confirm Pushover is wired correctly."
+    title: "Send a test push to your phone right now to confirm phone alerts work."
   }, testing ? "Sending…" : "Send test push"), testResult && /*#__PURE__*/React.createElement("span", {
     className: `ps-test-result ${testResult.ok ? "ps-ok" : "ps-err"}`,
-    title: testResult.ok ? "Pushover accepted the request. Check your phone." : `Pushover rejected: ${testResult.error || testResult.response}`
+    title: testResult.ok ? "The push was accepted. Check your phone." : `The push was refused: ${testResult.error || testResult.response}`
   }, testResult.ok ? "✓ sent · check phone" : `✕ ${testResult.error || "failed"}`)), /*#__PURE__*/React.createElement("div", {
     className: "ps-help"
   }, "Roll flag alerts fire when an open short option position has DTE \u2264 7 and |delta| \u2265 0.40. Dedupe window is 12 hours per position so you get reminded once per day, not every poll.")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
@@ -21924,9 +21953,6 @@ function FridayCard({
   if (!et) return null;
   const CLOSE = 16 * 60; // 4:00pm ET
   const OPEN = 9 * 60 + 30;
-  const isFriday = et.wd === "Fri";
-  const afterClose = et.mins >= CLOSE;
-  const zeroDte = isFriday && !afterClose;
   // v5.25 (Codex on #412): WHICH Friday comes from the one shared Eastern
   // definition, the same call the timing card's expiry picker makes. The
   // two sit on this tab together, and a head card that names one Friday
@@ -21941,6 +21967,9 @@ function FridayCard({
     return Math.round((Date.parse(fridayISO + "T00:00:00Z") - Date.parse(today + "T00:00:00Z")) / 86400000);
   })();
   if (daysOut == null) return null;
+  // v5.51: expiry day, not "Friday": a holiday Friday's weeklies die Thursday.
+  const zeroDte = daysOut === 0 && et.mins < CLOSE;
+  const expDay = new Date(fridayISO + "T00:00:00Z").getUTCDay() === 4 ? "Thursday" : "Friday";
   const minsLeft = zeroDte ? Math.max(0, CLOSE - et.mins) : null;
   const preOpen = zeroDte && et.mins < OPEN;
   const when = daysOut === 0 ? "today" : daysOut === 1 ? "tomorrow" : `in ${daysOut} days`;
@@ -21955,7 +21984,7 @@ function FridayCard({
     className: "card-title"
   }, zeroDte ? "The weeklies expire today" : `The weeklies expire ${when}`), /*#__PURE__*/React.createElement("p", {
     className: "card-sub"
-  }, "The names that have reached their usual weekly high or low, priced for the option that dies at Friday\u2019s close."))), /*#__PURE__*/React.createElement("div", {
+  }, "The names that have reached their usual weekly high or low, priced for the option that dies at ", expDay, "\u2019s close."))), /*#__PURE__*/React.createElement("div", {
     className: "fri-state"
   }, /*#__PURE__*/React.createElement("div", {
     className: `fri-pill ${zeroDte ? "on" : ""}`
@@ -21963,7 +21992,7 @@ function FridayCard({
     className: "fri-pill-k"
   }, "Expiry"), /*#__PURE__*/React.createElement("span", {
     className: "fri-pill-v"
-  }, "Fri ", fridayLabel(fridayISO))), /*#__PURE__*/React.createElement("div", {
+  }, expDay.slice(0, 3), " ", fridayLabel(fridayISO))), /*#__PURE__*/React.createElement("div", {
     className: "fri-pill"
   }, /*#__PURE__*/React.createElement("span", {
     className: "fri-pill-k"
@@ -21977,9 +22006,9 @@ function FridayCard({
     className: "fri-pill-v"
   }, zeroDte ? "yes — today is the day" : "not today"))), /*#__PURE__*/React.createElement("p", {
     className: `fri-note ${zeroDte ? "" : "warn"}`
-  }, zeroDte ? "Today is Friday, so the premium board below is reading this same expiry." : "The premium board below reads the nearest expiry within three days — " + "that is not Friday's until Friday."), /*#__PURE__*/React.createElement("p", {
+  }, zeroDte ? `Today is ${expDay}, so the premium board below is reading this same expiry.` : "The premium board below reads the nearest expiry within three days — " + `that is not ${expDay}'s until ${expDay}.`), /*#__PURE__*/React.createElement("p", {
     className: "fri-note"
-  }, "A market holiday can move an expiry; this reads the calendar\u2019s Friday, not the exchange\u2019s. ", onOpenTab ? /*#__PURE__*/React.createElement("button", {
+  }, expDay === "Thursday" ? "That Friday is a market holiday, so the weeklies expire on Thursday. " : "", onOpenTab ? /*#__PURE__*/React.createElement("button", {
     className: "fri-link",
     onClick: () => onOpenTab("trade")
   }, "The per-symbol strike lives on Trade") : null));

@@ -6182,6 +6182,7 @@ function WinRateCard({ apiFetch }) {
 }
 
 function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
+  const again = useRef(null);
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -6195,6 +6196,9 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       setRows(Array.isArray(j.rows) ? j.rows : []);
+      // v5.51: the server works it out in the background; look again soon.
+      clearTimeout(again.current);
+      if (j.building) again.current = setTimeout(fetchCrush, 20 * 1000);
     } catch (e) {
       setError(String(e.message || e));
     } finally {
@@ -6206,7 +6210,7 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
     fetchCrush();
     // Re-fetch every hour. Earnings dates do not change often.
     const id = setInterval(skipWhenHidden(fetchCrush), 60 * 60 * 1000);
-    return () => clearInterval(id);
+    return () => { clearInterval(id); clearTimeout(again.current); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -6296,7 +6300,7 @@ function PushSettingsCard({ apiFetch }) {
       const r = await apiFetch("/api/push/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: "Test push from your dashboard. If you see this, Pushover is wired correctly." }),
+        body: JSON.stringify({ message: "Test push from your dashboard. If you see this, phone alerts work." }),
       });
       const j = await r.json();
       setTestResult(j);
@@ -6309,6 +6313,19 @@ function PushSettingsCard({ apiFetch }) {
 
   if (!status) return null;
   const configured = status.configured;
+  // v5.51: the card named Pushover whichever service was set up.
+  const viaNtfy = status.provider === "ntfy";
+  const service = viaNtfy ? "ntfy" : "Pushover";
+  // Is anything watching whether the site can be reached? It was off from
+  // September to December and nothing said so, so it is said here.
+  const alarm = status.site_alarm || {};
+  const alarmText = {
+    on: "Site alarm: on. The app checks its own address every 10 minutes and pushes to your phone if it can't be reached.",
+    needs_setup: "Site alarm: half on. It can tell if the login disappears, but not if the site goes down. One Cloudflare step switches it on: OPERATIONS.md, “Switching the alarm on”.",
+    no_push: "Site alarm: it is watching, but has no way to reach your phone. Set up push notifications below.",
+    problem: `Site alarm: ${alarm.message || "the site can't be reached from outside."}`,
+    starting: "Site alarm: starting.",
+  }[alarm.state];
 
   return (
     <div className="card push-settings-card"
@@ -6316,8 +6333,8 @@ function PushSettingsCard({ apiFetch }) {
       <div className="card-head">
         <div>
           <div className="kicker"
-               title={configured ? "Pushover env vars detected. Roll flag alerts will fire to your phone with 12-hour dedupe per position." : "Pushover env vars missing. Configure PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY via 'jerry env set' to enable phone alerts."}>
-            Phone alerts · Pushover · {configured ? "configured" : "not configured"}
+               title={configured ? `${service} is set up. Roll flag alerts will fire to your phone with 12-hour dedupe per position.` : "Pushover env vars missing. Configure PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY via 'jerry env set' to enable phone alerts."}>
+            Phone alerts · {service} · {configured ? "configured" : "not configured"}
           </div>
           <div className="card-title">Push notifications</div>
         </div>
@@ -6327,10 +6344,21 @@ function PushSettingsCard({ apiFetch }) {
           {collapsed ? "Details" : "Hide"}
         </button>
       </div>
+      {alarmText && (
+        <div className={`ps-alarm ${alarm.state === "problem" ? "ps-err" : alarm.state === "on" ? "" : "ps-warn"}`}>{alarmText}</div>
+      )}
       {!collapsed && (
         <div className="ps-body">
           {configured ? (
             <>
+              {viaNtfy ? (
+              <div className="ps-row">
+                <span className="ps-row-lbl" title="The private ntfy topic your phone subscribes to. Set as NTFY_TOPIC on Railway.">
+                  ntfy topic
+                </span>
+                <span className="ps-row-val ps-ok">set</span>
+              </div>
+              ) : (<>
               <div className="ps-row">
                 <span className="ps-row-lbl"
                       title="Pushover application token. Set via 'jerry env set PUSHOVER_APP_TOKEN xxx'.">
@@ -6345,16 +6373,17 @@ function PushSettingsCard({ apiFetch }) {
                 </span>
                 <span className="ps-row-val ps-ok">set</span>
               </div>
+              </>)}
               <div className="ps-actions">
                 <button className="ps-test-btn"
                         disabled={testing}
                         onClick={sendTest}
-                        title="Send a test push to your phone right now to confirm Pushover is wired correctly.">
+                        title="Send a test push to your phone right now to confirm phone alerts work.">
                   {testing ? "Sending…" : "Send test push"}
                 </button>
                 {testResult && (
                   <span className={`ps-test-result ${testResult.ok ? "ps-ok" : "ps-err"}`}
-                        title={testResult.ok ? "Pushover accepted the request. Check your phone." : `Pushover rejected: ${testResult.error || testResult.response}`}>
+                        title={testResult.ok ? "The push was accepted. Check your phone." : `The push was refused: ${testResult.error || testResult.response}`}>
                     {testResult.ok ? "✓ sent · check phone" : `✕ ${testResult.error || "failed"}`}
                   </span>
                 )}
@@ -16941,9 +16970,6 @@ function FridayCard({ onOpenTab }) {
 
   const CLOSE = 16 * 60;            // 4:00pm ET
   const OPEN = 9 * 60 + 30;
-  const isFriday = et.wd === "Fri";
-  const afterClose = et.mins >= CLOSE;
-  const zeroDte = isFriday && !afterClose;
   // v5.25 (Codex on #412): WHICH Friday comes from the one shared Eastern
   // definition, the same call the timing card's expiry picker makes. The
   // two sit on this tab together, and a head card that names one Friday
@@ -16959,6 +16985,9 @@ function FridayCard({ onOpenTab }) {
                        - Date.parse(today + "T00:00:00Z")) / 86400000);
   })();
   if (daysOut == null) return null;
+  // v5.51: expiry day, not "Friday": a holiday Friday's weeklies die Thursday.
+  const zeroDte = daysOut === 0 && et.mins < CLOSE;
+  const expDay = new Date(fridayISO + "T00:00:00Z").getUTCDay() === 4 ? "Thursday" : "Friday";
   const minsLeft = zeroDte ? Math.max(0, CLOSE - et.mins) : null;
   const preOpen = zeroDte && et.mins < OPEN;
 
@@ -16980,14 +17009,14 @@ function FridayCard({ onOpenTab }) {
           </h3>
           <p className="card-sub">
             The names that have reached their usual weekly high or low, priced
-            for the option that dies at Friday&rsquo;s close.
+            for the option that dies at {expDay}&rsquo;s close.
           </p>
         </div>
       </div>
       <div className="fri-state">
         <div className={`fri-pill ${zeroDte ? "on" : ""}`}>
           <span className="fri-pill-k">Expiry</span>
-          <span className="fri-pill-v">Fri {fridayLabel(fridayISO)}</span>
+          <span className="fri-pill-v">{expDay.slice(0, 3)} {fridayLabel(fridayISO)}</span>
         </div>
         <div className="fri-pill">
           <span className="fri-pill-k">{zeroDte ? "Today" : "Sessions out"}</span>
@@ -17007,13 +17036,14 @@ function FridayCard({ onOpenTab }) {
           the day the pairing was for. */}
       <p className={`fri-note ${zeroDte ? "" : "warn"}`}>
         {zeroDte
-          ? "Today is Friday, so the premium board below is reading this same expiry."
+          ? `Today is ${expDay}, so the premium board below is reading this same expiry.`
           : "The premium board below reads the nearest expiry within three days — "
-            + "that is not Friday's until Friday."}
+            + `that is not ${expDay}'s until ${expDay}.`}
       </p>
       <p className="fri-note">
-        A market holiday can move an expiry; this reads the calendar&rsquo;s
-        Friday, not the exchange&rsquo;s. {onOpenTab ? (
+        {expDay === "Thursday"
+          ? "That Friday is a market holiday, so the weeklies expire on Thursday. "
+          : ""}{onOpenTab ? (
           <button className="fri-link" onClick={() => onOpenTab("trade")}>
             The per-symbol strike lives on Trade
           </button>

@@ -45,7 +45,7 @@ class Ticker:
 
 
 AS_REPORTED = pd.Series([1e9, 10e9], index=[IDX[0], SPLIT])     # a tenth before the split
-ADJUSTED = pd.Series([10e9, 10e9], index=[IDX[0], SPLIT])        # already on today's basis
+ADJUSTED = pd.Series([10e9] * 3, index=[IDX[0], SPLIT, IDX[-90]])  # already on today's basis
 SPLITS = pd.Series([10.0], index=[SPLIT])
 
 
@@ -107,6 +107,56 @@ class TestOneSplitBasis(_Base):
         self.hist = {"ok": True, "status": "building", "reason": "Reading."}
         self.run_it()
         self.assertLessEqual(pdm._CACHE["shares:TEST"][2], 900, "asked again once the filed counts are in")
+
+
+class TestCountsAroundTheSplitDay(unittest.TestCase):
+    """v5.51, from PR #429, which measured 17 tickers. Yahoo's counts within a
+    few days of a split carry either basis: Walmart, Chipotle, Interactive
+    Brokers and Amphenol still list the OLD count ON the split day, and the
+    v5.49 rule read that as "no step, already adjusted" and left every
+    earlier market cap short by the ratio."""
+
+    BEFORE = [("2026-05-04", 1.00e9), ("2026-06-01", 1.01e9), ("2026-07-01", 1.00e9)]
+    AFTER = [("2026-07-20", 10.0e9), ("2026-08-10", 10.1e9)]
+    SPLIT = [("2026-07-15", 10.0)]
+
+    def counts(self, near, splits=None):
+        return dict(pdm._split_adjusted(self.BEFORE + near + self.AFTER, splits or self.SPLIT))
+
+    def assertLevel(self, got, level=10.0e9):
+        for d, v in got.items():
+            self.assertAlmostEqual(1.0, v / level, delta=0.05, msg=f"{d}: {v:,.0f}")
+
+    def test_the_old_count_on_the_split_day(self):
+        got = self.counts([("2026-07-15", 1.00e9)])
+        self.assertLevel(got)
+        self.assertEqual(6, len(got))
+
+    def test_the_new_count_two_days_early(self):
+        self.assertLevel(self.counts([("2026-07-13", 10.0e9), ("2026-07-15", 10.0e9)]))
+
+    def test_both_kinds_of_noise_at_once(self):
+        self.assertLevel(self.counts([("2026-07-13", 10.0e9), ("2026-07-14", 1.0e9),
+                                      ("2026-07-15", 1.0e9), ("2026-07-16", 10.0e9)]))
+
+    def test_a_count_on_neither_basis_is_dropped(self):
+        # Interactive Brokers, 2025-06-19: 749M against 1.69B either side.
+        got = self.counts([("2026-07-16", 4.4e9)])
+        self.assertNotIn("2026-07-16", got)
+        self.assertLevel(got)
+
+    def test_a_reverse_split(self):
+        pts = [("2026-05-04", 5.0e9), ("2026-07-01", 5.0e9), ("2026-07-15", 5.0e9),
+               ("2026-07-28", 0.5e9), ("2026-08-20", 0.5e9)]
+        self.assertLevel(dict(pdm._split_adjusted(pts, [("2026-07-15", 0.1)])), 0.5e9)
+
+    def test_a_split_this_week_with_no_new_count_yet(self):
+        pts = self.BEFORE + [("2026-07-15", 1.0e9)]
+        self.assertLevel(dict(pdm._split_adjusted(pts, self.SPLIT)))
+
+    def test_a_feed_already_adjusted_is_left_alone(self):
+        pts = [(d, v * 10) for d, v in self.BEFORE] + [("2026-07-15", 10.0e9)] + self.AFTER
+        self.assertLevel(dict(pdm._split_adjusted(pts, self.SPLIT)))
 
 
 class TestNetDebtEachDay(_Base):

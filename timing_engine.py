@@ -309,7 +309,7 @@ def _clock_blocked(cfg: dict) -> str | None:
 
 def _todays_events(now: datetime, cfg: dict) -> list[dict]:
     """CPI (8:30 ET) / FOMC (14:00 ET) from treasury.MACRO_SCHEDULE plus the
-    jobs report (first Friday, 8:30 ET). Sourced from the repo's maintained
+    jobs report (BLS dates, 8:30 ET). Sourced from the repo's maintained
     calendar — never invented (Amendment F)."""
     out = []
     d = now.date()
@@ -322,10 +322,12 @@ def _todays_events(now: datetime, cfg: dict) -> list[dict]:
             out.append({"kind": "fomc", "at_et": "14:00"})
     except Exception:
         pass
-    first_fri = date(d.year, d.month, 1)
-    first_fri += timedelta(days=(4 - first_fri.weekday()) % 7)
-    if d == first_fri:
-        out.append({"kind": "jobs", "at_et": "08:30"})
+    try:
+        from treasury import next_jobs_report
+        if next_jobs_report(d)[0] == d:
+            out.append({"kind": "jobs", "at_et": "08:30"})
+    except Exception:
+        pass
     return out
 
 

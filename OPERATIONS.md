@@ -53,42 +53,53 @@ Check `/api/data_source` again — should say `"schwab"`.
 Error 526**, with Browser ✅, Cloudflare ✅, and your host ❌.
 
 **What it means:** the app is fine. Railway's security certificate for
-`dashboard.jerrytrade.com` has expired, and Cloudflare refuses to hand
-traffic to a server it cannot verify. Nothing to do with the code, a
+`dashboard.jerrytrade.com` has expired, and Cloudflare is set to refuse a
+server whose certificate it cannot verify. Nothing to do with the code, a
 deploy, or anything you changed.
 
-**Why it keeps happening:** that certificate lives on Railway and has to be
-renewed about every 90 days. To renew it, Railway has to be reachable at
-your domain name — but the **orange cloud** in Cloudflare stands in the
-way, and Cloudflare is refusing to connect *because the certificate is
-bad*. It is stuck in a loop it cannot leave on its own. The fix is to step
-Cloudflare out of the path for a few minutes.
+**The fix — about a minute:** Cloudflare → `jerrytrade.com` → **SSL/TLS →
+Overview → Configure** → choose **Full**, *not* Full (strict) → save. Reload
+after a minute. **Leave it on Full.**
 
-**The fix — about five minutes:**
+- Railway's own instructions say so: with the orange cloud on, use Full;
+  Full (strict) "will not work as intended"
+  (docs.railway.com → Networking → Working with domains).
+- The login stays on the whole time, and the traffic between Cloudflare and
+  Railway is still encrypted. What Full gives up is Cloudflare checking that
+  Railway's certificate is in date and names your domain.
+- The site went down twice on Full (strict), 2026-09-15 and 2026-12-26. This
+  page said to keep it there until December 2026. It was wrong.
 
-1. **Cloudflare → DNS → `dashboard` row → Edit.** Click the **orange cloud
-   so it turns grey** ("DNS only"). Save.
-2. **Railway → `web` → Settings → Networking.** Next to
-   `dashboard.jerrytrade.com` click the **trash icon** to remove it. Then
-   **+ Custom Domain** and type `dashboard.jerrytrade.com` again.
-3. Railway shows the DNS records it wants. **The CNAME value will be a NEW
-   address** — a fresh one is minted every time the domain is added, so
-   expect it to differ from what is in Cloudflare. Copy it.
-4. **Cloudflare → DNS → `dashboard` → Edit.** Paste Railway's new value
-   into **Content**. Leave it **grey** for now. Save.
-5. Also compare the `_railway-verify.dashboard` **TXT** record against the
-   value in Railway's dialog. Usually unchanged; if it differs, paste
-   Railway's in.
-6. Wait a minute. Check it works (below).
-7. **Cloudflare → DNS → `dashboard` → Edit → click the cloud back to
-   ORANGE.** Save. Check it works again.
+**Why the certificate expires at all.** It lasts 90 days and Railway renews
+it by itself, but the renewal has to fetch a page under
+`/.well-known/acme-challenge/` on your domain, and Cloudflare's login
+answers that instead (measured 2026-12-26: it is sent to the login page). On
+Full an expired certificate no longer matters. If you want it renewed
+anyway, "Switching the alarm on" below lets that path through in the same
+step.
 
-Step 7 is not optional: **Cloudflare Access only applies to traffic that
-goes through Cloudflare, which is only while the cloud is orange.** Grey
-means a request to `dashboard.jerrytrade.com` goes straight to Railway with
-no login. Once the origin check is on (below) the app refuses those with a
-403, but the site does not work for you either until the cloud is orange
-again. Keep that window to minutes, not hours.
+### If Full does not bring it back
+
+Step Cloudflare out of the way so Railway can make a new certificate. **While
+the cloud is grey there is no login**, so keep it to minutes; if
+`ORIGIN_SECRET` is set the app refuses everyone in that window, which is
+what you want.
+
+1. **Cloudflare → DNS → `dashboard` → Edit.** Click the **orange cloud so it
+   turns grey** ("DNS only"). Save.
+2. **Railway → `web` → Settings → Networking.** Wait for the green check next
+   to `dashboard.jerrytrade.com`: usually minutes, up to an hour.
+3. **Cloudflare → DNS → `dashboard` → Edit → click the cloud back to
+   ORANGE.** Save. Check it worked (below).
+
+Only if step 2 never goes green: remove the domain there with the **trash
+icon**, add it again with **+ Custom Domain**, and copy the **new** CNAME
+value (and the `_railway-verify.dashboard` TXT value, if it changed) into
+Cloudflare. Do that once, not repeatedly: Let's Encrypt allows five of the
+same certificate a week, then refuses for seven days.
+
+Step 3 is not optional: **Cloudflare Access only applies to traffic that
+goes through Cloudflare, which is only while the cloud is orange.**
 
 **Orange alone does not make the dashboard private: the Railway address is
 a second door. See "Closing the Railway back door" below.**
@@ -104,13 +115,13 @@ cloud takes Cloudflare Access out of the path:
 
 | Where you are | Good | Why |
 |---|---|---|
-| **Step 6** — cloud still GREY | **`200`**, or **`403`** once the origin check is on | Railway is answering you directly with a working certificate. There is no Access login in the way, so you get the app (`200`), or, with `ORIGIN_SECRET` set, the app's own refusal (`403`, `forbidden: origin check failed`): Cloudflare is not in the path to add the secret. Either one means the certificate works. |
-| **Step 7** — cloud back ORANGE | **`302`** | Cloudflare Access is bouncing a signed-out visitor to the login. |
+| Cloud GREY (step 2) | **`200`**, or **`403`** once the origin check is on | Railway is answering you directly with a working certificate. There is no Access login in the way, so you get the app (`200`), or, with `ORIGIN_SECRET` set, the app's own refusal (`403`, `forbidden: origin check failed`): Cloudflare is not in the path to add the secret. Either one means the certificate works. |
+| Cloud back ORANGE (step 3) | **`302`** | Cloudflare Access is bouncing a signed-out visitor to the login. |
 
 Either way, `000` with *"certificate has expired"* means the renewal has not
-gone through yet, and `526` means it is still broken. A `200` (or the app's
-`403`) at step 6 is the result you are waiting for — do not read it as a
-failure and start removing the domain again.
+gone through yet, and `526` means Cloudflare is still on Full (strict). A
+`302` only proves the login works: it is sent before Cloudflare contacts
+Railway. Open the dashboard itself to be sure.
 
 **To read the certificate itself**, ask the Railway host for the custom
 domain by name. That is exactly what Cloudflare does, so it sees the
@@ -131,13 +142,6 @@ Networking page. `notAfter` is the expiry.
 > moment Cloudflare is returning 526, because the certificate that expired
 > is Railway's, on the hop Cloudflare makes behind the scenes. That command
 > only tells you about Railway while the cloud is grey.
-
-**Do not "fix" it by turning off Full (strict).** SSL/TLS → *Full (strict)*
-is the correct setting and is what catches this. Switching to plain *Full*
-does make the site load again — Cloudflare simply stops checking the
-certificate — so it is a fair **temporary** bridge if you need the
-dashboard open during market hours. Set it back to Full (strict) once the
-certificate is reissued.
 
 ### Closing the Railway back door
 
@@ -196,7 +200,7 @@ header, and the dashboard is locked until you finish.
      curl -s https://THE-RAILWAY-ADDRESS/config.js
      ```
      The first prints `403`, the second `forbidden: origin check failed`.
-   - The watchman (below) stays green: it goes through Cloudflare, so its
+   - The site alarm (below) stays green: it goes through Cloudflare, so its
      requests get the header too.
 5. **Then rotate the API key.** It was committed to `config.js` in this
    repo until v5.49, so it is public. Now it's one change on Railway:
@@ -206,7 +210,7 @@ header, and the dashboard is locked until you finish.
 Cloudflare rule and the Railway variable don't match (a character missing,
 a space pasted in, or the rule's hostname not matching). The quickest way
 back is to delete `ORIGIN_SECRET` on Railway, which puts things back as they
-were, then fix the rule and add the variable again. The watchman reports
+were, then fix the rule and add the variable again. The site alarm reports
 this as `ORIGIN SECRET`.
 
 **Changing the secret later, without a gap:** set `ORIGIN_SECRET` on Railway
@@ -241,78 +245,72 @@ now**.
 
 ---
 
-## The watchman (so you find out before you notice)
+## The site alarm (so you find out before you notice)
 
-On 15 September the site was down from before the open until mid-morning and
-nothing said so — it was found by opening the page. A check now runs on
-**GitHub every ten minutes**, deliberately not on Railway: a watchman living
-in the building he is guarding is no use on the morning the building is the
-problem.
+Two things watch whether the dashboard can be reached (v5.51):
 
-**It asks three questions.**
+1. **The app itself, every ten minutes.** It asks for its own public address,
+   out through Cloudflare and back, and pushes to your phone (the same ntfy
+   or Pushover as your other alerts) when that fails twice in a row, once an
+   hour while it lasts, and once more when it is back. In both outages so far
+   the app was running and only the road to it was broken, which is exactly
+   what this sees. It also pushes if a stranger ever gets in without the
+   login.
+2. **GitHub, a few times a day.** For the day the app itself is what died. It
+   is scheduled every ten minutes, but GitHub really runs it every three to
+   seven hours. A problem shows as a failed run, and GitHub emails you.
 
-1. **Can it reach the app?** Not "did something answer" — it carries the
-   Cloudflare Access service token and insists on the app's own JSON. This
-   matters: Access answers a stranger with a redirect to its login *before*
-   Cloudflare ever contacts Railway, so a simpler check would have reported
-   everything fine throughout the outage it was built for.
-2. **Is a stranger still turned away?** It asks again with no credentials and
-   requires to be refused. If the site ever answers a stranger — a grey cloud
-   left on after the certificate fix — that is reported as loudly as an
-   outage. **It only watches the `dashboard.jerrytrade.com` door.** The
-   Railway address is a second door it cannot see; `ORIGIN_SECRET` is what
-   shuts that one (see "Closing the Railway back door" above).
-3. **When does the certificate expire?** Given the origin address it warns
-   **fourteen days ahead**, which turns a market-hours outage into a quiet
-   evening's work. This is the one that prevents rather than reports.
+**Before v5.51 there was no alarm.** The GitHub check needed secrets that were
+never added; every run said `NOT CONFIGURED` and showed green.
 
-**Switching it on.** GitHub → the repo → **Settings → Secrets and variables
-→ Actions → New repository secret**. Until `JT_BASE` exists the check runs
-and says `NOT CONFIGURED`, so it never cries wolf in a fork.
+### Switching the alarm on
 
-| Secret | What it is | Needed? |
-|---|---|---|
-| `JT_BASE` | `https://dashboard.jerrytrade.com` | **yes** |
-| `CF_ACCESS_CLIENT_ID` | Cloudflare Access **service token** id | **yes** |
-| `CF_ACCESS_CLIENT_SECRET` | the service token secret | **yes** |
-| `JT_API_KEY` | same value as the `API_KEY` on Railway | **yes** |
-| `NTFY_TOPIC` | your ntfy topic — free, no account | for push |
-| `PUSHOVER_APP_TOKEN` / `PUSHOVER_USER_KEY` | Pushover instead of, or as well as, ntfy | for push |
-| `RAILWAY_ORIGIN_HOST` | the `*.up.railway.app` address on Railway's Networking page | for the 14-day warning |
+The login has to let one address through: `/healthz`, which answers `ok` and
+nothing else. Until then the alarm is half on: it can tell if the login
+disappears, but not if the site goes down. The push card (Manage tab) says
+which.
 
-The service token is made in Cloudflare → **Access → Service Auth**, and the
-Access policy for the dashboard has to allow it. Without push configured you
-still get GitHub's own "workflow failed" email, which is a slower but real
-alarm.
+1. **one.dash.cloudflare.com → Access → Applications → Add an application →
+   Self-hosted.** Name it `Dashboard health check`.
+2. Add two addresses (public hostnames), both with subdomain `dashboard` and
+   domain `jerrytrade.com`:
+   - path `healthz`
+   - path `.well-known/acme-challenge/*` (this one lets Railway renew its
+     certificate)
+3. Add a policy: name `Anyone`, **Action: Bypass**, Include: **Everyone**.
+   Save.
+4. Check it: open https://dashboard.jerrytrade.com/healthz in a private
+   window. It says `ok`. Then open https://dashboard.jerrytrade.com there: it
+   must still ask you to log in.
 
-`RAILWAY_ORIGIN_HOST` **changes every time the custom domain is re-added**,
-so update it as the last step of the certificate fix above. If it is wrong or
-missing the other two checks still run and the certificate line reads
-`SKIPPED` rather than pretending to pass.
+Nothing else is needed. These GitHub secrets (**Settings → Secrets and
+variables → Actions**) are optional extras:
+
+| Secret | What it adds |
+|---|---|
+| `NTFY_TOPIC`, or `PUSHOVER_APP_TOKEN` + `PUSHOVER_USER_KEY` | a push from the GitHub check too, not only the email |
+| `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`, `JT_API_KEY` | it reads the app's own data through a Cloudflare service token instead of `/healthz` |
+| `RAILWAY_ORIGIN_HOST` | the certificate's expiry, fourteen days ahead (only matters on Full (strict)) |
 
 **What the alerts mean.**
 
 | It says | What happened | What to do |
 |---|---|---|
-| `ORIGIN CERTIFICATE` | the 526 — certificate expired | the certificate fix above |
+| `ORIGIN CERTIFICATE` | the 526 — certificate expired | Cloudflare → SSL/TLS → **Full** (above) |
 | `ORIGIN DOWN` | Cloudflare cannot reach Railway | Railway: deployed? in credit? |
 | `WIDE OPEN` | **a stranger reached the dashboard** | set the DNS record back to Proxied (orange) now |
 | `BLOCKED BY ACCESS` | the service token was refused | remake it in Cloudflare → Access → Service Auth and update the secrets |
 | `CERTIFICATE EXPIRING` | 14 days or fewer left | do the certificate fix on a quiet evening |
+| `NOT SET UP` | the login answered `/healthz` | "Switching the alarm on" above |
 | `UNREACHABLE` | no answer at all | check Railway and Cloudflare are both up |
 
-It shouts once when something breaks, then about once an hour while it stays
-broken — loud enough to catch, quiet enough to leave your phone usable.
-
-**To check it by hand**, or to test a change to it:
+**To check it by hand:**
 
 ```
-JT_BASE=https://dashboard.jerrytrade.com \
-CF_ACCESS_CLIENT_ID=... CF_ACCESS_CLIENT_SECRET=... JT_API_KEY=... \
-python3 monitor_uptime.py
+JT_BASE=https://dashboard.jerrytrade.com python3 monitor_uptime.py
 ```
 
-Three `PASS` lines and exit `0` is healthy.
+No `FAIL` or `NOT WATCHING` line, and exit `0`, is healthy.
 
 ---
 
@@ -402,9 +400,9 @@ doesn't pause.
 | Check the Investment data will survive a deploy | Investment tab → **PRODUCTION READINESS** |
 | Check yesterday's capture actually ran | Investment tab → **Data readiness** |
 | Fix Schwab | `jerry auth` → paste token in Railway Console → Restart |
-| Site shows **Error 526** | grey cloud → re-add domain in Railway → new CNAME → orange cloud |
+| Site shows **Error 526** | Cloudflare → SSL/TLS → **Full**, not Full (strict), and leave it there |
 | Site says **forbidden: origin check failed** | the Cloudflare rule and Railway's `ORIGIN_SECRET` don't match; delete the variable to get back in, then fix |
 | Rotate the API key | Railway → Variables → `API_KEY` → new value (SECURITY_NOTES.md) |
-| Check the watchman is working | GitHub → **Actions** → **uptime** → newest run |
+| Check the site alarm is on | Manage tab → **Push notifications** card |
 | Update the app | push to GitHub `main` |
 | Run it locally again | `python options_dashboard.py --serve --port 8765` |

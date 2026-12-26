@@ -567,7 +567,11 @@ def board_risks(uw, rows, today: Optional[date] = None, workers: int = 6,
 
 
 def next_friday(today: date) -> date:
-    return today + timedelta(days=(4 - today.weekday()) % 7)
+    """The next weekly expiry, today included: Friday, or the Thursday before
+    a holiday Friday (v5.51)."""
+    from market_calendar import expiry_friday, weekly_expiry
+    exp = weekly_expiry(expiry_friday(today))
+    return exp if exp >= today else weekly_expiry(expiry_friday(today) + timedelta(days=7))
 
 
 def expiry_oi_levels(rows, spot: Optional[float]) -> list:

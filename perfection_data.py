@@ -30,6 +30,7 @@ import bisect
 import json
 import math
 import os
+import statistics
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -638,37 +639,64 @@ def _prime_snapshot_index(symbol: str) -> None:
     _SNAP_INDEX["rows"] = rows
 
 
+# Within a few days of a split Yahoo's counts carry either basis: Broadcom
+# lists its new count two days before the 2024-07-15 split, Walmart, Chipotle,
+# Interactive Brokers and Amphenol list the OLD one ON the split day.
+_SPLIT_WINDOW = 10             # days either side of a split where the date proves nothing
+_SPLIT_REF = 120               # days whose median count is the level to compare with
+_SPLIT_MAX_MISS = math.log(1.25)    # a window count this far from both bases is dropped
+
+
 def _split_adjusted(points: list, splits: list) -> list:
-    """Yahoo's share-count history on today's split basis (v5.49). Its
-    counts are as reported: before a ten-for-one split they read a tenth of
-    today's, and times Yahoo's split-adjusted closes they put Nvidia's market
-    cap ten times too low before June 2024. The counts up to the step a
-    split makes are multiplied by its ratio. The step is looked for in the
-    month before the split, as well as at it: Yahoo dates Nvidia's first
-    24.6B count 2024-06-08, two days before the split. No such step: the
-    counts are already adjusted, and are left alone.
+    """Yahoo's share-count history on today's split basis (v5.49, reworked in
+    v5.51 from PR #429). Its counts are as reported: before a ten-for-one
+    split they read a tenth of today's, and times Yahoo's split-adjusted
+    closes they put Nvidia's market cap ten times too low before June 2024.
+    A count dated before a split is multiplied by its ratio, except within
+    _SPLIT_WINDOW days of it, where the neighbouring counts say which basis
+    it is on; one that fits neither is dropped, and the count before it
+    stands. When the counts well before and well after a real split show no
+    step at all, the feed is already adjusted and that split is left out.
     points/splits: [(day, value)], oldest first."""
-    out = list(points)
+    if not points:
+        return []
+    nums = [(date.fromisoformat(d).toordinal(), v) for d, v in points]
+    applied = []
     for day, ratio in splits:
         if not ratio or ratio <= 0 or ratio == 1:
             continue
-        after = next((i for i, (d, _) in enumerate(out) if d >= day), len(out))
-        last = after - 1                          # the newest count still on the old basis
-        if after < len(out):
-            since = (date.fromisoformat(day) - timedelta(days=31)).isoformat()
-            last = None
-            j = after - 1
-            while j >= 0:
-                step = math.log(out[j + 1][1] / out[j][1])
-                if abs(step - math.log(ratio)) < abs(step):
-                    last = j
-                    break
-                if out[j][0] < since:
-                    break                         # a month back and no step
-                j -= 1
-            if last is None:
-                continue                          # already adjusted
-        out = [(d, v * ratio) if i <= last else (d, v) for i, (d, v) in enumerate(out)]
+        at = date.fromisoformat(day).toordinal()
+        pre = [v for n, v in nums if at - _SPLIT_REF <= n < at - _SPLIT_WINDOW] \
+            or [v for n, v in nums if n < at - _SPLIT_WINDOW][-1:]
+        post = [v for n, v in nums if at + _SPLIT_WINDOW < n <= at + _SPLIT_REF] \
+            or [v for n, v in nums if n > at + _SPLIT_WINDOW][:1]
+        # Only a real split can show a step; a 5% stock dividend is buried
+        # in buyback drift, so it is applied as declared.
+        if pre and post and abs(math.log(ratio)) >= math.log(1.5):
+            step = math.log(statistics.median(post) / statistics.median(pre))
+            if abs(step) < abs(step - math.log(ratio)):
+                continue                          # no step: already adjusted
+        applied.append((at, ratio))
+    base = []
+    for n, v in nums:
+        for at, ratio in applied:
+            v = v * ratio if n < at else v
+        base.append(v)
+    near = [[(at, r) for at, r in applied if abs(n - at) <= _SPLIT_WINDOW] for n, _ in nums]
+    clean = [(n, base[i]) for i, (n, _) in enumerate(nums) if not near[i]]
+    out = []
+    for i, (n, _) in enumerate(nums):
+        v = base[i]
+        if near[i] and clean:
+            level = statistics.median([c for m, c in clean if abs(m - n) <= _SPLIT_REF]
+                                      or [min(clean, key=lambda c: abs(c[0] - n))[1]])
+            options = [v]
+            for at, r in near[i]:                 # as dated, or on the other basis
+                options += [o / r if n < at else o * r for o in options]
+            v = min(options, key=lambda o: abs(math.log(o / level)))
+            if abs(math.log(v / level)) > _SPLIT_MAX_MISS:
+                continue
+        out.append((points[i][0], v))
     return out
 
 

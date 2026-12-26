@@ -31,6 +31,7 @@ __all__ = [
     "easter", "holidays", "is_holiday", "is_early_close", "is_session",
     "close_time", "session_span", "session_seconds", "is_open",
     "next_session", "previous_session", "describe",
+    "weekly_expiry", "is_weekly_expiry", "expiry_friday",
 ]
 
 SESSION_OPEN = dtime(9, 30)
@@ -233,3 +234,27 @@ def describe(d) -> str:
     if is_early_close(d):
         return "Short session — the market closes early, at 1:00 PM Eastern."
     return "Regular session — the market closes at 4:00 PM Eastern."
+
+
+# ── weekly option expiries (v5.51) ──────────────────────────────────────────
+#
+# Weeklies expire on Friday, or on Thursday when that Friday is a market
+# holiday: 2026-12-31 for the week of 2027-01-01. Every "is it a Friday?"
+# test in the app skipped those weeks and offered the one after.
+
+def weekly_expiry(friday: date) -> date:
+    """The day the week ending on `friday` expires: the last session on or
+    before it."""
+    d = friday
+    while not is_session(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def expiry_friday(d: date) -> date:
+    """The Friday that closes `d`'s week (`d` itself on a Friday)."""
+    return d + timedelta(days=(4 - d.weekday()) % 7)
+
+
+def is_weekly_expiry(d: date) -> bool:
+    return is_session(d) and weekly_expiry(expiry_friday(d)) == d
