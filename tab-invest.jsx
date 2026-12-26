@@ -1037,7 +1037,9 @@ function InvDecisionBar({ snap, fair, er, structures }) {
           : `${er.weighted_total_cagr_pct.toFixed(1)}% a year`,
         "Probability-weighted total return over the scenario horizon, " +
         "including dividends carried to the horizon as cash at the matching " +
-        "Treasury yield. The weights are assumptions and are shown below.",
+        "Treasury yield. The weights are assumptions and are shown below." +
+        ((er || {}).weighted_total_cagr_pct == null && (er || {}).reason
+          ? "\n\nNot available: " + er.reason : ""),
         (er || {}).weighted_total_cagr_pct == null ? ""
           : (er.weighted_total_cagr_pct >= 0 ? "up" : "down"))}
       {cell("Preferred structure", comp.preferred || invNA,
@@ -1226,6 +1228,7 @@ answer.`}>
                    : `${e.weighted_total_cagr_pct.toFixed(2)}% a year`}
                  tone={e.weighted_total_cagr_pct == null ? ""
                    : (e.weighted_total_cagr_pct >= 0 ? "up" : "down")}
+                 reason={e.reason}
                  tip="Terminal wealth across the three scenarios, weighted by
                    the probabilities shown, expressed as a compound annual rate
                    on today's price." />

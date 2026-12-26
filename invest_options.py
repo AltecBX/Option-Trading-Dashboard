@@ -965,6 +965,10 @@ def build_comparison(symbol, ch, spot, buy_zone, path, probs, cfg=None,
     cfg = cfg or {}
     out = {"available": False, "reason": "", "expiration": None, "dte": None,
            "rows": [], "leaps_pool": []}
+    # A ranking by one rosy (or one bleak) case is not a comparison (v5.51).
+    if ((path or {}).get("growth") or {}).get("one_case"):
+        out["reason"] = path["growth"]["one_case"]
+        return out
     exps = best_leaps_expirations(ch, cfg, today)
     if not exps:
         lo = float(cfg_get(cfg, "leaps_min_dte"))
@@ -1217,8 +1221,8 @@ def entry_verdict(snap: dict, fair: dict, comparison: dict, put_block: dict,
             reasons.append((comparison or {}).get("reason") or
                            "No option chain is available for this ticker.")
             changes.append("The price is inside the buy zone, so the shares "
-                           "themselves qualify. A structure comparison needs "
-                           "an option chain, which is not available here.")
+                           "themselves qualify. Options could not be compared "
+                           "with them, for the reason given.")
             return done("BUY SHARES", None)
         if comparison.get("toss_up"):
             reasons.append((comparison.get("sensitivity") or {}).get("reason") or "")

@@ -24,11 +24,13 @@ import tempfile
 import time
 import unittest
 from datetime import date, datetime, timedelta
+from unittest import mock
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
 import fundamentals as F
 import invest_scan as S
+import share_history
 
 
 def iso(hours_ago=0.0):
@@ -111,6 +113,13 @@ class InvestBase(unittest.TestCase):
     SYM = "SMPL"
 
     def setUp(self):
+        # SMPL is a real ticker: with options_dashboard loaded by another
+        # suite, its splits would come from the network.
+        pin = mock.patch.object(share_history, "_SPLITS_FN", None)
+        pin.start()
+        self.addCleanup(pin.stop)
+        F._SPLITS_OK.clear()
+        F._TODAY_MEM.clear()
         self.dir = tempfile.mkdtemp(prefix="invest-test-")
         self.quote = {"price": 10.0, "source": "test quote", "as_of": iso()}
         self.estimates = None

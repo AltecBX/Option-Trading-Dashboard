@@ -337,6 +337,13 @@ class TestComparison(OptionsCase):
             if r.get("eligible") and r.get("expiration"):
                 self.assertEqual(r["expiration"], out["expiration"])
 
+    def test_one_case_is_not_ranked(self):
+        hot = dict(path(), growth=FV.growth_scenarios([60, 66, 70, 118, 130, 135]))
+        out = IO.build_comparison("TEST", self.chain, SPOT, 95.0, hot,
+                                  PROBS, {}, today=TODAY, bars=bars())
+        self.assertFalse(out["available"])
+        self.assertIn("all three cases assume 40%", out["reason"])
+
     def test_the_comparison_horizon_is_long_dated(self):
         out = IO.build_comparison("TEST", self.chain, SPOT, 95.0, path(),
                                   PROBS, {}, today=TODAY, bars=bars())

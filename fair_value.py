@@ -764,6 +764,18 @@ def growth_scenarios(growth_rates_pct, cfg=None) -> dict:
             out["clamped"].append(name)
         out[name] = val
         out[f"{name}_raw"] = raw
+    # All three on the same limit are one case, not three (v5.51). Averaged,
+    # NVIDIA's bear, base and bull at 40% each read as "55.6% a year".
+    out["one_case"] = ""
+    if out["bear"] == out["bull"] and len(out["clamped"]) == 3:
+        hot = out["bull"] == cap
+        out["one_case"] = (
+            (f"Even this company's slower years grew earnings {out['bear_raw']:,.0f}% "
+             f"a year, above the {cap:.0f}% this model allows" if hot else
+             f"Even this company's better years changed earnings {out['bull_raw']:,.0f}% "
+             f"a year, below the {floor:.0f}% this model allows")
+            + f", so all three cases assume {out['bull']:.0f}%. With no "
+            + ("bad" if hot else "good") + " case to weigh, no average is given.")
     out["note"] = ("Percentiles of this company's own realized year-over-year "
                    f"earnings growth, clamped to {floor:.0f}%–{cap:.0f}% a "
                    f"year. It is a record, not a forecast.")
@@ -941,7 +953,10 @@ def expected_return(price, eps_ttm, growth, multiples, years=None,
         else:
             weighted_ok = False
     p0 = _num(price)
-    if weighted_ok and p0 and p0 > 0 and y > 0 and weighted_tw > 0:
+    if g.get("one_case"):
+        out["weighted_terminal_wealth"] = out["weighted_total_cagr_pct"] = None
+        out["reason"] = g["one_case"]
+    elif weighted_ok and p0 and p0 > 0 and y > 0 and weighted_tw > 0:
         out["weighted_terminal_wealth"] = weighted_tw
         out["weighted_total_cagr_pct"] = (
             (weighted_tw / p0) ** (1.0 / y) - 1.0) * 100.0

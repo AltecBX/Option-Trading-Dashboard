@@ -313,6 +313,24 @@ class TestExpectedReturn(unittest.TestCase):
             self.assertTrue(e["scenarios"][s]["available"])
         self.assertIsNotNone(e["weighted_total_cagr_pct"])
 
+    def test_three_cases_on_the_cap_are_one_case(self):
+        # NVIDIA: 66%, 118% and 135% a year, all held to 40%. Averaged, that
+        # was "55.6% a year" with nothing bad in it.
+        m = FV.multiple_scenarios([18 + (i % 20) * 0.2 for i in range(400)])
+        for rates, held, word in (([60, 66, 70, 118, 130, 135], 40.0, "bad"),
+                                  ([-60, -55, -50, -45, -40, -35], -30.0, "good")):
+            g = FV.growth_scenarios(rates)
+            self.assertEqual([held] * 3, [g["bear"], g["base"], g["bull"]])
+            e = FV.expected_return(100.0, 5.0, g, m, years=3.0, dps_ttm=2.0, rate_pct=4.0)
+            self.assertTrue(e["scenarios"]["base"]["available"])
+            self.assertIsNone(e["weighted_total_cagr_pct"])
+            self.assertIn(f"no {word} case", e["reason"])
+
+    def test_one_clamped_end_still_has_a_range(self):
+        g = FV.growth_scenarios([5, 10, 20, 90, 100, 120])
+        self.assertEqual("", g["one_case"])
+        self.assertLess(g["bear"], g["bull"])
+
     def test_weights_normalize(self):
         p = FV.scenario_probabilities(override={"bear": 2, "base": 4, "bull": 2})
         self.assertAlmostEqual(sum(p.values()), 1.0)
