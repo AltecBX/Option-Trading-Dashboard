@@ -882,6 +882,10 @@ INSTANT_CONCEPTS = {
     # that its tangible book value is refused rather than overstated by
     # treating its preferred stock as zero.
     "goodwill": ["Goodwill"],
+    # Property held to let or to sell, not the office a company sits in.
+    "investment_property": ["RealEstateInvestmentPropertyNet",
+                            "RealEstateInvestmentPropertyAtCost",
+                            "RealEstateInvestments"],
     "intangible_assets": ["IntangibleAssetsNetExcludingGoodwill",
                           "FiniteLivedIntangibleAssetsNet"],
     "preferred_equity": ["PreferredStockLiquidationPreferenceValue",
@@ -970,6 +974,8 @@ INSTANT_BASIS = {
     "long_term_debt": "Long-term borrowings at the latest balance-sheet date",
     "assets": "Total assets at the latest reported balance-sheet date",
     "goodwill": "Goodwill carried at the latest reported balance-sheet date",
+    "investment_property": "Investment property at the latest reported "
+                           "balance-sheet date",
     "intangible_assets": "Intangible assets other than goodwill, at the "
                          "latest reported balance-sheet date",
     "preferred_equity": "Preferred stock at the latest reported "

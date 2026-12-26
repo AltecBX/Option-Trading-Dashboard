@@ -538,8 +538,10 @@ BUSINESS_TYPES = ("STANDARD", "BANK", "INSURANCE", "REIT", "BROKER",
 
 # SIC ranges, from the SEC's own office assignments.
 _SIC_BANK = ((6020, 6036), (6099, 6099), (6120, 6199))
-_SIC_INSURANCE = ((6300, 6411),)
-_SIC_REIT = ((6798, 6798), (6500, 6552), (6798, 6799))
+# Without 6411, insurance agents, and 6500 and 6531, property services (v5.51):
+# business_routing.py settles those by what the filer owns and carries.
+_SIC_INSURANCE = ((6300, 6399),)
+_SIC_REIT = ((6798, 6798), (6501, 6530), (6532, 6552), (6798, 6799))
 _SIC_BROKER = ((6200, 6299),)
 _SIC_CYCLICAL = ((1000, 1099), (1200, 1499), (2911, 2911),
                  (3310, 3399), (2800, 2899), (1531, 1731))

@@ -166,6 +166,23 @@ class TestBanksInsurersAndTrustsAreUnchanged(unittest.TestCase):
     def test_a_property_code_is_still_a_property_trust(self):
         self.assertEqual(route({}, sic="6798")["business_class"], BR.REIT)
 
+    def test_an_insurance_agent_is_not_an_insurer(self):
+        """v5.51: Aon files under 6411 and carries no policy risk."""
+        got = route({"assets": 1000.0}, sic="6411")
+        self.assertEqual((got["business_class"], got["model"]), (BR.STANDARD, "STANDARD"))
+        got = route({"assets": 1000.0, "insurance_reserves": 400.0}, sic="6411")
+        self.assertEqual(got["business_class"], BR.INSURANCE)
+
+    def test_a_property_services_firm_is_not_a_property_trust(self):
+        """v5.51: CBRE files under 6500, FRP Holdings too, and only one of
+        them owns the buildings."""
+        for sic in ("6500", "6531"):
+            got = route({"assets": 1000.0}, sic=sic)
+            self.assertEqual((got["business_class"], got["model"]), (BR.STANDARD, "STANDARD"))
+        got = route({"assets": 1000.0, "investment_property": 890.0}, sic="6500")
+        self.assertEqual(got["business_class"], BR.REIT)
+        self.assertEqual(route({}, sic="6512")["business_class"], BR.REIT)
+
     def test_an_ordinary_company_is_ordinary(self):
         got = route({}, sic="3571")
         self.assertEqual(got["business_class"], BR.STANDARD)
