@@ -38,6 +38,14 @@ import urllib.request
 import webbrowser
 from datetime import date, datetime, timedelta, timezone
 
+if __name__ == "__main__" and hasattr(time, "tzset"):
+    # The app keeps the market's clock (v5.51). Hosting runs on UTC, where
+    # `date.today()` is tomorrow from 7 or 8 PM Eastern. Spelled as a rule
+    # rather than a name so it needs no time-zone files on the server; the
+    # tests import this module, and keep their own clock.
+    os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+    time.tzset()
+
 try:
     from zoneinfo import ZoneInfo
     _ET = ZoneInfo("America/New_York")
