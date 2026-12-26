@@ -126,8 +126,7 @@ def _tracked(now: datetime) -> dict:
         hot = {s for s, ts in _INTEREST.items() if time.time() - ts < decay}
     for sym in hot:
         out.setdefault(sym, {"expiry": today, "tier": 1, "keys": set()})["tier"] = 1
-    import market_calendar as _mktcal
-    if _JUICE_FN is not None and _mktcal.is_weekly_expiry(now.date()):
+    if _JUICE_FN is not None and _cal.is_weekly_expiry(now.date()):
         try:
             for r in (_JUICE_FN() or [])[:12]:
                 sym = str(r.get("symbol") or "").upper()
@@ -448,7 +447,7 @@ def start_scheduler() -> None:
                 now = _now_et()
                 if _market_open(now):
                     ensure_collector()
-                elif now.time() >= _dtime(16, 30) and now.weekday() < 5 \
+                elif now.time() >= _dtime(16, 30) and _cal.is_session(now) \
                         and compacted["day"] != now.date().isoformat():
                     _persist_sessions(now.date().isoformat())
                     compact_retention()

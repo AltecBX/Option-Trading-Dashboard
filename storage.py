@@ -15,7 +15,9 @@ import threading
 import urllib.parse  # noqa: F401  (kept for parity with prior scope)
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
+import market_calendar as _mktcal
 from metrics import rank_and_percentile
 
 
@@ -202,6 +204,19 @@ def _iv_history_path(symbol: str) -> Path:
     return _IV_HISTORY_DIR / f"{safe}.json"
 
 
+def _et_now() -> datetime:
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
+def _on_a_session(day: str) -> bool:
+    """False only for a date the market was shut on: a reading filed then
+    repeats the session before it (v5.51)."""
+    try:
+        return _mktcal.is_session(date.fromisoformat(day[:10]))
+    except ValueError:
+        return True
+
+
 def _iv_history_load(symbol: str, for_update: bool = False) -> list:
     """Returns the persisted list of {date, iv} entries for symbol,
     sorted oldest-first. Returns [] on any error (missing file, parse
@@ -218,6 +233,8 @@ def _iv_history_load(symbol: str, for_update: bool = False) -> list:
             # Sanity bounds: IV is a decimal (e.g. 0.45 = 45%). Anything
             # outside (0, 10] is corrupt and would skew rank.
             continue
+        if not _on_a_session(d):
+            continue
         cleaned.append({"date": d, "iv": float(iv)})
     cleaned.sort(key=lambda r: r["date"])
     return cleaned
@@ -225,15 +242,17 @@ def _iv_history_load(symbol: str, for_update: bool = False) -> list:
 
 def _iv_history_append(symbol: str, iv: float) -> None:
     """Append today's IV snapshot if not already present for this date.
-    Trims to the last _IV_HISTORY_MAX entries. Best-effort."""
-    if iv is None or iv <= 0:
+    Trims to the last _IV_HISTORY_MAX entries. Best-effort. One reading a
+    session, under New York's date (v5.51: the server's UTC one is a day
+    ahead in the evening, and holidays and weekends were filed as well)."""
+    today = _et_now().date().isoformat()
+    if iv is None or iv <= 0 or not _on_a_session(today):
         return
     try:
         _IV_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[iv_history] mkdir failed: {exc}", file=sys.stderr)
         return
-    today = date.today().strftime("%Y-%m-%d")
     p = _iv_history_path(symbol)
     # A lost day of IV cannot be fetched again, so a read that failed skips
     # today's entry and leaves the file alone (v5.51).

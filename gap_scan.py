@@ -983,8 +983,8 @@ def record_today() -> dict:
     if not sc:
         return {"recorded": 0, "reason": "schwab unavailable"}
     now = _now_et()
-    if now.weekday() >= 5:
-        return {"recorded": 0, "reason": "weekend"}
+    if not _mktcal.is_session(now):
+        return {"recorded": 0, "reason": "market closed"}
     today = now.date().isoformat()
     with _LOCK:
         syms = [r["symbol"] for r in _STATE["rows"] if r.get("data_ok")]
@@ -1059,7 +1059,7 @@ def _tick() -> None:
     cfg = _cfg()
     sn = cfg.get("scan", {})
     now = _now_et()
-    if now.weekday() >= 5:
+    if not _mktcal.is_session(now):
         return
     t = now.time()
     start = dtime(*_hm(sn.get("start_et", "07:00"), (7, 0)))

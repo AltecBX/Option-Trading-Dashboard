@@ -62,6 +62,7 @@ except Exception:
     _OK = False
 
 import analyst_board
+import market_calendar as _mktcal
 try:
     import sector_map as _sector_map    # SEC SIC → sector, the floor under Yahoo (v4.76)
 except Exception:                       # pragma: no cover
@@ -1203,7 +1204,7 @@ def _now_et() -> datetime:
 
 def _maybe_auto_scan(get_symbols) -> None:
     now = _now_et()
-    if now.weekday() >= 5:  # Saturday/Sunday — markets closed
+    if not _mktcal.is_session(now):  # weekend or holiday — markets closed
         return
     for hour in _AUTO_SLOTS:
         slot = now.replace(hour=hour, minute=0, second=0, microsecond=0)
