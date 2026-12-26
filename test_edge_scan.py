@@ -132,6 +132,35 @@ class TestAnalyzeSymbol(unittest.TestCase):
         self.assertIn(d["row"]["premium_class"], ("EVENT", "MIXED", "PURE"))
         self.assertIsNotNone(d["erv"]["event_adj"])
 
+    def test_earnings_inside_means_inside_the_option_it_picked(self):
+        """v5.51. The flag used a fixed 30 days while the option picked can
+        run to 60, so a report in 40 days inside a 52-day option was called
+        clear and Worth Selling Today listed it."""
+        import setup_board as sb
+
+        class Long(FakeSchwab):
+            def get_option_chain(self, sym, expiration=None, strike_count=60, to_date=None):
+                return mk_chain(spot=100.0, expiries={14: .45, 30: .46, 52: .49})
+        for days, inside in ((25, True), (40, True), (52, True), (70, False)):
+            wire(self.tmp.name, sc=Long(), earn_next=(NOW + timedelta(days=days)).isoformat())
+            d = es.analyze_symbol("FAKE", record=False, now=NOW)
+            r = d["row"]
+            self.assertEqual(52, r["best_dte"])
+            self.assertEqual(inside, r["earnings_inside"], days)
+            self.assertEqual(inside, "earnings before expiration" in d["danger"]["reasons"], days)
+            self.assertEqual(inside, "earnings" in sb.gate(r)["codes"], days)
+            # the forecast still asks about its own 30 days
+            self.assertEqual(days <= 30, d["classification"]["earnings_inside"], days)
+
+    def test_a_report_after_a_short_option_is_not_inside_it(self):
+        class Short(FakeSchwab):
+            def get_option_chain(self, sym, expiration=None, strike_count=60, to_date=None):
+                return mk_chain(spot=100.0, expiries={14: .60, 30: .45, 45: .40})
+        wire(self.tmp.name, sc=Short(), earn_next=(NOW + timedelta(days=25)).isoformat())
+        r = es.analyze_symbol("FAKE", record=False, now=NOW)["row"]
+        self.assertEqual(14, r["best_dte"])
+        self.assertFalse(r["earnings_inside"])
+
     def test_insufficient_history_honest(self):
         sc = FakeSchwab()
         sc.get_price_history = lambda sym, days=260: dated(gbm_bars(60, seed=1))

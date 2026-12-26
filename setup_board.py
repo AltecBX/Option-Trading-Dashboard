@@ -55,6 +55,8 @@ few. It says so in the payload rather than implying it looked at everything.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 SETUP_BOARD_VERSION = "setup-board-1.1.0"
 
 # ── stage 1: the free screen ──────────────────────────────────────────────
@@ -203,6 +205,19 @@ def stage1(rows, horizon_days: float = 45.0, limit: int = STAGE1_LIMIT,
 # STAGE 2 — THE GATES, ON REAL CHAIN DATA
 # ══════════════════════════════════════════════════════════════════════════
 
+def _report_by_expiry(row: dict) -> bool:
+    """A report on or before the picked option's expiry, plus the buffer
+    (v5.51). False when either date is unknown or the report is past."""
+    try:
+        earn = date.fromisoformat(str(row["earnings_date"])[:10])
+        last = date.fromisoformat(str(row["best_expiry"])[:10])
+    except (KeyError, ValueError):
+        return False
+    if earn.isoformat() < str(row.get("as_of") or "")[:10]:
+        return False
+    return earn <= last + timedelta(days=EARNINGS_BUFFER_DAYS)
+
+
 def gate(row: dict, horizon_days: float | None = None,
          min_vrp_ratio: float = MIN_VRP_RATIO) -> dict:
     """Should this name be sold today at all?
@@ -219,7 +234,7 @@ def gate(row: dict, horizon_days: float | None = None,
         reasons.append("The bid/ask spread or open interest fails the "
                        "liquidity floor — the exit costs more than the edge.")
     dte = _num(row.get("best_dte")) if horizon_days is None else horizon_days
-    if row.get("earnings_inside"):
+    if row.get("earnings_inside") or _report_by_expiry(row):
         codes.append("earnings")
         reasons.append("Earnings falls inside the option's life. Holding to "
                        "expiry through a report underwrites the event rather "
@@ -242,7 +257,9 @@ def gate(row: dict, horizon_days: float | None = None,
                        f"actually realizes — under the {min_vrp_ratio:.2f}x "
                        f"floor. Fair pay is not a reason to take assignment "
                        f"risk.")
-    if str(row.get("danger") or "").upper() in ("HIGH", "EXTREME"):
+    # premium_edge.danger_model says JUICY, MIXED or DANGEROUS (v5.51: this
+    # looked for HIGH and EXTREME, which it never returns).
+    if str(row.get("danger") or "").upper() == "DANGEROUS":
         codes.append("danger")
         reasons.append(f"The danger model rates this {row.get('danger')}.")
     return {"ok": not reasons, "reasons": reasons, "codes": codes, "dte": dte}

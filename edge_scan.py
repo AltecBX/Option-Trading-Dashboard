@@ -307,8 +307,13 @@ def analyze_symbol(sym: str, intent: str = "premium_only", record: bool = False,
     feats = _bar_features(bars)
     structures = pe.select_structures(chain, now, intent, erv_pack, cfg, term=term)
     best = (structures or {}).get("best") or {}
+    # Inside the option actually picked, which can run to 60 days (v5.51).
+    # `earnings_within` stays 30 days: that is the forecast's own horizon.
+    expiry = (structures or {}).get("expiry")
+    earnings_inside = (bool(earn_next and today <= earn_next <= expiry)
+                       if expiry else earnings_within)
     danger_features = {
-        "earnings_inside": earnings_within,
+        "earnings_inside": earnings_inside,
         "rv5_over_rv20": feats.get("rv5_over_rv20"),
         "gap_freq_2pct": feats.get("gap_freq_2pct"),
         "term_shape": (term or {}).get("shape"),
@@ -350,7 +355,7 @@ def analyze_symbol(sym: str, intent: str = "premium_only", record: bool = False,
         "vrp_z": hist.get("z"), "vrp_percentile": hist.get("percentile"),
         "hist_n": hist.get("n", 0), "hist_status": hist.get("status"),
         "premium_class": cls["class"], "event_share": cls.get("event_share"),
-        "earnings_date": earn_next, "earnings_inside": earnings_within,
+        "earnings_date": earn_next, "earnings_inside": earnings_inside,
         "term_shape": (term or {}).get("shape"),
         "rr25_volpts": (sk or {}).get("rr25_volpts"),
         "best_kind": best.get("kind"), "best_expiry": (structures or {}).get("expiry"),
