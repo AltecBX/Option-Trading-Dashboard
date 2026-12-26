@@ -54,6 +54,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 
+import market_calendar as _mktcal
 import setup_engine as SE
 
 SETUP_SCAN_VERSION = "setup-scan-1.0.0"
@@ -303,13 +304,36 @@ def conditioning(closes, streak_block: dict | None,
 # WEEKLY RANGE LOCATION
 # ══════════════════════════════════════════════════════════════════════════
 
-def weekly_range(dates, highs, lows, closes, weeks: int = 52) -> dict:
+def _today_bar(sc, symbol: str, clock: datetime, spot: float):
+    """(high, low, price) of today's session so far, or None when the stock
+    has not traded today. The broker's daily bars leave today out until well
+    after the bell (v5.51). `spot` stands in when no quote comes back."""
+    try:
+        q = sc.get_quote(symbol) or {}
+    except Exception:  # noqa: BLE001
+        q = {}
+    if not q.get("trade_time_ms"):
+        return (spot, spot, spot) if spot else None
+    opn = _num(q.get("open"))
+    px = _num(q.get("regular_last")) or _num(q.get("last"))
+    if not opn or not px or datetime.fromtimestamp(
+            q["trade_time_ms"] / 1000.0, clock.tzinfo).date() != clock.date():
+        return None
+    return (max(opn, px, _num(q.get("high")) or px),
+            min(opn, px, _num(q.get("low")) or px), px)
+
+
+def weekly_range(dates, highs, lows, closes, weeks: int = 52,
+                 today: date | None = None) -> dict:
     """Where this week's move sits between the worst and best week this
     stock has managed, from the same daily bars everything else uses.
 
     Grouped Monday to Friday against each week's own opening baseline —
     the same shape the Weekly Option Selling panel uses, computed here so
     the recommendation does not depend on a separate scanner having run.
+
+    `today` says which week is this one: on a Monday before the open there
+    is no bar for it yet, and last week must not stand in for it (v5.51).
     """
     if not dates or len(dates) < 30:
         return {}
@@ -342,13 +366,15 @@ def weekly_range(dates, highs, lows, closes, weeks: int = 52) -> dict:
                      "lo_pct": (b["lo"] / base - 1.0) * 100.0})
     if len(rets) < 8:
         return {}
-    cur = rets[-1]
-    past = rets[:-1]
+    iso = today.isocalendar() if today else None
+    new_week = bool(iso) and today.weekday() < 5 and f"{iso[0]:04d}-W{iso[1]:02d}" > order[-1]
+    past = rets if new_week else rets[:-1]
     best = max(r["hi_pct"] for r in past)
     worst = min(r["lo_pct"] for r in past)
     span = best - worst
-    now_pct = (closes[-1] / (closes[buckets[order[-1]]["first"] - 1]
-                             if buckets[order[-1]]["first"] > 0 else closes[-1]) - 1.0) * 100.0
+    now_pct = 0.0 if new_week else (
+        closes[-1] / (closes[buckets[order[-1]]["first"] - 1]
+                      if buckets[order[-1]]["first"] > 0 else closes[-1]) - 1.0) * 100.0
     pos = None if span <= 0 else max(0.0, min(100.0, (now_pct - worst) / span * 100.0))
     return {"pos": round(pos, 1) if pos is not None else None,
             "weeks": len(past), "this_week_pct": round(now_pct, 2),
@@ -581,7 +607,8 @@ def analyze(symbol: str, now: date | None = None) -> dict:
                 "error": ("The broker is not connected, so there is no option "
                           "chain to build a recommendation from. Connect it "
                           "under Manage.")}
-    now = now or datetime.now().date()
+    clock = _edge._now_et()                                   # noqa: SLF001
+    now = now or clock.date()
     cfg = _edge._cfg()                                        # noqa: SLF001
     bars = sc.get_price_history(symbol, days=1400)
     if not bars:
@@ -752,9 +779,16 @@ def analyze(symbol: str, now: date | None = None) -> dict:
     rate = 0.04
 
     # ── the layers ───────────────────────────────────────────────────────
+    n_bars = len(Cc)
+    if (_mktcal.is_session(now) and D[-1] < now.isoformat() and now == clock.date()
+            and clock.time() >= _mktcal.SESSION_OPEN):
+        bar = _today_bar(sc, symbol, clock, spot)
+        if bar:
+            D.append(now.isoformat())
+            Hh.append(bar[0]); Ll.append(bar[1]); Cc.append(bar[2])
     streak_block = _streaks(Cc) if _streaks else {}
     swing_block = _swing_read(D, Hh, Ll, Cc)
-    range_block = weekly_range(D, Hh, Ll, Cc)
+    range_block = weekly_range(D, Hh, Ll, Cc, today=now)
     bias = SE.directional_bias(range_block, streak_block, swing_block)
 
     # ── the measurement ──────────────────────────────────────────────────
@@ -853,7 +887,7 @@ def analyze(symbol: str, now: date | None = None) -> dict:
         "iv": iv_block,
         "gex_source": gsource, "gex_fetched_at": fetched_at,
         "earnings_next": earn_next, "earnings_in_days": earn_days,
-        "bars": len(Cc),
+        "bars": n_bars,
         # When nothing is recommended, WHY nothing is the whole answer, and
         # each side already knows its own reason. Collapsing both into
         # "neither side produced a contract" throws away the only useful
