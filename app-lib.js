@@ -291,6 +291,15 @@ function etNextFridayISO(now) {
   }
 }
 
+// The weekly expiry `weeks` weeks after the week of a YYYY-MM-DD: the Friday,
+// or the Thursday before a holiday Friday (v5.51). Seven days after such a
+// Thursday is a Thursday with no options on it.
+function weeklyExpiryAfter(iso, weeks) {
+  const day = new Date(iso + "T00:00:00Z");
+  const f = new Date(day.getTime() + (5 - day.getUTCDay() + 7 * weeks) * 864e5);
+  return new Date(f.getTime() - (fridayIsHoliday(f) ? 864e5 : 0)).toISOString().slice(0, 10);
+}
+
 // Today, on New York's calendar — the other half of the day count, and the
 // same shape as etNextFridayISO so the two subtract cleanly.
 function etTodayISO(now) {
@@ -1412,6 +1421,7 @@ Object.assign(window, {
   etNextFridayISO,
   etTodayISO,
   daysUntil,
+  weeklyExpiryAfter,
   fridayIsHoliday,
   useState,
   useEffect,

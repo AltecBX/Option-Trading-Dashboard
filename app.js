@@ -1425,8 +1425,7 @@ function App() {
       // Stage 1 — candidates
       const exclude = filteredWatchlistSymbols.join(",");
       const candR = await apiFetch(`/api/uw/market_scan_candidates?limit=50&exclude=${encodeURIComponent(exclude)}`);
-      if (!candR.ok) throw new Error(`Candidates fetch failed: HTTP ${candR.status}`);
-      const candJ = await candR.json();
+      const candJ = await okJson(candR);
       const cands = candJ.candidates || [];
       if (!cands.length) {
         setMarketScanError("No market-wide flow alerts returned. Markets may be closed or quiet.");
@@ -1443,23 +1442,14 @@ function App() {
       for (let i = 0; i < cands.length; i++) {
         const c = cands[i];
         try {
-          const r = await apiFetch(`/api/uw/market_scan_score?symbol=${encodeURIComponent(c.symbol)}`);
-          if (r.ok) {
-            const j = await r.json();
-            rows.push({
-              ...c,
-              ...j
-            });
-          } else {
-            rows.push({
-              ...c,
-              error: `HTTP ${r.status}`
-            });
-          }
+          rows.push({
+            ...c,
+            ...(await okJson(await apiFetch(`/api/uw/market_scan_score?symbol=${encodeURIComponent(c.symbol)}`)))
+          });
         } catch (e) {
           rows.push({
             ...c,
-            error: String(e)
+            error: e.message
           });
         }
         setMarketScanProgress({
@@ -3681,8 +3671,7 @@ function App() {
     day: "numeric"
   });
   // For calendar/diagonal: a back month roughly 30 days after front
-  const _back = new Date(activeExpDate);
-  _back.setDate(_back.getDate() + 28);
+  const _back = new Date(weeklyExpiryAfter(expFront, 4) + "T16:00:00");
   const expBackLabel = _back.toLocaleDateString("en-US", {
     month: "short",
     day: "numeric"
@@ -7898,16 +7887,18 @@ function App() {
   }, "Error: ", marketScanError), marketScanRows.length === 0 && !marketScanRunning && !marketScanError && /*#__PURE__*/React.createElement("div", {
     className: "research-empty"
   }, "Click ", /*#__PURE__*/React.createElement("b", null, "Scan market"), " to find tickers off your watchlist with unusual options flow today."), marketScanRows.length > 0 && (() => {
-    // Filter out: errors, missing flow data, and "Noisy flow" verdicts
-    // (low-conviction flow that doesn't deserve attention).
-    const usable = marketScanRows.filter(r => !r.error && r.flow_score?.data_available && !/noisy/i.test(r.flow_score?.verdict || ""));
-    const hiddenCount = marketScanRows.filter(r => !r.error && r.flow_score?.data_available && /noisy/i.test(r.flow_score?.verdict || "")).length;
+    // Hide "Noisy flow" verdicts (low-conviction flow that doesn't
+    // deserve attention) and say how many. A ticker whose flow could
+    // not be read stays, its flow N/A (v5.51: it just went missing).
+    const flowOf = r => !r.error && r.flow_score?.data_available ? r.flow_score : null;
+    const usable = marketScanRows.filter(r => !/noisy/i.test(flowOf(r)?.verdict || ""));
+    const hiddenCount = marketScanRows.length - usable.length;
     // Derive direction from sub-scores: bullish if bullish dominates,
     // bearish if bearish dominates, neutral otherwise. Threshold of
     // 10 points avoids flipping on weak signals.
     const dirOf = r => {
-      const fs = r.flow_score;
-      if (!fs) return "neutral";
+      const fs = flowOf(r);
+      if (!fs) return null;
       const b = fs.bullish ?? 0;
       const x = fs.bearish ?? 0;
       if (b - x >= 10) return "bullish";
@@ -7934,8 +7925,8 @@ function App() {
           bv = b.symbol;
           break;
         case "flow_score":
-          av = a.flow_score?.overall;
-          bv = b.flow_score?.overall;
+          av = flowOf(a)?.overall;
+          bv = flowOf(b)?.overall;
           break;
         case "direction":
           // Order: bearish < neutral < bullish
@@ -8108,18 +8099,20 @@ function App() {
       k: "days_to_earnings",
       tip: "Days to next earnings. Red = within 7 days. Yellow = within 14 days."
     })), sortable.map(r => {
-      const overall = r.flow_score?.overall ?? null;
+      const flow = flowOf(r);
+      const noFlow = flow ? "" : r.error || r.flow_score?.reason || "The flow of this ticker could not be read.";
+      const overall = flow?.overall ?? null;
       const cls = overall == null ? "fair" : overall >= 70 ? "rich" : overall >= 60 ? "moderate" : overall <= 30 ? "thin" : overall <= 40 ? "bear-mod" : "fair";
       const isActive = r.symbol === ticker;
       const chgCls = r.change_pct == null ? "" : r.change_pct > 0 ? "up" : "down";
       const direction = dirOf(r);
       const dirCls = direction === "bullish" ? "dir-bull" : direction === "bearish" ? "dir-bear" : "dir-neutral";
-      const dirLabel = direction === "bullish" ? "BULL" : direction === "bearish" ? "BEAR" : "—";
+      const dirLabel = direction === "bullish" ? "BULL" : direction === "bearish" ? "BEAR" : flow ? "—" : "N/A";
       const netPrem = r.net_premium_today;
       const netCls = netPrem == null ? "" : netPrem > 0 ? "up" : netPrem < 0 ? "down" : "";
       const totalTip = r.total_premium != null && r.total_premium_today ? `Total: ${fmt$M(r.total_premium_today)} · Unusual flow: ${fmt$M(r.total_premium)} (${(r.total_premium / r.total_premium_today * 100).toFixed(0)}% of total)` : `Total premium today`;
       const volTip = r.call_volume_today != null || r.put_volume_today != null ? `Calls: ${fmtVol(r.call_volume_today)} · Puts: ${fmtVol(r.put_volume_today)}${r.put_call_ratio != null ? ` · P/C: ${r.put_call_ratio.toFixed(2)}` : ""}` : "Total options volume today";
-      const scoreTip = r.iv_rank != null ? `Score ${overall ?? "—"} · IV rank ${Number(r.iv_rank).toFixed(0)}%` : `Score ${overall ?? "—"}`;
+      const scoreTip = noFlow || (r.iv_rank != null ? `Score ${overall ?? "—"} · IV rank ${Number(r.iv_rank).toFixed(0)}%` : `Score ${overall ?? "—"}`);
       const netTip = r.call_premium_today != null && r.put_premium_today != null ? `Calls: ${fmt$M(r.call_premium_today)} · Puts: ${fmt$M(r.put_premium_today)} · Net: ${fmt$M(netPrem)}` : "Net premium = call − put";
       // Unusual concentration: how much of today's premium is
       // from UW's flagged unusual flow alerts. Higher = today's
@@ -8165,12 +8158,13 @@ function App() {
       }, r.symbol), /*#__PURE__*/React.createElement("span", {
         className: `richness-score ${cls}`,
         title: scoreTip
-      }, overall != null ? overall : "—"), /*#__PURE__*/React.createElement("span", {
+      }, overall != null ? overall : "N/A"), /*#__PURE__*/React.createElement("span", {
         className: `scan-dir-pill ${dirCls}`,
-        title: `Bullish ${r.flow_score?.bullish ?? 0} · Bearish ${r.flow_score?.bearish ?? 0}`
+        title: noFlow || `Bullish ${flow.bullish ?? 0} · Bearish ${flow.bearish ?? 0}`
       }, dirLabel), /*#__PURE__*/React.createElement("span", {
-        className: `richness-verdict ${r.flow_score?.verdict_class || ""}`
-      }, r.flow_score?.verdict || "—"), /*#__PURE__*/React.createElement("span", {
+        className: `richness-verdict ${flow?.verdict_class || ""}`,
+        title: noFlow || undefined
+      }, flow ? flow.verdict || "—" : !r.error && r.flow_score?.verdict || "Flow unavailable"), /*#__PURE__*/React.createElement("span", {
         className: "num-strong",
         title: totalTip
       }, fmt$M(r.total_premium_today)), /*#__PURE__*/React.createElement("span", {
@@ -10122,9 +10116,9 @@ function App() {
     // Build a candidate next expiration ~7 trading days out from the
     // active expiration. We don't have a chain for it, so we estimate
     // premiums via Black-Scholes using current ATM IV as proxy.
-    const nextExpDate = new Date(activeExpDate);
-    nextExpDate.setDate(nextExpDate.getDate() + 7);
-    const nextDte = Math.max(1, Math.round((nextExpDate - Date.now()) / 86400000));
+    const nextExp = weeklyExpiryAfter(expFront, 1);
+    const nextExpDate = new Date(nextExp + "T16:00:00");
+    const nextDte = Math.max(1, daysUntil(nextExp));
     const nextExpLabel = nextExpDate.toLocaleDateString("en-US", {
       weekday: "short",
       month: "short",

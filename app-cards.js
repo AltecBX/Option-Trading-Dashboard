@@ -9166,9 +9166,7 @@ function BrokerImportCard({
     setLoadingAccounts(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/broker/accounts");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      const j = await okJson(await apiFetch("/api/broker/accounts"));
       setAccountsState(j);
       // Auto-select the first account when only one exists.
       if (j.accounts && j.accounts.length === 1) {
@@ -9180,20 +9178,21 @@ function BrokerImportCard({
       setLoadingAccounts(false);
     }
   };
+  const still = useStillOn(selectedHash);
   const fetchPositions = async hash => {
     if (!apiFetch || !hash) return;
     setLoadingPositions(true);
     setError(null);
     try {
-      const r = await apiFetch(`/api/broker/positions?account_hash=${encodeURIComponent(hash)}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      const j = await okJson(await apiFetch(`/api/broker/positions?account_hash=${encodeURIComponent(hash)}`));
+      if (!still()) return;
+      if (j.configured === false) throw new Error(j.reason || "Schwab is not signed in");
       setBrokerPositions(Array.isArray(j.positions) ? j.positions : []);
       setLastFetched(new Date());
     } catch (e) {
-      setError(String(e.message || e));
+      if (still()) setError(String(e.message || e));
     } finally {
-      setLoadingPositions(false);
+      if (still()) setLoadingPositions(false);
     }
   };
   useEffect(() => {
@@ -9201,6 +9200,8 @@ function BrokerImportCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
+    setBrokerPositions([]);
+    setLastFetched(null); // the last account's, if any
     if (selectedHash) fetchPositions(selectedHash);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedHash]);
@@ -9289,13 +9290,26 @@ function BrokerImportCard({
     title: collapsed ? "Expand the broker import panel." : "Collapse the panel."
   }, collapsed ? "Details" : "Hide"))), !collapsed && /*#__PURE__*/React.createElement("div", {
     className: "bi-body"
-  }, accountsState === null && /*#__PURE__*/React.createElement("div", {
+  }, accountsState === null && !error && /*#__PURE__*/React.createElement("div", {
     className: "muted",
     style: {
       fontSize: 12,
       padding: "8px 0"
     }
-  }, loadingAccounts ? "Loading accounts…" : "Initializing…"), accountsState && !configured && /*#__PURE__*/React.createElement("div", {
+  }, "Loading accounts\u2026"), accountsState === null && error && /*#__PURE__*/React.createElement("div", {
+    className: "bi-help"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "bi-error",
+    role: "alert"
+  }, error), /*#__PURE__*/React.createElement("button", {
+    className: "bi-refresh-btn",
+    style: {
+      marginTop: 8
+    },
+    disabled: loadingAccounts,
+    onClick: fetchAccounts,
+    title: "Ask Schwab for the account list again."
+  }, "Refresh")), accountsState && !configured && /*#__PURE__*/React.createElement("div", {
     className: "bi-help"
   }, "Schwab is not configured. Run ", /*#__PURE__*/React.createElement("code", null, "jerry auth"), " from terminal to authenticate, then click Refresh below.", /*#__PURE__*/React.createElement("button", {
     className: "bi-refresh-btn",
@@ -9377,7 +9391,7 @@ function BrokerImportCard({
       className: "bi-sym"
     }, bp.ticker), /*#__PURE__*/React.createElement("span", null, bp.type), /*#__PURE__*/React.createElement("span", null, bp.strike != null ? "$" + bp.strike.toFixed(2) : "—"), /*#__PURE__*/React.createElement("span", null, bp.expiration || "—"), /*#__PURE__*/React.createElement("span", {
       className: bp.qty < 0 ? "down" : "up"
-    }, bp.qty), /*#__PURE__*/React.createElement("span", null, "$", (bp.entryPrice || 0).toFixed(2)), /*#__PURE__*/React.createElement("span", null, tracked ? /*#__PURE__*/React.createElement("span", {
+    }, bp.qty), /*#__PURE__*/React.createElement("span", null, bp.entryPrice != null ? "$" + bp.entryPrice.toFixed(2) : "—"), /*#__PURE__*/React.createElement("span", null, tracked ? /*#__PURE__*/React.createElement("span", {
       className: "bi-status-tracked"
     }, "tracked") : /*#__PURE__*/React.createElement("button", {
       className: "bi-add-btn",
@@ -10501,11 +10515,6 @@ function RollManagerCard({
   })));
   // "+$12", "−$12"
   const money = v => `${v < 0 ? "−" : "+"}$${Math.abs(v).toFixed(0)}`;
-  const addDays = (iso, n) => {
-    const d = new Date(iso + "T12:00:00");
-    d.setDate(d.getDate() + n);
-    return d.toISOString().slice(0, 10);
-  };
 
   // Fetch current quote for each short call + roll candidates.
   useEffect(() => {
@@ -10529,9 +10538,9 @@ function RollManagerCard({
         // Current short call value
         await quote(sc.expiration, sc.strike);
         // Same strike +1wk, $5 higher +1wk, $10 higher +1wk
-        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) await quote(addDays(sc.expiration, 7), sk);
+        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) await quote(weeklyExpiryAfter(sc.expiration, 1), sk);
         // v1.16: 4-week roll-out at same strike for the P/L modeling card.
-        await quote(addDays(sc.expiration, 28), sc.strike);
+        await quote(weeklyExpiryAfter(sc.expiration, 4), sc.strike);
       }
       if (!cancelled) {
         setQuotes(next);
@@ -10597,18 +10606,11 @@ function RollManagerCard({
     const currentPL = currentMid != null && entryCredit != null ? (entryCredit - currentMid) * sc.shares : null;
     const intrinsic = live > sc.strike ? Math.max(0, live - sc.strike) : 0;
     const extrinsic = currentMid != null ? Math.max(0, currentMid - intrinsic) : null;
-    const dte = (() => {
-      try {
-        const d = new Date(sc.expiration + "T16:00:00");
-        return Math.max(0, Math.ceil((d - new Date()) / 86400000));
-      } catch {
-        return null;
-      }
-    })();
+    const dte = Math.max(0, daysUntil(sc.expiration));
     const itm = live > sc.strike;
 
     // Roll choices
-    const nextWeek = addDays(sc.expiration, 7);
+    const nextWeek = weeklyExpiryAfter(sc.expiration, 1);
     const nextWeekLabel = (() => {
       try {
         const d = new Date(nextWeek + "T12:00:00");
@@ -10720,7 +10722,7 @@ function RollManagerCard({
         fontSize: 11
       }
     }, "\u2014"))), (() => {
-      const fourWeek = addDays(sc.expiration, 28);
+      const fourWeek = weeklyExpiryAfter(sc.expiration, 4);
       const fourWeekLabel = (() => {
         try {
           const d = new Date(fourWeek + "T12:00:00");
@@ -10840,7 +10842,20 @@ function FlowScoreCard({
   const [showFlow, setShowFlow] = useState(false);
   const [flowTrades, setFlowTrades] = useState(null);
   const [flowTradesLoading, setFlowTradesLoading] = useState(false);
+  const [flowTradesError, setFlowTradesError] = useState(null);
   const still = useStillOn(ticker);
+  const loadFlowTrades = async () => {
+    setFlowTradesLoading(true);
+    setFlowTradesError(null);
+    try {
+      const j = await okJson(await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`));
+      if (still()) setFlowTrades(j.data || []);
+    } catch (e) {
+      if (still()) setFlowTradesError(e.message); // not an empty list (v5.51)
+    } finally {
+      if (still()) setFlowTradesLoading(false);
+    }
+  };
 
   // Market-hours check — same logic the rest of the app uses informally.
   // 9:30am-4:00pm ET, Mon-Fri.
@@ -10877,9 +10892,7 @@ function FlowScoreCard({
       try {
         setLoading(true);
         const url = `/api/uw/flow_score?symbol=${encodeURIComponent(ticker)}` + (scorePriceRef.current ? `&price=${scorePriceRef.current}` : "");
-        const r = await apiFetch(url);
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const j = await r.json();
+        const j = await okJson(await apiFetch(url));
         if (cancelled) return;
         if (j.error) {
           setError(j.error);
@@ -10888,7 +10901,7 @@ function FlowScoreCard({
           setError(null);
         }
       } catch (e) {
-        if (!cancelled) setError(String(e));
+        if (!cancelled) setError(e.message);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -10910,6 +10923,7 @@ function FlowScoreCard({
     setScore(null);
     setFlowTrades(null);
     setFlowTradesLoading(false);
+    setFlowTradesError(null);
     setShowFlow(false);
     setError(null);
   }, [ticker]);
@@ -10942,7 +10956,22 @@ function FlowScoreCard({
       kind: "loading"
     }, "Loading flow data\u2026"));
   }
+  if (!score && error) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "card flow-score-card"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "card-head"
+    }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+      className: "kicker"
+    }, "Unusual Whales \xB7 real-time options flow"), /*#__PURE__*/React.createElement("div", {
+      className: "card-title"
+    }, "Flow Score \xB7 ", ticker))), /*#__PURE__*/React.createElement(CardNote, {
+      kind: "error"
+    }, "The flow of ", ticker, " did not load: ", error));
+  }
   if (!score) return null;
+  // Before the open, "today's" flow is the last session's: name the day.
+  const flowDay = score.session && score.session !== etTodayISO() ? `on ${fmtUSDate(score.session)}` : "today";
   if (!score.data_available) {
     return /*#__PURE__*/React.createElement("div", {
       className: "card flow-score-card"
@@ -10997,8 +11026,10 @@ function FlowScoreCard({
     className: "card-title"
   }, "Flow Score \xB7 ", ticker)), /*#__PURE__*/React.createElement("div", {
     className: "kicker",
-    title: `${score.stats.alert_count} unusual flow alerts in today's session`
-  }, score.stats.alert_count, " alerts today")), /*#__PURE__*/React.createElement("div", {
+    title: `${score.stats.alert_count} unusual flow alerts in the session shown`
+  }, score.stats.alert_count, " alerts ", flowDay)), error && /*#__PURE__*/React.createElement(CardNote, {
+    kind: "error"
+  }, "The last refresh failed, so this is an earlier read: ", error), /*#__PURE__*/React.createElement("div", {
     className: `flow-verdict ${score.verdict_class}`
   }, /*#__PURE__*/React.createElement("div", {
     className: "flow-verdict-label",
@@ -11020,14 +11051,14 @@ function FlowScoreCard({
     className: "flow-overall-stats"
   }, /*#__PURE__*/React.createElement("div", {
     className: "flow-stat-row",
-    title: "Total call premium traded today across all unusual flow alerts"
+    title: `Total call premium traded ${flowDay} across all unusual flow alerts`
   }, /*#__PURE__*/React.createElement("span", {
     className: "flow-stat-lbl"
   }, "Call premium"), /*#__PURE__*/React.createElement("span", {
     className: "flow-stat-val up"
   }, fmt$M(score.stats.total_call_premium))), /*#__PURE__*/React.createElement("div", {
     className: "flow-stat-row",
-    title: "Total put premium traded today across all unusual flow alerts"
+    title: `Total put premium traded ${flowDay} across all unusual flow alerts`
   }, /*#__PURE__*/React.createElement("span", {
     className: "flow-stat-lbl"
   }, "Put premium"), /*#__PURE__*/React.createElement("span", {
@@ -11072,24 +11103,11 @@ function FlowScoreCard({
     className: "flow-trades-section"
   }, /*#__PURE__*/React.createElement("button", {
     className: "flow-trades-toggle",
-    onClick: async () => {
-      const next = !showFlow;
-      setShowFlow(next);
-      if (next && !flowTrades) {
-        try {
-          setFlowTradesLoading(true);
-          const r = await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`);
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const j = await r.json();
-          if (still()) setFlowTrades(j.data || []);
-        } catch (_) {
-          if (still()) setFlowTrades([]);
-        } finally {
-          if (still()) setFlowTradesLoading(false);
-        }
-      }
+    onClick: () => {
+      if (!showFlow && !flowTrades) loadFlowTrades();
+      setShowFlow(!showFlow);
     },
-    title: "Show or hide the trade-by-trade flow list. Each row is one unusual options trade detected by Unusual Whales today."
+    title: "Show or hide the trade-by-trade flow list. Each row is one unusual options trade detected by Unusual Whales in the session shown."
   }, showFlow ? "▾" : "▸", " ", showFlow ? "Hide" : "Show", " flow trades (", score.stats.alert_count, ")"), showFlow && /*#__PURE__*/React.createElement("div", {
     className: "flow-trades-list"
   }, flowTradesLoading && (!flowTrades || flowTrades.length === 0) && /*#__PURE__*/React.createElement("div", {
@@ -11102,9 +11120,12 @@ function FlowScoreCard({
     style: {
       padding: "10px 0"
     }
-  }, "No trades returned."), flowTrades && flowTrades.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, "No unusual trades ", flowDay, "."), flowTradesError && !flowTradesLoading && /*#__PURE__*/React.createElement(CardNote, {
+    kind: "error",
+    onRetry: loadFlowTrades
+  }, "The trades did not load: ", flowTradesError), flowTrades && flowTrades.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "flow-trades-head",
-    title: "Each row is one unusual options trade today. Sort is most-recent-first (UW default)."
+    title: `Each row is one unusual options trade ${flowDay}. Sort is most-recent-first (UW default).`
   }, /*#__PURE__*/React.createElement("span", {
     title: "Time of execution"
   }, "Time"), /*#__PURE__*/React.createElement("span", {
