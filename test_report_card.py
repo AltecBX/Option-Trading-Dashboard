@@ -60,6 +60,28 @@ class Recording(Harness):
         picks = RC.load(self.dir)
         self.assertEqual(["2026-09-01", "2026-09-02"], [p["date"] for p in picks])
 
+    def test_a_damaged_file_is_not_an_empty_one(self):
+        # Read as empty, the next pick was saved over all the others (v5.51).
+        for strike in (300.0, 301.0, 302.0):
+            RC.record(self.dir, [put_spread(short=strike)], PICK_DAY)
+        f = RC._path(self.dir)  # noqa: SLF001
+        f.write_text(f.read_text()[:-20])
+        self.assertEqual(3, len(RC.load(self.dir)), "the second copy has them")
+        self.assertEqual(1, RC.record(self.dir, [put_spread(short=303.0)], PICK_DAY))
+        self.assertEqual(4, len(RC.load(self.dir)))
+
+    def test_with_no_readable_copy_nothing_is_written_and_the_card_says_so(self):
+        RC.record(self.dir, [put_spread()], PICK_DAY)
+        d = RC._path(self.dir).parent  # noqa: SLF001
+        for f in d.glob("*.json"):
+            f.write_text("[{")
+        with self.assertRaises(Exception):
+            RC.record(self.dir, [put_spread(short=300.0)], PICK_DAY)
+        out = RC.report(self.dir, self.history, date(2026, 9, 30))
+        self.assertIn("could not be read", out["text"])
+        self.assertTrue(out["error"])
+        self.assertEqual({"[{"}, {f.read_text() for f in d.glob("*.json")})
+
     def test_a_row_without_legs_or_credit_is_not_a_pick(self):
         bad = [dict(put_spread(), legs=[]), dict(put_spread(), credit=None), dict(put_spread(), expiration=None)]
         self.assertEqual(0, RC.record(self.dir, bad, PICK_DAY))
