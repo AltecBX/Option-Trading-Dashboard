@@ -4225,7 +4225,7 @@ def build_payload(
             calls=calls,
             puts=puts,
             earnings_dates=list((earnings_history or {}).get("past") or []) + [earnings_date],
-            today=(datetime.now(_ET).date() if _ET is not None else date.today()),
+            today=datetime.now(_ET),       # with the time: a premium, and a week, end at the bell (v5.51)
             data_dir=_STABLE_DIR,
             hv=hv_current,
             # The page's chain may be another week's (a later expiry picked,

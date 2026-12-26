@@ -18,6 +18,20 @@ class Days(unittest.TestCase):
         self.assertEqual(date(2026, 10, 5), wts.decision_day(date(2026, 10, 4)))   # Sunday
         self.assertEqual(date(2026, 10, 7), wts.decision_day(date(2026, 10, 7)))   # Wednesday
 
+    def test_a_week_that_has_expired_gives_way_to_the_next(self):
+        """v5.51: on Friday evening the card still said to sell the option
+        that had expired that afternoon."""
+        for at, day in ((datetime(2026, 10, 9, 15, 59), date(2026, 10, 9)),       # Friday, still trading
+                        (datetime(2026, 10, 9, 16, 0), date(2026, 10, 12)),       # the bell
+                        (datetime(2026, 10, 9, 20, 0), date(2026, 10, 12)),
+                        (datetime(2026, 10, 8, 20, 0), date(2026, 10, 8)),        # Thursday: Friday is left
+                        (datetime(2026, 12, 24, 12, 59), date(2026, 12, 24)),     # Christmas Eve ends at one
+                        (datetime(2026, 12, 24, 13, 0), date(2026, 12, 28)),
+                        (date(2026, 12, 25), date(2026, 12, 28)),                 # Christmas Day, a Friday
+                        (datetime(2026, 12, 25, 11, 0), date(2026, 12, 28)),
+                        (datetime(2027, 1, 1, 11, 0), date(2027, 1, 4))):
+            self.assertEqual(day, wts.decision_day(at), at)
+
     def test_the_expiry_is_this_weeks_last_session(self):
         self.assertEqual(date(2026, 10, 9), wts.week_expiry(date(2026, 10, 6)))
         self.assertEqual(date(2026, 10, 9), wts.week_expiry(date(2026, 10, 9)), "Friday is its own week")
@@ -175,6 +189,15 @@ class TheCreditIsTheChains(unittest.TestCase):
             c = self.card(at.date())
             self.assertEqual("chain", c["iv_source"])
             self.assertAlmostEqual(self.worth(c["now"]["strike"], at), c["now"]["credit"], delta=0.01)
+
+    def test_after_fridays_bell_it_is_next_weeks_plan(self):
+        at = datetime.combine(self.fri, time(17, 0))
+        asked = []
+        c = self.card(at, chain_fn=lambda exp: asked.append(exp) or (self.chain, self.chain))
+        nxt = self.mon + timedelta(days=7)
+        self.assertEqual((nxt.isoformat(), (nxt + timedelta(days=4)).isoformat(), True, 5),
+                         (c["decision_day"], c["expiry"], c["weekend"], c["sessions_now"]))
+        self.assertEqual([nxt + timedelta(days=4)], asked, "priced on next week's chain")
 
     def test_with_the_time_of_day(self):
         at = datetime.combine(self.mon + timedelta(days=3), time(14, 0))

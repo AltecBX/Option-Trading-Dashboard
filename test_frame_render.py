@@ -3224,6 +3224,13 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             self.assertNotIn("bid/mid", text.lower())
             self.assertEqual([], geo["sell"]["clipped"])
 
+    def test_a_holiday_week_does_not_call_thursday_friday(self):
+        # v5.51: December 31, 2026 is a Thursday, and that week's options end on it.
+        pay = sell_payload()
+        pay["expiration"], pay["expirations"] = "2026-12-31", ["2026-12-31"]
+        geo, _ = self._sell_probe(payload=pay)
+        self.assertIn("EXP THU 12/31", geo["sell"]["text"].upper())
+
     def test_a_payload_with_no_plan_still_draws_the_panel(self):
         # An old cached payload, or a symbol the engine cannot measure. The
         # panel falls back to range location and says so rather than vanishing.

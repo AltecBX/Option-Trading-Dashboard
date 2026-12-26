@@ -16780,7 +16780,7 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
         </div>
         {dte != null && expiration && (
           <span className="wos-dte" title={`Selected weekly expiration ${expiration} — ${dte} days away${plan ? `, ${plan.sessions} trading session${plan.sessions === 1 ? "" : "s"} of risk` : ""}.`}>
-            EXP FRI {expiration.slice(5).replace("-", "/")} · <b>{dte}d</b>
+            EXP {new Date(expiration + "T12:00:00").toLocaleDateString("en-US", { weekday: "short" }).toUpperCase()} {expiration.slice(5).replace("-", "/")} · <b>{dte}d</b>
           </span>
         )}
         {plan && plan.earnings && plan.earnings.inside && (

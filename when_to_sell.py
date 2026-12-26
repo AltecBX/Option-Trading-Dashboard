@@ -14,8 +14,9 @@ the earnings dates) plus two things kept on disk:
                                    so "theta won two weeks running" can be
                                    told (`decide`'s theta_history).
 
-On a weekend the card shows the coming week as seen on Monday morning: the
-trigger is set from Friday's close, and the Monday rule applies. Never
+Once the week's option has expired (Friday's close, and the weekend) the card
+shows the coming week as seen on Monday morning: the trigger is set from
+Friday's close, and the Monday rule applies. Never
 raises: a failure returns {"ok": False, "reason": ...}.
 """
 
@@ -28,6 +29,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
+import market_calendar
 import trigger_sell as ts
 
 TABLE_PATH = Path(__file__).resolve().parent / "data" / "conditional_triggers.json"
@@ -67,10 +69,14 @@ def table_symbols(table: Any = "default") -> list:
     return []
 
 
-def decision_day(today: date) -> date:
-    """The day the card decides for: today on a weekday, the coming Monday
-    on a weekend."""
-    return today + timedelta(days=(7 - today.weekday()) % 7) if today.weekday() >= 5 else today
+def decision_day(now: date) -> date:
+    """The day the card decides for: today while this week's option still
+    trades, the coming Monday once it has expired (v5.51: from that day's
+    closing bell, not from Saturday). A plain date means before the close."""
+    day = now.date() if isinstance(now, datetime) else now
+    exp = week_expiry(day)
+    over = day > exp or (isinstance(now, datetime) and not market_calendar.sessions_left(now, exp))
+    return day + timedelta(days=7 - day.weekday()) if over else day
 
 
 def week_expiry(day: date) -> date:
@@ -265,9 +271,8 @@ def build(ticker: str, *, spot: Any, bars: Sequence[dict], calls: Sequence[dict]
     try:
         tk = str(ticker or "").upper()
         now = today if isinstance(today, datetime) else None
-        today = now.date() if now else today
         day = decision_day(today)
-        weekend = day != today
+        weekend = day != (now.date() if now else today)
         px = float(spot) if spot else None
         exp = week_expiry(day)
         if chain_expiry and str(chain_expiry)[:10] != exp.isoformat():
