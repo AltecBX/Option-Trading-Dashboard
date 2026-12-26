@@ -176,6 +176,12 @@ class Insiders(unittest.TestCase):
         self.assertEqual("selling", ins["state"])
         self.assertIn("1 of 2 pre-planned", ins["text"])
 
+    def test_an_amended_form_is_not_a_second_sale(self):
+        row = {"amount": -1000, "formtype": "4", "owner_name": "A", "price": "100", "ticker": "SPY",
+               "transaction_code": "S", "transaction_date": "2026-09-01", "filing_date": "2026-09-02"}
+        uw = FakeUW(insider_transactions=[row, dict(row, formtype="4/A", filing_date="2026-09-04")])
+        self.assertEqual(100_000, MM.build(uw, "SPY", spot=568, today=TODAY)["insiders"]["sell_value"])
+
     def test_nothing_is_quiet_not_missing(self):
         m = MM.build(FakeUW(insider_transactions=[]), "SPY", spot=568, today=TODAY)
         self.assertEqual("quiet", m["insiders"]["state"])

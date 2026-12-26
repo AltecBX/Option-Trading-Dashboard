@@ -77,10 +77,36 @@ def _day(d: Optional[date]) -> str:
     return f"{d.strftime('%b')} {d.day}" if d else ""
 
 
+def without_corrected(rows) -> list:
+    """Form 4 rows less the ones a later Form 4/A corrected (v5.51).
+
+    An amendment gives the corrected line again in full, next to the original
+    in this feed, so one purchase was added up twice. It takes the place of
+    one line by the same person, stock, day and code that has the same shares
+    or the same price; a line that matches nothing was added, and stays."""
+    def is_fix(r):
+        return str(r.get("formtype") or "").upper().endswith("/A")
+
+    def who(r):
+        return tuple(str(r.get(k) or "").upper() for k in
+                     ("ticker", "owner_name", "transaction_date", "transaction_code"))
+    out: list = []
+    for r in sorted(_rows(rows), key=lambda r: (str(r.get("filing_date") or ""), is_fix(r))):
+        if is_fix(r):
+            # Two lines of one amendment never correct each other.
+            same = [0 if who(o) != who(r) or (is_fix(o) and o.get("filing_date") == r.get("filing_date")) else
+                    (_num(o.get("amount")) == _num(r.get("amount"))) + (_num(o.get("price")) == _num(r.get("price")))
+                    for o in out]
+            if any(same):
+                out.pop(same.index(max(same)))
+        out.append(r)
+    return out
+
+
 def insiders(rows, today: date, watch: set) -> list:
     since = today - timedelta(days=INSIDER_DAYS)
     by: dict[str, dict] = {}
-    for r in _rows(rows):
+    for r in without_corrected(rows):
         if str(r.get("transaction_code") or "").upper() != "P":
             continue
         if not str(r.get("formtype") or "4").startswith("4"):

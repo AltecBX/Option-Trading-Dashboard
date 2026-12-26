@@ -29,6 +29,8 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Optional
 
+from smart_buyers import without_corrected
+
 INSIDER_DAYS = 90
 CONGRESS_DAYS = 180
 DARK_LEVELS = 3
@@ -274,7 +276,7 @@ def insiders_section(rows, today: date) -> Optional[dict]:
         return None
     since = today - timedelta(days=INSIDER_DAYS)
     buys, sells = [], []
-    for r in _rows(rows):
+    for r in without_corrected(rows):
         code = str(r.get("transaction_code") or "").upper()
         if str(r.get("formtype") or "").startswith("144"):
             continue                           # a notice of intent, not a trade
