@@ -48,7 +48,7 @@ let _TICKER_LAST_NONCE = null;
 // just asked for fewer.
 const THROTTLE_MSG =
   "Your broker is asking us to slow down — this happens when symbols are "
-  + "switched quickly, and it clears by itself. Trying again";
+  + "switched quickly, and it clears by itself. The app is already trying again.";
 const THROTTLE_GAVE_UP =
   "Your broker is still asking us to slow down. Give it a minute, then press "
   + "Retry. Nothing is wrong with this symbol.";
@@ -4034,6 +4034,13 @@ function App() {
             is missing. The others do not need it and draw anyway (v5.51:
             one stock that failed to load hid the scanners, the calendars,
             the hedge funds and the watchlist manager too). */}
+        <TabPanel tab="manage" active={activeTab}>
+          {/* Above the stock's own panels (v5.51): a sign-in that ran out is
+              one reason a stock does not load, and this is the way back in. */}
+          <CardErrorBoundary label="Schwab connection">
+            <SchwabReconnect apiFetch={apiFetch} placement="panel" />
+          </CardErrorBoundary>
+        </TabPanel>
         {dataPending && STOCK_TABS.has(activeTab) && (
           <div className={`card sym-pending${loadError ? " sym-pending-failed" : ""}`}
                aria-busy={loadError ? undefined : "true"}
@@ -5303,9 +5310,6 @@ function App() {
             against the current chain (or BS estimate when chain misses).
             Manual entry only; broker import is a future ship. */}
         <TabPanel tab="manage" active={activeTab}>
-        <CardErrorBoundary label="Schwab connection">
-          <SchwabReconnect apiFetch={apiFetch} placement="panel" />
-        </CardErrorBoundary>
         <div id="jump-positions" className="jump-anchor" aria-hidden="true"></div>
         <CardErrorBoundary label="My positions">
         <PositionsCard

@@ -51,7 +51,7 @@ let _TICKER_LAST_NONCE = null;
 // the broker throttles the connection, not one request, so three cards each
 // running their own backoff is three waves of retries at something that
 // just asked for fewer.
-const THROTTLE_MSG = "Your broker is asking us to slow down — this happens when symbols are " + "switched quickly, and it clears by itself. Trying again";
+const THROTTLE_MSG = "Your broker is asking us to slow down — this happens when symbols are " + "switched quickly, and it clears by itself. The app is already trying again.";
 const THROTTLE_GAVE_UP = "Your broker is still asking us to slow down. Give it a minute, then press " + "Retry. Nothing is wrong with this symbol.";
 // The sidebar is a narrow column, not a place for a paragraph.
 const THROTTLE_SHORT = "Broker rate limit — retrying";
@@ -4969,7 +4969,15 @@ function App() {
   }, /*#__PURE__*/React.createElement(HighLowCard, {
     apiFetch: apiFetch,
     onSwitchTicker: switchTicker
-  }))) : /*#__PURE__*/React.createElement(React.Fragment, null, marketBand)), dataPending && STOCK_TABS.has(activeTab) && /*#__PURE__*/React.createElement("div", {
+  }))) : /*#__PURE__*/React.createElement(React.Fragment, null, marketBand)), /*#__PURE__*/React.createElement(TabPanel, {
+    tab: "manage",
+    active: activeTab
+  }, /*#__PURE__*/React.createElement(CardErrorBoundary, {
+    label: "Schwab connection"
+  }, /*#__PURE__*/React.createElement(SchwabReconnect, {
+    apiFetch: apiFetch,
+    placement: "panel"
+  }))), dataPending && STOCK_TABS.has(activeTab) && /*#__PURE__*/React.createElement("div", {
     className: `card sym-pending${loadError ? " sym-pending-failed" : ""}`,
     "aria-busy": loadError ? undefined : "true",
     title: loadError ? `The fetch for ${ticker} failed, so there is nothing to draw. The panels below need this symbol's own history, quote and chain.` : `Waiting for ${ticker}. Nothing is drawn from another symbol's numbers while this loads.`
@@ -5708,14 +5716,26 @@ function App() {
     className: "seg ma-toggles"
   }, /*#__PURE__*/React.createElement("button", {
     className: showEMA21 ? "active ema21" : "ema21",
+    style: showEMA21 ? {
+      color: MA_COLORS.ema21,
+      borderColor: MA_COLORS.ema21
+    } : undefined,
     onClick: () => setShowEMA21(v => !v),
     title: "Toggle EMA21 (TradingView ta.ema, length 21)"
   }, "EMA21"), /*#__PURE__*/React.createElement("button", {
     className: showMA50 ? "active ma50" : "ma50",
+    style: showMA50 ? {
+      color: MA_COLORS.ma50,
+      borderColor: MA_COLORS.ma50
+    } : undefined,
     onClick: () => setShowMA50(v => !v),
     title: "Toggle 50-day moving average"
   }, "MA50"), /*#__PURE__*/React.createElement("button", {
     className: showMA200 ? "active ma200" : "ma200",
+    style: showMA200 ? {
+      color: MA_COLORS.ma200,
+      borderColor: MA_COLORS.ma200
+    } : undefined,
     onClick: () => setShowMA200(v => !v),
     title: "Toggle 200-day moving average"
   }, "MA200"), /*#__PURE__*/React.createElement("button", {
@@ -5968,7 +5988,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("span", {
     className: "swatch",
     style: {
-      background: "rgb(80, 160, 255)",
+      background: MA_COLORS.ema21,
       height: 2
     }
   }), "EMA 21"), showMA50 && /*#__PURE__*/React.createElement("span", {
@@ -5976,7 +5996,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("span", {
     className: "swatch",
     style: {
-      background: chartColors.warn,
+      background: MA_COLORS.ma50,
       height: 2
     }
   }), "MA 50"), showMA200 && /*#__PURE__*/React.createElement("span", {
@@ -5984,7 +6004,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("span", {
     className: "swatch",
     style: {
-      background: chartColors.accent,
+      background: MA_COLORS.ma200,
       height: 2
     }
   }), "MA 200"), showProbCone && /*#__PURE__*/React.createElement("span", {
@@ -6574,12 +6594,7 @@ function App() {
   })))), /*#__PURE__*/React.createElement(TabPanel, {
     tab: "manage",
     active: activeTab
-  }, /*#__PURE__*/React.createElement(CardErrorBoundary, {
-    label: "Schwab connection"
-  }, /*#__PURE__*/React.createElement(SchwabReconnect, {
-    apiFetch: apiFetch,
-    placement: "panel"
-  })), /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement("div", {
     id: "jump-positions",
     className: "jump-anchor",
     "aria-hidden": "true"

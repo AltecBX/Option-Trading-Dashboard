@@ -5963,8 +5963,8 @@ function WatchlistTableCard({
     }, r.company || "—"), /*#__PURE__*/React.createElement("span", {
       className: "wl-card-px"
     }, fmtUsd(liveLast(r), 2)), /*#__PURE__*/React.createElement("span", {
-      className: `wl-card-chg ${(r.change || 0) >= 0 ? "up" : "down"}`
-    }, r.change == null ? "—" : `${r.change >= 0 ? "+" : ""}${Number(r.change).toFixed(2)}%`)), /*#__PURE__*/React.createElement("div", {
+      className: `wl-card-chg ${(chgVal(r) || 0) >= 0 ? "up" : "down"}`
+    }, chgVal(r) == null ? "—" : `${chgVal(r) >= 0 ? "+" : ""}${Number(chgVal(r)).toFixed(2)}%`)), /*#__PURE__*/React.createElement("div", {
       className: "wl-card-meta"
     }, /*#__PURE__*/React.createElement("span", {
       title: COL_TIPS.edge
@@ -15825,6 +15825,7 @@ function ExtremeRail({
   // a loading rail empty would collapse it on every page load and snap the
   // frame open again a second later.
   const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
   const vpRef = useRef(null);
 
   // Data source. Scan kinds: candidate set from the shared watchlist board,
@@ -15842,14 +15843,15 @@ function ExtremeRail({
             if (d) setLoaded(true);
           }
         } else {
-          const r = await apiFetch(cfg.source);
-          const d = await r.json();
+          const d = await okJson(await apiFetch(cfg.source));
           if (!stop) {
             setSrvRows(d && d.rows || []);
             if (d && Array.isArray(d.rows)) setLoaded(true);
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        if (!stop) setFailed(true);
+      } // the rows already here stay
       if (!stop) t = setTimeout(load, isScan ? 60000 : 30000);
     };
     load();
@@ -15986,6 +15988,7 @@ function ExtremeRail({
     return () => document.body.classList.remove(cls);
   }, [kind, railEmpty]);
   if (!rows.length) {
+    const note = loaded ? cfg.emptyNote || "No names on this list right now." : failed ? "This list did not load. Trying again shortly." : "Loading this list…";
     // Daily rails keep their frame with a note (pre-open nothing qualifies —
     // vanishing read as a missing feature); 52W rails simply hide. In panel
     // form nothing may vanish: the tab you picked must answer, even if the
@@ -15994,7 +15997,7 @@ function ExtremeRail({
       return /*#__PURE__*/React.createElement("div", {
         className: "hlc-list hlc-empty",
         title: cfg.emptyTip || cfg.headTip
-      }, cfg.emptyNote || "No names on this list right now.");
+      }, note);
     }
     if (!cfg.emptyNote) return null;
     return /*#__PURE__*/React.createElement("div", {
@@ -16006,7 +16009,7 @@ function ExtremeRail({
     }, cfg.heading), /*#__PURE__*/React.createElement("div", {
       className: "lrail-empty",
       title: cfg.emptyTip
-    }, cfg.emptyNote));
+    }, note));
   }
   const colH = Math.max(vpH || 0, rows.length * 62);
   const dur = Math.max(16, Math.round(colH / 35)); // ~35 px/s scroll
@@ -16150,6 +16153,7 @@ function HighLowCard({
     className: "hlc-body",
     title: cur.tip
   }, /*#__PURE__*/React.createElement(ExtremeRail, {
+    key: kind,
     kind: kind,
     variant: "panel",
     apiFetch: apiFetch,

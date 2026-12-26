@@ -333,6 +333,13 @@ function coneBand(spot, ivAnnualized, tDays, k) {
 // The TradingView chart's cone colour. Not the theme's accent: that is an
 // oklch() colour, which the chart library cannot parse.
 const CONE_COLOR = "rgba(20,184,166,0.9)";
+// The averages' colours, for the lines, the legend and the buttons alike
+// (v5.51: the legend's blue was the EMA 21, the chart's the 200-day).
+const MA_COLORS = {
+  ema21: "#a855f7",
+  ma50: "#eab308",
+  ma200: "#3b82f6"
+};
 // With RSI on, the TradingView chart grows by a quarter (as the SVG chart
 // grows its RSI pane) and every other scale keeps to the top 80%: the RSI
 // has the band under them all to itself.
@@ -733,9 +740,9 @@ function TVPriceChart({
       s.setData(data);
       extraRef.current.series.push(s);
     };
-    if (showMA50) addLine(sma(50), "#eab308");
-    if (showMA200) addLine(sma(200), "#3b82f6");
-    if (showEMA21) addLine(ema(21), "#a855f7");
+    if (showMA50) addLine(sma(50), MA_COLORS.ma50);
+    if (showMA200) addLine(sma(200), MA_COLORS.ma200);
+    if (showEMA21) addLine(ema(21), MA_COLORS.ema21);
     // In market-cap mode a price line is what the company is worth at that
     // price, with the share count that applies today, and its label keeps
     // the price: "call $150.00". No current count, no line (capState says).
@@ -1504,19 +1511,19 @@ function PriceChart({
     return /*#__PURE__*/React.createElement("g", null, showEMA21 && /*#__PURE__*/React.createElement("path", {
       d: buildPath("ema21"),
       fill: "none",
-      stroke: "rgb(80, 160, 255)",
+      stroke: MA_COLORS.ema21,
       strokeWidth: "1.5",
       opacity: "0.9"
     }), showMA50 && /*#__PURE__*/React.createElement("path", {
       d: buildPath("ma50"),
       fill: "none",
-      stroke: colors.warn,
+      stroke: MA_COLORS.ma50,
       strokeWidth: "1.6",
       opacity: "0.85"
     }), showMA200 && /*#__PURE__*/React.createElement("path", {
       d: buildPath("ma200"),
       fill: "none",
-      stroke: colors.accent,
+      stroke: MA_COLORS.ma200,
       strokeWidth: "1.8",
       opacity: "0.85"
     }), crosses.map((c, k) => {
@@ -3908,6 +3915,7 @@ Object.assign(window, {
   CAP_MARGINS,
   PRICE_MARGINS,
   CONE_COLOR,
+  MA_COLORS,
   CapNotes,
   PriceChart,
   TVPriceChart,

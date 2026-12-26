@@ -33,7 +33,11 @@ class OneStockFailing(unittest.TestCase):
                                  page.text(".sym-pending"))
                 drawn = page.p.evaluate("""t => [...document.querySelectorAll(`.tab-panel[data-tab='${t}']`)]
                     .some(e => e.offsetHeight > 20)""", tab)
-                self.assertEqual(not theirs, drawn)
+                # Manage keeps the Schwab sign-in, the way out of an expired one.
+                self.assertEqual(not theirs or tab == "manage", drawn)
+        page.tab("manage")
+        self.shows(page.text(".tab-panel[data-tab='manage']"), "Schwab connection")
+        self.hides(page.text(".tab-panel[data-tab='manage']"), "My positions")
         page.tab("friday")
         self.shows(page.text(".tab-panel[data-tab='friday']"), NO_DATA + " Yahoo and Schwab both failed")
         self.assertFalse([e for e in page.errors if "pageerror" in e], page.errors[:3])

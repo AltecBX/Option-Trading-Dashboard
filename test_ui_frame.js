@@ -1262,6 +1262,19 @@ ok("the range trend refuses to split a window too short to split",
    /if \(n >= 8\) \{/.test(read("charts.jsx"))
    && /needs 8 weeks, have \$\{n\}/.test(read("charts.jsx")));
 
+// A misspelled colour is no colour at all: the browser drops the rule and says
+// nothing. Until v5.51 the text on every green button asked for --accentText,
+// which does not exist, and came out near-black on green.
+{
+  const jsx = fs.readdirSync(__dirname).filter(f => f.endsWith(".jsx")).map(read).join("\n");
+  const all = css + jsx + read("index.html");
+  const known = new Set([...all.matchAll(/(--[\w-]+)\s*["']?\s*:/g)].map(m => m[1]));
+  for (const m of all.matchAll(/setProperty\(\s*["'](--[\w-]+)/g)) known.add(m[1]);
+  const lost = [...new Set([...(css.replace(/\/\*[\s\S]*?\*\//g, "") + jsx)
+    .matchAll(/var\((--[\w-]+)/g)].map(m => m[1]))].filter(v => !known.has(v));
+  ok(`every colour, font and size a style asks for exists (${lost.join(", ") || "all do"})`, lost.length === 0);
+}
+
 console.log(`\n${passed}/${passed + failed} passed`
   + (failed ? ` — FAILED: ${fails.join(", ")}` : ""));
 process.exit(failed ? 1 : 0);
