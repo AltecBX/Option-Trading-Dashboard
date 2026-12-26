@@ -48,6 +48,18 @@ _CACHE: dict[str, tuple[float, Any]] = {}
 _CACHE_LOCK = threading.RLock()
 
 
+def _keep_for(val: Any, ttl: float) -> float:
+    """How long an answer stands. A failure is kept briefly, so a dead source
+    is not hammered, and so is a payload that says it failed (v5.51): an
+    unreachable CFTC was "unavailable" for twelve hours."""
+    if val is None or (isinstance(val, dict) and val.get("ok") is False):
+        return min(ttl, 120)
+    rows = val.get("rows") if isinstance(val, dict) else None
+    if isinstance(rows, list) and any(isinstance(r, dict) and r.get("ok") is False for r in rows):
+        return min(ttl, 900)                     # part of it is missing
+    return ttl
+
+
 def _cached(key: str, ttl: float, fn: Callable[[], Any]) -> Any:
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
@@ -55,8 +67,7 @@ def _cached(key: str, ttl: float, fn: Callable[[], Any]) -> Any:
             return hit[1]
     val = fn()
     with _CACHE_LOCK:
-        # Cache failures briefly too so a dead source doesn't get hammered.
-        _CACHE[key] = (time.time() + (ttl if val is not None else 120), val)
+        _CACHE[key] = (time.time() + _keep_for(val, ttl), val)
     return val
 
 
@@ -292,19 +303,40 @@ def rate_for_years(years: float) -> dict | None:
     return None                                      # pragma: no cover
 
 
+_CURVE_MAX_AGE = 7             # days; the longest holiday weekend is four
+_CURVE_GOOD: list[dict] = []   # the last complete history
+
+
 def _curve_history() -> list[dict]:
-    """~3 years of daily curves, oldest→newest (for percentiles & compares)."""
+    """~3 years of daily curves, oldest→newest (for percentiles & compares).
+
+    Treasury serves one file a year. When this year's cannot be read, the last
+    history that had it stands in, and a newest curve over a week old is no
+    curve (v5.51): last December's yields were shown and used as today's. In
+    the first days of January this year's file is empty and December's last
+    curve is the current one."""
+    today = _et_now().date()
+    whole = [True]
+
     def fetch():
-        y = _et_now().year
-        rows = []
-        for yr in (y - 2, y - 1, y):
-            part = _cached(f"tsyxml:{yr}", 86400 if yr < y else 1800,
-                           lambda yr=yr: _curve_year(yr))
-            if part:
-                rows.extend(part)
-        rows.sort(key=lambda r: r["date"])
-        return rows or None
-    return _cached("curve_hist", 1800, fetch) or []
+        global _CURVE_GOOD
+        y = today.year
+        parts = [_cached(f"tsyxml:{yr}", 86400 if yr < y else 1800,
+                         lambda yr=yr: _curve_year(yr)) for yr in (y - 2, y - 1, y)]
+        rows = sorted((r for part in parts if part for r in part), key=lambda r: r["date"])
+        whole[0] = all(parts)
+        if whole[0]:
+            _CURVE_GOOD = rows
+        elif _CURVE_GOOD and (not rows or _CURVE_GOOD[-1]["date"] >= rows[-1]["date"]):
+            rows = _CURVE_GOOD
+        if not rows or (today - date.fromisoformat(rows[-1]["date"])).days > _CURVE_MAX_AGE:
+            return None
+        return rows
+    rows = _cached("curve_hist", 1800, fetch) or []
+    if not whole[0]:                             # asked again in two minutes
+        with _CACHE_LOCK:
+            _CACHE["curve_hist"] = (time.time() + 120, rows or None)
+    return rows
 
 
 # Market convention: spread = LONG tenor minus SHORT tenor, so positive =
@@ -555,10 +587,13 @@ MACRO_SCHEDULE = {
     "updated": "2026-12-26",
     # CPI release dates per the BLS published schedule (8:30 AM ET).
     "cpi": {
-        # 2025 (BLS schedule; Sep-data release was shutdown-delayed to Oct 24)
+        # 2025 (BLS schedule; Sep-data release was shutdown-delayed to Oct 24).
+        # Eleven, not twelve (v5.51): October's CPI was never collected, and
+        # November's came out on Dec 18. There was no release on Nov 13
+        # (bls.gov/bls/2025-lapse-revised-release-dates.htm).
         "2025": ["2025-01-15", "2025-02-12", "2025-03-12", "2025-04-10", "2025-05-13",
                  "2025-06-11", "2025-07-15", "2025-08-12", "2025-09-11", "2025-10-24",
-                 "2025-11-13", "2025-12-18"],
+                 "2025-12-18"],
         "2026": ["2026-01-13", "2026-02-11", "2026-03-11", "2026-04-10", "2026-05-12",
                  "2026-06-10", "2026-07-14", "2026-08-12", "2026-09-11", "2026-10-13",
                  "2026-11-10", "2026-12-10"],
@@ -678,16 +713,16 @@ def _events() -> dict:
         except Exception:
             pass
     upcoming_auctions = _cached("upcoming_auctions", 21600, _fetch_upcoming_auctions)
-    # Validity gate (v3.64): once the maintained schedule is exhausted or
-    # past its window, say so explicitly — never recycle stale dates.
+    # Validity gate (v3.64): once a maintained table runs out, say so — never
+    # recycle stale dates. Each on its own last date (v5.51): CPI running out
+    # used to blank the Fed's published meetings and the rate path with it.
     sched = schedule_status(today)
-    expired_note = (None if sched["ok"] and next_cpi and next_fomc else
-                    f"Schedule requires update (maintained through {sched['valid_through']}; "
-                    "see MACRO_SCHEDULE in treasury.py)")
-    if not sched["ok"]:
-        next_cpi = None
-        next_fomc = None
-        countdown = None
+    out_of_dates = [n for n, d in (("CPI", next_cpi), ("FOMC", next_fomc)) if not d]
+    expired_note = (None if sched["ok"] and not out_of_dates else
+                    "Schedule requires update ("
+                    + (f"no {' or '.join(out_of_dates)} dates left" if out_of_dates
+                       else f"maintained through {sched['valid_through']}")
+                    + "; see MACRO_SCHEDULE in treasury.py)")
     return {
         "schedule": {**sched, "note": expired_note},
         "next_cpi": {"date": next_cpi, "time_et": "8:30 AM ET", "countdown": countdown,
@@ -813,79 +848,68 @@ _CPI_SERIES = [
 ]
 
 
-def _mom(vals, n=1):
-    if len(vals) <= n:
-        return None
-    return (vals[-1] / vals[-1 - n] - 1) * 100
+def _months_before(month: str, n: int) -> str:
+    k = int(month[:4]) * 12 + int(month[5:7]) - 1 - n
+    return f"{k // 12}-{k % 12 + 1:02d}"
 
 
-def _ann(vals, months):
-    """Annualized % change over trailing `months` months."""
-    if len(vals) <= months:
-        return None
-    return ((vals[-1] / vals[-1 - months]) ** (12 / months) - 1) * 100
+def _change(obs, months: int, annualized: bool = False) -> dict[str, float]:
+    """{YYYY-MM: % change over that many calendar months}, oldest first; no
+    entry when either month was not published (v5.51). October 2025's CPI
+    never was, and counting twelve readings back made every "YoY" from
+    November 2025 to October 2026 a thirteen-month change."""
+    by = {d[:7]: v for d, v in obs}
+    out = {}
+    for m in sorted(by):
+        base = by.get(_months_before(m, months))
+        if base:
+            out[m] = ((by[m] / base) ** (12 / months if annualized else 1) - 1) * 100
+    return out
+
+
+def _r2(v):
+    return round(v, 2) if v is not None else None
 
 
 def get_inflation() -> dict:
     def build():
         out: dict[str, Any] = {"as_of": _now_iso(), "ok": False,
                                "source": "BLS via FRED (seasonally adjusted); consensus estimates have no free reliable source and are shown as unavailable"}
-        rows = []
-        head_vals = core_vals = None
+        rows, charts = [], {}
+        points = lambda chg: [{"d": m, "v": round(v, 2)} for m, v in chg.items()]
         for key, sid, label in _CPI_SERIES:
             obs = _fred_series(sid, 43200, start="1999-01-01")
             if len(obs) < 60:
                 rows.append({"key": key, "label": label, "ok": False})
                 continue
-            vals = [v for _, v in obs]
-            yoy_series = [(vals[i] / vals[i - 12] - 1) * 100 for i in range(12, len(vals))]
-            mom = _mom(vals)
+            month = obs[-1][0][:7]
+            before = _months_before(month, 1)
+            yoy, mom = _change(obs, 12), _change(obs, 1)
             row = {
-                "key": key, "label": label, "ok": True,
-                "month": obs[-1][0][:7],
-                "mom": round(mom, 2) if mom is not None else None,
-                "mom_prev": round(_mom(vals[:-1]), 2) if len(vals) > 2 else None,
-                "yoy": round(yoy_series[-1], 2) if yoy_series else None,
-                "yoy_prev": round(yoy_series[-2], 2) if len(yoy_series) > 1 else None,
-                "yoy_pctile_10y": _pctile(yoy_series[-120:], yoy_series[-1]) if yoy_series else None,
+                "key": key, "label": label, "ok": True, "month": month,
+                "mom": _r2(mom.get(month)), "mom_prev": _r2(mom.get(before)),
+                "yoy": _r2(yoy.get(month)), "yoy_prev": _r2(yoy.get(before)),
+                "yoy_pctile_10y": _pctile(list(yoy.values())[-120:], yoy[month]) if month in yoy else None,
                 "consensus": None,
             }
-            if key == "headline":
-                head_vals = vals
+            if key in ("headline", "core"):
+                charts[f"{key}_yoy"], charts[f"{key}_mom"] = points(yoy), points(mom)
             if key == "core":
-                core_vals = vals
-                row["ann3m"] = round(_ann(vals, 3), 2)
-                row["ann6m"] = round(_ann(vals, 6), 2)
+                a3, a6 = _change(obs, 3, True), _change(obs, 6, True)
+                row["ann3m"], row["ann6m"] = _r2(a3.get(month)), _r2(a6.get(month))
+                charts["core_3m_ann"], charts["core_6m_ann"] = points(a3), points(a6)
             rows.append(row)
         out["rows"] = rows
         out["supercore"] = {"ok": False, "note": "Supercore (core services ex-shelter) is a computed BLS aggregate without a public FRED series — not estimated."}
-        # Trend chart series (monthly)
-        def chart_series(vals, dates):
-            yoy = [{"d": dates[i][:7], "v": round((vals[i] / vals[i - 12] - 1) * 100, 2)}
-                   for i in range(12, len(vals))]
-            momr = [{"d": dates[i][:7], "v": round((vals[i] / vals[i - 1] - 1) * 100, 2)}
-                    for i in range(1, len(vals))]
-            return yoy, momr
-        charts = {}
-        if head_vals:
-            dts = [d for d, _ in _fred_series("CPIAUCSL", 43200, start="1999-01-01")]
-            charts["headline_yoy"], charts["headline_mom"] = chart_series(head_vals, dts)
-        if core_vals:
-            dts = [d for d, _ in _fred_series("CPILFESL", 43200, start="1999-01-01")]
-            charts["core_yoy"], charts["core_mom"] = chart_series(core_vals, dts)
-            charts["core_3m_ann"] = [{"d": dts[i][:7], "v": round(((core_vals[i] / core_vals[i - 3]) ** 4 - 1) * 100, 2)}
-                                     for i in range(3, len(core_vals))]
-            charts["core_6m_ann"] = [{"d": dts[i][:7], "v": round(((core_vals[i] / core_vals[i - 6]) ** 2 - 1) * 100, 2)}
-                                     for i in range(6, len(core_vals))]
         out["charts"] = charts
         out["release_dates"] = CPI_SCHEDULE
-        out["reactions"] = _cpi_reactions(head_vals, core_vals)
+        out["reactions"] = _cpi_reactions()
         out["ok"] = any(r.get("ok") for r in rows)
         return out
     return _cached("inflation", 21600, build)
 
 
-def _cpi_reactions(head_vals, core_vals) -> dict:
+def _cpi_reactions() -> dict:
     """Daily market reaction on past CPI release days. Close-to-close only —
     intraday 5-min/1-hour windows need intraday history we don't reliably
     have, so those columns are honestly unavailable. Hot/cool is classified
@@ -935,16 +959,8 @@ def _cpi_reactions(head_vals, core_vals) -> dict:
                 return None
             return round((series[d] - series[ds[i - 1]]) * 100, 1)
         # Map release date → the data month it covered (previous month)
-        core_mom_by_month = {}
-        vals = [v for _, v in core_obs]
-        dts = [d[:7] for d, _ in core_obs]
-        for i in range(1, len(vals)):
-            core_mom_by_month[dts[i]] = round((vals[i] / vals[i - 1] - 1) * 100, 2)
-        head_mom_by_month = {}
-        hv = [v for _, v in head_obs]
-        hd = [d[:7] for d, _ in head_obs]
-        for i in range(1, len(hv)):
-            head_mom_by_month[hd[i]] = round((hv[i] / hv[i - 1] - 1) * 100, 2)
+        core_mom_by_month = {m: round(v, 2) for m, v in _change(core_obs, 1).items()}
+        head_mom_by_month = {m: round(v, 2) for m, v in _change(head_obs, 1).items()}
         rows = []
         for d in past:
             rd = date.fromisoformat(d)
@@ -1202,17 +1218,17 @@ def get_fed() -> dict:
             out["ok"] = True
         today = _et_now().date()
         sched = schedule_status(today)
-        meetings = [d for d in FOMC_2026 if date.fromisoformat(d) >= today] if sched["ok"] else []
+        meetings = [d for d in FOMC_2026 if date.fromisoformat(d) >= today]
         out["meetings"] = meetings
         out["next_meeting"] = {"date": meetings[0], "days": (date.fromisoformat(meetings[0]) - today).days} if meetings else None
         out["meetings_source"] = "Federal Reserve FOMC calendar"
         out["schedule"] = sched
         if not meetings:
-            out["schedule_note"] = (f"Schedule requires update (maintained through "
-                                    f"{sched['valid_through']}; see MACRO_SCHEDULE in treasury.py)")
+            out["schedule_note"] = "Schedule requires update (no FOMC dates left; see MACRO_SCHEDULE in treasury.py)"
         # Market-implied path from CME 30-day fed funds futures (ZQ) via Yahoo.
+        # It needs no meeting dates.
         path = []
-        if _YF_OK and meetings:
+        if _YF_OK:
             months = []
             d0 = today.replace(day=1)
             for i in range(10):
