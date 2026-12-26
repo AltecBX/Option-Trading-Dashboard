@@ -5429,6 +5429,18 @@ function App() {
             after the report, for watchlist names inside 14 days. Auto-hides
             when no upcoming earnings on the watchlist. */}
         <TabPanel tab="flow" active={activeTab}>
+        {/* Every other card here hides without Unusual Whales, and the tab was
+            an empty page that did not say why (v5.51). */}
+        {uwHealth && !uwHealth.connected && (
+          <div className="card">
+            <div className="kicker">Options flow</div>
+            <CardNote kind={uwHealth.configured ? "error" : "empty"}>
+              {uwHealth.configured
+                ? `Unusual Whales is not answering, so there is no flow to show: ${uwHealth.error || "no reason given"}. This tab fills in by itself when it is back.`
+                : "This tab shows options flow from Unusual Whales, which is not connected (no UW_API_KEY on the server)."}
+            </CardNote>
+          </div>
+        )}
         <EarningsCrushCard
           apiFetch={apiFetch}
           onSwitchTicker={switchTicker}

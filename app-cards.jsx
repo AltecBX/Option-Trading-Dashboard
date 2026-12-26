@@ -16444,7 +16444,7 @@ function DebtRatesCard({ ticker, apiFetch }) {
 }
 
 const _memo = React.memo;
-Object.assign(window, { TickerLogo, MarketBreadthCard: _memo(MarketBreadthCard),
+Object.assign(window, { TickerLogo, CardNote, MarketBreadthCard: _memo(MarketBreadthCard),
   FridayCard: _memo(FridayCard),
   WeeklySellSetupCard: _memo(WeeklySellSetupCard),
   PremiumJuiceCard: _memo(PremiumJuiceCard),

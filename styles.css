@@ -12470,6 +12470,13 @@ a.tabsheet-btn.site { text-decoration: none; }
   border: 1px solid var(--line-2); background: var(--bg-2); color: var(--fg);
   font: 700 13px var(--font-mono); letter-spacing: 0.04em; text-transform: uppercase; }
 .inv-sym:focus { outline: 2px solid var(--accent-ring); outline-offset: 1px; }
+/* The tab's buttons (v5.51: no rule existed, so they were the browser's own). */
+.btn { font-family: var(--font-mono); font-size: 12px; font-weight: 700; cursor: pointer;
+  background: var(--bg-3); color: var(--fg); border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm); padding: 6px 12px; }
+.btn.ghost { background: transparent; }
+.btn:hover:not(:disabled) { border-color: var(--fg-3); }
+.btn:disabled { opacity: 0.55; cursor: default; }
 
 .inv-body { display: flex; flex-direction: column; gap: 18px; }
 

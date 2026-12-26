@@ -6712,7 +6712,13 @@ function App() {
   })), /*#__PURE__*/React.createElement(TabPanel, {
     tab: "flow",
     active: activeTab
-  }, /*#__PURE__*/React.createElement(EarningsCrushCard, {
+  }, uwHealth && !uwHealth.connected && /*#__PURE__*/React.createElement("div", {
+    className: "card"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "kicker"
+  }, "Options flow"), /*#__PURE__*/React.createElement(CardNote, {
+    kind: uwHealth.configured ? "error" : "empty"
+  }, uwHealth.configured ? `Unusual Whales is not answering, so there is no flow to show: ${uwHealth.error || "no reason given"}. This tab fills in by itself when it is back.` : "This tab shows options flow from Unusual Whales, which is not connected (no UW_API_KEY on the server).")), /*#__PURE__*/React.createElement(EarningsCrushCard, {
     apiFetch: apiFetch,
     onSwitchTicker: switchTicker,
     onOpenEarnOps: () => changeTab("earnops")

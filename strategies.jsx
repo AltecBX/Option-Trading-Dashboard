@@ -880,7 +880,7 @@
           stats: [
             ["Net credit", `${netCredit >= 0 ? "$" : "-$"}${Math.abs(netCredit).toFixed(2)}/sh`],
             ["Downside break-even", `$${(sugPut - Math.max(0, netCredit)).toFixed(2)}`],
-            ["Upside risk", `Naked short call above $${sugCall.toFixed(2)} — undefined`],
+            ["Upside risk", `Naked short call above $${sugCall.toFixed(2)}: no limit on the loss`],
             ["Max profit", `$${sugPut.toFixed(2)}/sh on stock to zero`],
           ],
           note: "Synthetic short. Naked call upside risk — only with strong directional conviction or shares to deliver.",

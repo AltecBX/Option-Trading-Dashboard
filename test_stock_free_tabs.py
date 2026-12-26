@@ -46,6 +46,17 @@ class OneStockFailing(unittest.TestCase):
         page.symbol("MSFT")
         self.assertEqual(1, page.p.locator("[data-mark='1']").count())
 
+    def flow_tab(self, **health):
+        page = self.open("AAPL", tab="flow", api={"/api/uw/health": tpt.ans({"connected": False, **health})})
+        return page.text(".tab-panel[data-tab='flow']")
+
+    def test_the_flow_tab_says_unusual_whales_is_not_connected(self):
+        """Every card on it hides without Unusual Whales: a blank page."""
+        self.shows(self.flow_tab(configured=False), "which is not connected")
+
+    def test_the_flow_tab_says_unusual_whales_is_down(self):
+        self.shows(self.flow_tab(configured=True, error="HTTP 503"), "there is no flow to show: HTTP 503")
+
     def test_the_watchlist_manager_still_opens(self):
         page = self.open("TSLA", api=FAILS)
         page.p.get_by_text("Manage (", exact=False).first.click()

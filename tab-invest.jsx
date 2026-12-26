@@ -1027,7 +1027,7 @@ function InvDecisionBar({ snap, fair, er, structures }) {
         "says the shares are worth owning. It gates everything below it: a " +
         "put strike above this level is never considered, however rich the " +
         "premium.")}
-      {cell("Discount to buy zone",
+      {cell("Price vs buy zone",
         gap == null ? invNA : `${gap >= 0 ? "+" : ""}${gap.toFixed(1)}%`,
         "How far today's price sits above (positive) or below (negative) the " +
         "buy zone. Below zero the shares themselves qualify.",
