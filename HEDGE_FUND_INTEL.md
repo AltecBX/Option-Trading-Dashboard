@@ -994,8 +994,18 @@ came from. So `hf_alert.py` is mostly rules about not sending.
   days ago; the push says "Filed September 4, 2026 — 3 days ago" rather than
   reading as though it just happened. One day is "yesterday", not "1 days
   ago", and no ISO string ever reaches a lock screen.
-- **A cap per run**, so a busy week is spread across checks rather than
-  emptied onto a lock screen.
+- **A cap per run**, so a busy week is not emptied onto a lock screen. The
+  last push says how many more are on the Hedge Funds tab. They are not
+  spread over the next checks: a big week would trickle out for days.
+- **Sent means delivered** (v5.51). A push the provider refused is tried
+  again on the next check. With no provider set up nothing waits.
+- **The filing is read, not only the index** (v5.51). The daily index calls
+  the form "SCHEDULE 13D" and has a row for every entity a filing touches,
+  so the company, and whether the manager filed it at all, come from the
+  filing itself.
+- **A check of its own** (v5.51). A background loop (`hf_scan.start_scheduler`)
+  asks both layers every half hour from 6 AM to 10 PM ET. Each still refreshes
+  only at its own pace. Before, nothing was checked unless the tab was open.
 
 ### 14b. Two bugs the render check caught
 

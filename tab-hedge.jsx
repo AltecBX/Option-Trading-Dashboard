@@ -528,7 +528,7 @@ function HfNewFilings({ rows }) {
                 <tr key={`${r.accession}|${r.cik}`}>
                   <td data-label="Public on">{hfDate(r.filed)}</td>
                   <td data-label="Manager">{r.manager}</td>
-                  <td data-label="Form">{r.form}</td>
+                  <td data-label="Form">{r.form}{r.issuer ? ` on ${r.issuer}` : ""}</td>
                   <td data-label="Filed as">{r.company}</td>
                 </tr>
               ))}
@@ -1911,7 +1911,7 @@ function ReportPanel({ apiFetch }) {
             <ul className="hf-notes">
               {[].concat(d.new_filings.events, d.new_filings.amendments, d.new_filings.notices).map((r, i) => (
                 <li key={i}>
-                  <b>{r.form}</b> — {r.manager || r.company} <span className="hf-muted">· filed {hfDate(r.filed)}</span>
+                  <b>{r.form}</b> — {r.manager || r.company}{r.issuer ? ` on ${r.issuer}` : ""} <span className="hf-muted">· filed {hfDate(r.filed)}</span>
                 </li>
               ))}
             </ul>

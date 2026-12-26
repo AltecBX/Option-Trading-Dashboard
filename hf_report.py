@@ -217,14 +217,14 @@ def new_filings(funds: dict, week_start: str | None = None) -> dict:
     rows = (funds or {}).get("new_filings") or []
     if week_start:
         rows = [r for r in rows if (r.get("filed") or "") >= week_start]
-    events = [r for r in rows if str(r.get("form", "")).upper().startswith("SC 13D")]
+    events = [r for r in rows if S.short_form(r.get("form")).startswith("SC 13D")]
     amendments = [r for r in rows if str(r.get("form", "")).upper().endswith("/A")
                   and "13F" in str(r.get("form", "")).upper()]
     notices = [r for r in rows if "13F-NT" in str(r.get("form", "")).upper()]
 
     def slim(r: dict) -> dict:
         return {"form": r.get("form"), "manager": r.get("manager"), "key": r.get("key"),
-                "company": r.get("company"), "cik": r.get("cik"),
+                "company": r.get("company"), "issuer": r.get("issuer"), "cik": r.get("cik"),
                 "filed": r.get("filed"), "filed_text": long_date(r.get("filed")),
                 "accession": r.get("accession"), "class": S.VERIFIED}
 

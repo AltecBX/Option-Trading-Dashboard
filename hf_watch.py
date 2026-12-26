@@ -39,7 +39,7 @@ import hf_obs as OBS
 import hf_registry as R
 import hf_sources as S
 
-HF_WATCH_VERSION = "1.1.0"
+HF_WATCH_VERSION = "1.2.0"       # 1.2.0: one row per stock, tickers on exits (v5.51)
 
 DEFAULTS = {
     "_doc": ("Hedge Fund Intelligence (hf_watch.py, HEDGE_FUND_INTEL.md). Phase 1 — Named Fund "
@@ -268,13 +268,15 @@ def _normalize_sector(raw):
         return None
 
 
-def _latest_tables(cik: int, rows: list[dict]) -> tuple[dict | None, dict | None, list[dict]]:
+def _latest_tables(cik: int, rows: list[dict]) -> tuple[dict | None, dict | None, list[dict], list[str]]:
     """The current period's holdings and the prior period's, each with any
     RESTATEMENT amendment applied (a restatement replaces the table; a
-    NEW HOLDINGS amendment adds to it). Returns (current, prior, trail)."""
+    NEW HOLDINGS amendment adds to it). Returns (current, prior, trail,
+    the periods that could not be read). A period with one part missing is
+    not read at all (v5.51): half a book looks like a fund that sold."""
     hr = [r for r in rows if r["form"] in ("13F-HR", "13F-HR/A") and r.get("period")]
     periods = sorted({r["period"] for r in hr}, reverse=True)
-    trail = []
+    trail, unread = [], []
 
     def build(period: str) -> dict | None:
         parts = sorted((r for r in hr if r["period"] == period), key=lambda r: r["filed"])
@@ -282,7 +284,8 @@ def _latest_tables(cik: int, rows: list[dict]) -> tuple[dict | None, dict | None
         for r in parts:
             parsed = S.fetch_13f(cik, r["accession"])
             if not parsed:
-                continue
+                unread.append(period)
+                return None
             prim = parsed.get("primary") or {}
             kind = (prim.get("amendment_type") or "").upper()
             trail.append({"form": r["form"], "as_of": period, "public_on": r["filed"],
@@ -310,7 +313,7 @@ def _latest_tables(cik: int, rows: list[dict]) -> tuple[dict | None, dict | None
 
     cur = build(periods[0]) if periods else None
     prior = build(periods[1]) if len(periods) > 1 else None
-    return cur, prior, trail
+    return cur, prior, trail, unread
 
 
 PARSE_EVENTS_CAP = 40      # structured XML is read for at most this many recent events per manager
@@ -342,6 +345,8 @@ def _events_13d(cik: int, rows: list[dict], name: str) -> list[dict]:
         if parsed_n < PARSE_EVENTS_CAP:
             parsed = S.fetch_13d(cik, r["accession"])
             parsed_n += 1
+            if parsed and parsed.get("issuer_cik") == int(cik):
+                continue          # somebody else's stake in this manager's own stock (v5.51)
             if parsed:
                 ev.update({"issuer": parsed.get("issuer_name"), "percent": parsed.get("percent_max"),
                            "purpose": parsed.get("purpose"), "security": parsed.get("security_title")})
@@ -508,7 +513,10 @@ def _build_from_edgar(rec: dict, entry: dict, cik: int, sub: dict, cusips: dict[
                 rec["notes"].append(f"Filed a 13F-NT for {long_date(newest['period'])} and named no "
                                     f"other manager; nothing further can be read.")
 
-    cur, prior, trail = _latest_tables(cik, rows)
+    cur, prior, trail, unread = _latest_tables(cik, rows)
+    for period in unread:
+        rec["notes"].append(f"The holdings report for {long_date(period)} could not be read on this "
+                            f"refresh. It is tried again on the next one.")
     rec["filings"] = sorted(trail, key=lambda t: t["public_on"], reverse=True)[:12]
     for t in rec["filings"]:
         rec["evidence"].append(S.evidence(S.VERIFIED, "FILING", t["as_of"], t["public_on"],
@@ -521,9 +529,15 @@ def _build_from_edgar(rec: dict, entry: dict, cik: int, sub: dict, cusips: dict[
                            "n": len(positions), "value_total": sum(p.get("value") or 0 for p in positions),
                            "prior_as_of": prior["period"] if prior else None}
         rec["change"] = S.diff_positions(prior["positions"] if prior else None, positions) if prior else None
-        rec["concentration"] = S.concentration(positions)
-        rec["top"] = S.top_positions(positions, 10)
-        symbol_of = {p["cusip"]: cusips.get(p["cusip"]) for p in positions if p.get("cusip") and cusips.get(p.get("cusip"))}
+        # One row per stock (v5.51): Berkshire puts Apple on many lines, and
+        # line by line it filled the ten largest on its own.
+        merged = list(S._aggregate(positions).values())  # noqa: SLF001
+        rec["concentration"] = S.concentration(merged)
+        rec["top"] = S.top_positions(merged, 10)
+        # The prior book too: a stock sold out of is only there.
+        symbol_of = {p["cusip"]: cusips[p["cusip"]]
+                     for p in positions + (prior["positions"] if prior else [])
+                     if p.get("cusip") and cusips.get(p["cusip"])}
         for t in rec["top"]:
             t["symbol"] = symbol_of.get(t.get("cusip"))
         for bucket in ("new", "increased", "reduced", "exited"):
@@ -547,6 +561,8 @@ def _build_from_edgar(rec: dict, entry: dict, cik: int, sub: dict, cusips: dict[
             rec["notes"].append(f"Unusual Whales and EDGAR disagree on what this book's largest positions are: "
                                 f"only {cc['top_overlap']} of the top {cc['top_compared']} match. Shown as a "
                                 f"conflict, not resolved.")
+    elif unread:
+        pass                      # said above
     elif entry.get("status") == "CEASED":
         rec["notes"].append("No holdings report is on file for a current period; this manager has ceased filing.")
     else:
@@ -604,12 +620,21 @@ def broader_trend() -> dict:
 
 # ── refresh ─────────────────────────────────────────────────────────────────
 
+NEW_FILINGS_LISTED = 60
+
+
 def _sweep_new_filings(reg: dict) -> list[dict]:
     """Every 13D/13G/13F-family filing by a watched identity in the last
-    week, from the EDGAR daily index — the cheapest complete answer."""
+    week, from the EDGAR daily index — the cheapest complete answer.
+
+    The index has one row per entity a filing touches, and does not say which
+    of them filed it. For a 13D or 13G the filing itself is read (v5.51): it
+    names the company, and it shows when the watched manager is the company
+    and someone else the filer. `issuer` is None while it cannot be read."""
     idx = R.cik_index(reg)
     out = []
     d = _today()
+    seen: set = set()
     seen_days = 0
     tries = 0
     want = int(_knob("new_filing_days"))
@@ -618,11 +643,24 @@ def _sweep_new_filings(reg: dict) -> list[dict]:
         if d.weekday() < 5:
             for row in S.daily_index(d):
                 m = idx.get(row["cik"])
-                if m:
-                    out.append({**row, "manager": m["name"], "key": m["key"]})
+                if m and (row["accession"], m["key"]) not in seen:
+                    seen.add((row["accession"], m["key"]))
+                    out.append({**row, "manager": m["name"], "key": m["key"],
+                                "issuer": None, "percent": None})
             seen_days += 1
         d -= timedelta(days=1)
-    return sorted(out, key=lambda r: r["filed"], reverse=True)
+    out.sort(key=lambda r: r["filed"], reverse=True)
+    kept = []
+    for r in out:
+        # Every 13D, and as many 13Gs as are shown: in February one manager
+        # files hundreds.
+        if "13D" in r["form"] or ("13G" in r["form"] and len(kept) < NEW_FILINGS_LISTED):
+            parsed = S.fetch_13d(r["cik"], r["accession"]) or {}
+            if (idx.get(parsed.get("issuer_cik")) or {}).get("key") == r["key"]:
+                continue
+            r.update(issuer=parsed.get("issuer_name"), percent=parsed.get("percent_max"))
+        kept.append(r)
+    return kept
 
 
 def _refresh(keys: list[str] | None = None) -> None:
@@ -775,7 +813,7 @@ def snapshot() -> dict:
                              "cik": R.current_cik(entry) or R.last_cik(entry),
                              "activity": {"state": "NOT READ YET", "since": None, "items": []},
                              "notes": ["Not read from EDGAR yet."], "dates": {}})
-    out.update({"managers": managers, "errors": errors, "new_filings": nf[:60],
+    out.update({"managers": managers, "errors": errors, "new_filings": nf[:NEW_FILINGS_LISTED],
                 "broader_trend": broader_trend(), "n_managers": len(managers),
                 "n_read": sum(1 for m in managers if m.get("built_at"))})
     return out

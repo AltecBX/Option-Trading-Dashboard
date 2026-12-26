@@ -461,7 +461,7 @@ ok("a crowding alert can never name a fund",
    /def attribution_ok/.test(alertPy) && /cannot click through to check/.test(alertPy)
    && /an alert carried a fund name on anonymous evidence/.test(scan));
 ok("a 13G is never an alert",
-   /form\.startswith\("SC 13G"\)/.test(alertPy));
+   /startswith\(ACTIVIST_FORMS \+ \("SC 13G",\)\)/.test(alertPy));
 ok("a push never shows an ISO date",
    /def long_date/.test(alertPy) && /%B %-d, %Y/.test(alertPy)
    && /never an ISO string, on a phone least of all/.test(alertPy));

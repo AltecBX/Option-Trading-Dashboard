@@ -200,6 +200,7 @@ class ThirteenD(unittest.TestCase):
         self.assertEqual(d["event_date"], "2026-08-31")
         self.assertEqual(len(d["reporting_persons"]), 4)
         self.assertEqual(d["filer_cik"], 906134)
+        self.assertEqual(d["issuer_cik"], 77543, "EDGAR writes the tag issuerCIK")
         self.assertTrue(d["purpose"])
 
     def test_garbage_is_none_not_a_crash(self):
