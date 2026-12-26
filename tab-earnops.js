@@ -712,12 +712,12 @@ function EarningsOpsTab({
   const pollRef = useRef(null);
   const load = async () => {
     try {
-      const r = await apiFetch("/api/earnings_scan");
-      const d = await r.json();
+      const d = await okJson(await apiFetch("/api/earnings_scan"));
       setBoard(d);
+      setErr(d.error || null);
       return d;
     } catch (e) {
-      setErr(String(e));
+      setErr(e.message || String(e));
       return null;
     }
   };
@@ -749,9 +749,9 @@ function EarningsOpsTab({
   const rescan = async () => {
     setErr(null);
     try {
-      await apiFetch("/api/earnings_scan/scan?force=1");
+      await okJson(await apiFetch("/api/earnings_scan/scan?force=1"));
     } catch (e) {
-      setErr(String(e));
+      setErr(e.message || String(e));
       return;
     }
     await load();
@@ -938,7 +938,7 @@ function EarningsOpsTab({
     onOpenIntraday: onOpenIntraday
   })))), !sorted.length && /*#__PURE__*/React.createElement("div", {
     className: "research-empty"
-  }, allRows.length ? "Nothing matches the filters." : status.scanning ? "Scanning your watchlist for earnings names…" : "No earnings candidates in the −4…+8 day window. Rescan after the watchlist board refreshes.")), /*#__PURE__*/React.createElement("div", {
+  }, allRows.length ? "Nothing matches the filters." : status.scanning ? "Scanning your watchlist for earnings names…" : err ? "The board did not load." : !board ? "Loading…" : "No earnings candidates in the −4…+8 day window. Rescan after the watchlist board refreshes.")), /*#__PURE__*/React.createElement("div", {
     className: "tsy-foot"
   }, board && board.note, " Sources: watchlist board (earnings dates, mcap, sector) \xB7 Schwab quotes/chains/intraday (VWAP, levels) \xB7 yfinance history (past reactions, fallback). EPS consensus/surprise: no free source \u2014 not shown.")));
 }

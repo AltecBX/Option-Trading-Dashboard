@@ -1349,6 +1349,33 @@ function throttleClear() {
   _THROTTLE.tries = 0;
 }
 
+// ── an answer belongs to the question it was asked for (v5.51) ──────────
+//
+// Switch from AAPL to TSLA while AAPL's answer is still on its way, and the
+// late answer was drawn under TSLA's name. Pass what the answer will be
+// about; the function that comes back says, when the answer lands, whether
+// the card still shows what it showed when the request was made:
+//   const still = useStillOn(ticker);
+//   const load = async () => { const d = await …; if (still()) setData(d); };
+// Clearing the old numbers on a switch is the card's own effect.
+function useStillOn(...about) {
+  const key = about.join("|");
+  const now = useRef(key);
+  now.current = key;
+  useEffect(() => () => {
+    now.current = null;
+  }, []); // off the page: nobody is asking
+  return () => now.current === key;
+}
+
+// The body of an answer that worked. A failed one throws with the server's own
+// reason, so it cannot be read as an answer with no rows (v5.51).
+async function okJson(r) {
+  const d = await r.json().catch(() => null);
+  if (r.ok && d && d.ok !== false) return d;
+  throw new Error(d && (d.error || d.reason) || `the dashboard's server answered HTTP ${r.status}`);
+}
+
 // Shared US date format (M-D-YYYY, e.g. 6-19-2026) used app-wide.
 function fmtUSDate(s) {
   if (!s) return "—";
@@ -1364,6 +1391,8 @@ Object.assign(window, {
   useMemo,
   useRef,
   skipWhenHidden,
+  useStillOn,
+  okJson,
   ACCENT_PRESETS,
   fmt$M,
   fmtPct,

@@ -1724,6 +1724,7 @@ function NewsCard({
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(null);
   const [src, setSrc] = useState("all");
+  const still = useStillOn(ticker);
   const load = async sym => {
     if (!sym) return;
     setLoading(true);
@@ -1732,12 +1733,16 @@ function NewsCard({
       const nm = companyName ? `&name=${encodeURIComponent(companyName)}` : "";
       const r = await apiFetch(`/api/news?symbol=${encodeURIComponent(sym)}${nm}`);
       const d = await r.json();
+      if (!still()) return;
       if (d.error && !(d.items || []).length) setErr(d.error);else setData(d);
     } catch (e) {
-      setErr(String(e));
+      if (still()) setErr(String(e));
     }
-    setLoading(false);
+    if (still()) setLoading(false);
   };
+  useEffect(() => {
+    setData(null);
+  }, [ticker]);
   useEffect(() => {
     setSrc("all");
     load(ticker); /* eslint-disable-next-line */
@@ -2780,6 +2785,7 @@ function SwingWhatIf({
   const [tgt, setTgt] = useState("");
   const [stp, setStp] = useState("");
   const [busy, setBusy] = useState(false);
+  const still = useStillOn(ticker, sens);
   // The SETUP identity (v4.51). Prefills used to be filled only when the
   // field was empty, so a target computed for one ticker survived into the
   // next one and silently raced the wrong number. Anything that changes what
@@ -2801,7 +2807,7 @@ function SwingWhatIf({
       const r = await apiFetch(`/api/swings?symbol=${encodeURIComponent(ticker)}&sens=${sens}&period=10y&wt=${t}&ws=${s}`);
       const d = await r.json();
       // Only publish if the setup is still the one that was raced.
-      if (!d.error && d.symbol === ticker) onResult(d);
+      if (still() && !d.error && d.symbol === ticker) onResult(d);
     } catch (e) {/* leave the previous payload */}
     setBusy(false);
   };
@@ -4311,14 +4317,19 @@ function WatchlistTableCard({
       clearInterval(t);
     };
   }, []);
-  const load = async () => {
+
+  // `fresh` goes past the shared copy (v5.51): while a scan runs, that copy is
+  // the board from before it, whose "not scanning" ended the wait at once.
+  const load = async fresh => {
     try {
-      const d = await sharedJson(apiFetch, "/api/watchlist_table", 20000);
+      const d = fresh ? await okJson(await apiFetch("/api/watchlist_table", {
+        noCache: true
+      })) : await sharedJson(apiFetch, "/api/watchlist_table", 20000);
       setBoard(d);
       setErr(null);
       return d;
     } catch (e) {
-      setErr(String(e));
+      setErr(e.message || String(e));
       return null;
     }
   };
@@ -4331,15 +4342,17 @@ function WatchlistTableCard({
   const startScan = async () => {
     setErr(null);
     try {
-      await apiFetch("/api/watchlist_table/scan?force=1");
+      await okJson(await apiFetch("/api/watchlist_table/scan?force=1", {
+        noCache: true
+      }));
     } catch (e) {
-      setErr(String(e));
+      setErr(e.message || String(e));
       return;
     }
-    await load();
+    await load(true);
     if (pollRef.current) clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
-      const d = await load();
+      const d = await load(true);
       if (!d || !d.status || !d.status.scanning) {
         clearInterval(pollRef.current);
         pollRef.current = null;
@@ -7978,6 +7991,8 @@ function LevelRepriceCard({
   const expISOprop = activeExpDate ? activeExpDate.toISOString().slice(0, 10) : undefined;
   useEffect(() => {
     let alive = true;
+    setWeekChains(null);
+    setExpDate(null); // the last symbol's strikes and quotes (v5.51)
     if (!ticker || !apiFetch) return;
     (async () => {
       try {
@@ -8149,6 +8164,15 @@ function LevelRepriceCard({
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  // A result belongs to the contract it was worked out for (v5.51).
+  const still = useStillOn(ticker, kind, selExp);
+  useEffect(() => {
+    setOut(null);
+    setFade(null);
+    setErr(null);
+    setBusy(false);
+    setSaved(false);
+  }, [ticker, kind, selExp]);
   const fmt = (n, d = 2) => n == null || isNaN(n) ? "—" : Number(n).toFixed(d);
   const base = () => ({
     ticker,
@@ -8212,6 +8236,7 @@ function LevelRepriceCard({
         })
       });
       const d = await r.json();
+      if (!still()) return;
       if (!r.ok || d.error) throw new Error(d.error || "reprice failed");
       const rows = {};
       d.levels.forEach(x => {
@@ -8243,9 +8268,9 @@ function LevelRepriceCard({
         sNow
       });
     } catch (e) {
-      setErr(e.message);
+      if (still()) setErr(e.message);
     } finally {
-      setBusy(false);
+      if (still()) setBusy(false);
     }
   };
   const runFade = async () => {
@@ -8277,15 +8302,16 @@ function LevelRepriceCard({
         })
       });
       const d = await r.json();
+      if (!still()) return;
       if (!r.ok || d.error) throw new Error(d.error || "fade failed");
       d._sellS = sellS;
       d._coverS = coverS;
       d._stopS = stopS;
       setFade(d);
     } catch (e) {
-      setErr(e.message);
+      if (still()) setErr(e.message);
     } finally {
-      setBusy(false);
+      if (still()) setBusy(false);
     }
   };
   const saveFade = async () => {
@@ -10803,6 +10829,7 @@ function FlowScoreCard({
   const [showFlow, setShowFlow] = useState(false);
   const [flowTrades, setFlowTrades] = useState(null);
   const [flowTradesLoading, setFlowTradesLoading] = useState(false);
+  const still = useStillOn(ticker);
 
   // Market-hours check — same logic the rest of the app uses informally.
   // 9:30am-4:00pm ET, Mon-Fri.
@@ -10871,6 +10898,7 @@ function FlowScoreCard({
   useEffect(() => {
     setScore(null);
     setFlowTrades(null);
+    setFlowTradesLoading(false);
     setShowFlow(false);
     setError(null);
   }, [ticker]);
@@ -11042,11 +11070,11 @@ function FlowScoreCard({
           const r = await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`);
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const j = await r.json();
-          setFlowTrades(j.data || []);
+          if (still()) setFlowTrades(j.data || []);
         } catch (_) {
-          setFlowTrades([]);
+          if (still()) setFlowTrades([]);
         } finally {
-          setFlowTradesLoading(false);
+          if (still()) setFlowTradesLoading(false);
         }
       }
     },
@@ -11162,6 +11190,7 @@ function PullbackBacktest({
       }));
     } catch {}
   }, [targetStr, minGapStr, days]);
+  const still = useStillOn(ticker, direction);
   const runBacktest = async () => {
     const tgt = parseFloat(targetStr);
     if (!isFinite(tgt) || tgt <= 0) {
@@ -11176,6 +11205,7 @@ function PullbackBacktest({
       const r = await apiFetch(url);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
+      if (!still()) return;
       if (j.error) {
         setError(j.error);
         setResult(null);
@@ -11184,16 +11214,19 @@ function PullbackBacktest({
         setError(null);
       }
     } catch (e) {
+      if (!still()) return;
       setError(String(e));
       setResult(null);
     } finally {
-      setLoading(false);
+      if (still()) setLoading(false);
     }
   };
 
   // Re-run when direction changes — different math, different sample
   useEffect(() => {
     setResult(null);
+    setError(null);
+    setLoading(false);
   }, [direction, ticker]);
   const hitRateColor = result?.hit_rate != null ? result.hit_rate >= 70 ? "up" : result.hit_rate >= 50 ? "" : "down" : "";
   return /*#__PURE__*/React.createElement("div", {
@@ -11399,8 +11432,10 @@ function TradeBuilderCard({
   useEffect(() => {
     setMultiExp(null);
     setMultiExpError(null);
+    setMultiExpLoading(false);
     setMultiExpExpanded(false);
   }, [ticker]);
+  const still = useStillOn(ticker);
   const fetchMultiExp = async () => {
     if (!apiFetch || multiExpLoading) return;
     setMultiExpLoading(true);
@@ -11409,6 +11444,7 @@ function TradeBuilderCard({
       const r = await apiFetch(`/api/trade_builder/multi_exp?symbol=${encodeURIComponent(ticker)}&max_weeks=8`);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
+      if (!still()) return;
       if (j.error) {
         setMultiExpError(j.error);
         setMultiExp(null);
@@ -11416,9 +11452,9 @@ function TradeBuilderCard({
         setMultiExp(j);
       }
     } catch (e) {
-      setMultiExpError(String(e));
+      if (still()) setMultiExpError(String(e));
     } finally {
-      setMultiExpLoading(false);
+      if (still()) setMultiExpLoading(false);
     }
   };
   // Mid prices — same logic as the rest of the dashboard
@@ -12226,6 +12262,10 @@ function PullbackProfileCard({
   // Historical pullback profile — fetch once per ticker
   useEffect(() => {
     let cancelled = false;
+    // The last symbol's statistics and session go at once (v5.51).
+    setData(null);
+    setBasingData(null);
+    setError(null);
     (async () => {
       setLoading(true);
       try {
@@ -12715,6 +12755,8 @@ function BasingCard({
   };
   useEffect(() => {
     let cancelled = false;
+    setData(null);
+    setError(null); // the last symbol's levels go at once (v5.51)
     const tick = async () => {
       // Outside market hours: still fetch once on mount so we can show
       // a snapshot, but don't keep polling.
@@ -13986,6 +14028,7 @@ function MarketCalendarCard({
   const [loadingE, setLoadingE] = useState(false);
   const [loadingM, setLoadingM] = useState(false);
   const [err, setErr] = useState(null);
+  const [econErr, setEconErr] = useState(null);
   const [extras, setExtras] = useState({}); // symbol -> {implied_move_pct, ...}
   const [liveQ, setLiveQ] = useState({}); // symbol -> {last, open, chg}
   const [expanded, setExpanded] = useState({}); // symbol -> bool
@@ -14003,15 +14046,18 @@ function MarketCalendarCard({
   const loadEarn = () => {
     setLoadingE(true);
     setErr(null);
-    apiFetch("/api/market_calendar/earnings?days=35").then(r => r.json()).then(d => {
+    apiFetch("/api/market_calendar/earnings?days=35").then(okJson).then(d => {
       setEarn(d);
-    }).catch(e => setErr(String(e))).finally(() => setLoadingE(false));
+      setErr(d.error || null);
+    }).catch(e => setErr(e.message || String(e))).finally(() => setLoadingE(false));
   };
   const loadEcon = () => {
     setLoadingM(true);
-    apiFetch("/api/market_calendar/economic?days=28").then(r => r.json()).then(d => {
+    setEconErr(null);
+    apiFetch("/api/market_calendar/economic?days=28").then(okJson).then(d => {
       setEcon(d);
-    }).catch(() => {}).finally(() => setLoadingM(false));
+      setEconErr(d.error || null);
+    }).catch(e => setEconErr(e.message || String(e))).finally(() => setLoadingM(false));
   };
   useEffect(() => {
     loadEarn();
@@ -14337,7 +14383,7 @@ function MarketCalendarCard({
     }, /*#__PURE__*/React.createElement("i", null), /*#__PURE__*/React.createElement("i", null)) : /*#__PURE__*/React.createElement("div", {
       className: "mc-col-empty"
     }, "\u2014")));
-  })), !loadingE && entries.length === 0 ? /*#__PURE__*/React.createElement("div", {
+  })), !loadingE && !err && entries.length === 0 ? /*#__PURE__*/React.createElement("div", {
     className: "mc-empty-all"
   }, "No watchlist earnings found in the next 4 weeks.") : null), /*#__PURE__*/React.createElement("div", {
     className: "card mc-card mc-econ"
@@ -14365,9 +14411,9 @@ function MarketCalendarCard({
     onClick: loadEcon,
     disabled: loadingM,
     title: "Reload events"
-  }, loadingM ? "…" : "↻"))), econ && econ.error ? /*#__PURE__*/React.createElement("div", {
+  }, loadingM ? "…" : "↻"))), econErr ? /*#__PURE__*/React.createElement("div", {
     className: "mc-error"
-  }, "Economic data unavailable: ", econ.error) : null, econByDate.length === 0 && !loadingM ? /*#__PURE__*/React.createElement("div", {
+  }, "Economic data unavailable: ", econErr) : null, econByDate.length === 0 && !loadingM && !econErr ? /*#__PURE__*/React.createElement("div", {
     className: "mc-empty-all"
   }, "No events at this importance level.") : null, /*#__PURE__*/React.createElement("div", {
     className: "mc-econ-list"
@@ -16608,6 +16654,7 @@ function MarketContextBar({
   onOpenBreadth
 }) {
   const [ctx, setCtx] = useState(null);
+  const [ctxFailed, setCtxFailed] = useState(false);
   const [board, setBoard] = useState(null);
   useEffect(() => {
     let stop = false,
@@ -16617,7 +16664,9 @@ function MarketContextBar({
       try {
         const d = await sharedJson(apiFetch, u, Math.min(ms / 2, 30000));
         if (!stop) set(d);
-      } catch (_) {}
+      } catch (_) {
+        if (!stop && set === setCtx) setCtxFailed(true);
+      }
       if (!stop) ref.id = setTimeout(() => grab(u, set, ms, ref), document.hidden ? ms * 3 : ms);
     };
     const r1 = {},
@@ -16651,7 +16700,9 @@ function MarketContextBar({
   const gamma = ctx && ctx.gamma;
   const macro = ctx && ctx.macro || [];
   const earn = ctx && ctx.earnings_soon || [];
-  const quiet = !macro.length && !earn.length;
+  // "Nothing today" is only said by an answer that looked (v5.51).
+  const looked = !!ctx && !ctx.error && Array.isArray(ctx.macro);
+  const quiet = looked && !macro.length && !earn.length;
   const maxNet = Math.max(1, ...rotation.map(r => Math.abs(r.net)));
   return /*#__PURE__*/React.createElement("div", {
     className: "mctx"
@@ -16669,7 +16720,10 @@ function MarketContextBar({
     className: "mctx-events"
   }, quiet && /*#__PURE__*/React.createElement("span", {
     className: "mctx-quiet"
-  }, "No major catalysts today"), macro.map((e, i) => /*#__PURE__*/React.createElement("span", {
+  }, "No major catalysts today"), !looked && /*#__PURE__*/React.createElement("span", {
+    className: "mctx-quiet",
+    title: "Macro events and watchlist earnings could not be read. It is asked for again every two minutes."
+  }, ctx || ctxFailed ? "Today's catalysts did not load" : "Reading today's catalysts…"), macro.map((e, i) => /*#__PURE__*/React.createElement("span", {
     key: i,
     className: "mctx-ev",
     title: `${e.event} — ${e.today ? "today " + (e.time || "") : "tomorrow"}. High-impact macro; expect a volatility spike.`
@@ -17976,7 +18030,7 @@ function PfComponentDetail({
   return /*#__PURE__*/React.createElement("div", {
     className: "pf-detail"
   }, k === "execution_hurdle" && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(PfKv, {
-    items: [["Market cap", pfBig(cur.market_cap)], ["Enterprise value", pfBig(cur.enterprise_value)], ["Revenue (TTM)", pfBig(cur.revenue_ttm)], ["Implied revenue CAGR", pfFmt(cur.implied_rev_cagr_pct, 1, "%"), "Revenue growth the current EV requires under the assumptions below (reverse DCF, bisection-solved)."], ["Consensus growth (FY0/FY1 blend)", pfFmt(cur.consensus_rev_growth_pct, 1, "%")], ["Delivered 3y CAGR", pfFmt(cur.revenue_cagr_3y_pct, 1, "%")], ["Gap vs consensus", pfSign(bm.gap_vs_consensus_pp, 1, "pp"), "Positive = the price demands MORE than analysts model."], ["Gap vs history", pfSign(bm.gap_vs_history_pp, 1, "pp")], ["Required FCF margin", pfFmt(cur.required_fcf_margin_pct, 1, "%")], ["FCF margin now / best-3y", `${pfFmt(cur.fcf_margin_ttm_pct, 1, "%")} / ${pfFmt(cur.fcf_margin_best_pct, 1, "%")}`]]
+    items: [["Market cap", pfBig(cur.market_cap)], ["Enterprise value", pfBig(cur.enterprise_value)], ["Revenue (TTM)", pfBig(cur.revenue_ttm)], ["Implied revenue CAGR", `${cur.implied_edge || ""}${pfFmt(cur.implied_rev_cagr_pct, 1, "%")}`, "Revenue growth the current EV requires under the assumptions below (reverse DCF, bisection-solved)."], ["Consensus growth (FY0/FY1 blend)", pfFmt(cur.consensus_rev_growth_pct, 1, "%")], ["Delivered 3y CAGR", pfFmt(cur.revenue_cagr_3y_pct, 1, "%")], ["Gap vs consensus", pfSign(bm.gap_vs_consensus_pp, 1, "pp"), "Positive = the price demands MORE than analysts model."], ["Gap vs history", pfSign(bm.gap_vs_history_pp, 1, "pp")], ["Required FCF margin", `${cur.required_edge || ""}${pfFmt(cur.required_fcf_margin_pct, 1, "%")}`], ["FCF margin now / best-3y", `${pfFmt(cur.fcf_margin_ttm_pct, 1, "%")} / ${pfFmt(cur.fcf_margin_best_pct, 1, "%")}`]]
   }), /*#__PURE__*/React.createElement("div", {
     className: "pf-asm"
   }, /*#__PURE__*/React.createElement("span", {
@@ -18043,7 +18097,7 @@ function PfComponentDetail({
     key: i,
     className: "pf-check-item"
   }, "\u2610 ", t)))), k === "valuation_stretch" && /*#__PURE__*/React.createElement(PfKv, {
-    items: [["Forward P/E", pfFmt(cur.forward_pe, 1, "×")], ["EV/Revenue", pfFmt(cur.ev_to_revenue, 1, "×")], ["EV/EBITDA", pfFmt(cur.ev_to_ebitda, 1, "×")], ["PEG", pfFmt(cur.peg, 2)], ["Price/FCF", pfFmt(cur.price_to_fcf, 1, "×")], ["FCF yield", pfFmt(cur.fcf_yield_pct, 2, "%")], ["EV/S percentile (own 3y, trailing)", pfFmt(bm.evs_hist_pctile, 0)], ["P/E percentile (own 3y, trailing)", pfFmt(bm.pe_hist_pctile, 0)], ["vs peers (fwd P/E pctile)", bm.peer_fwd_pe_pctile != null ? `${Math.round(bm.peer_fwd_pe_pctile)} (median ${pfFmt(bm.peer_median_fwd_pe, 1, "×")})` : null], ["Multiple expansion 30/90/180d", bm.evs_expansion_pct ? `${pfSign(bm.evs_expansion_pct.d30, 0)} / ${pfSign(bm.evs_expansion_pct.d90, 0)} / ${pfSign(bm.evs_expansion_pct.d180, 0)}` : null]]
+    items: [["Forward P/E", pfFmt(cur.forward_pe, 1, "×")], ["EV/Revenue", pfFmt(cur.ev_to_revenue, 1, "×")], ["EV/EBITDA", pfFmt(cur.ev_to_ebitda, 1, "×")], ["PEG", pfFmt(cur.peg, 2)], ["Price/FCF", pfFmt(cur.price_to_fcf, 1, "×")], ["FCF yield", pfFmt(cur.fcf_yield_pct, 2, "%")], [`EV/S percentile (own ${bm.evs_hist_years || 3}y, trailing)`, pfFmt(bm.evs_hist_pctile, 0), "Needs a year of daily multiples from SEC filings; a foreign filer without them shows none."], [`P/E percentile (own ${bm.evs_hist_years || 3}y, trailing)`, pfFmt(bm.pe_hist_pctile, 0)], ["vs peers (fwd P/E pctile)", bm.peer_fwd_pe_pctile != null ? `${Math.round(bm.peer_fwd_pe_pctile)} (median ${pfFmt(bm.peer_median_fwd_pe, 1, "×")})` : null], ["Multiple expansion 30/90/180d", bm.evs_expansion_pct ? `${pfSign(bm.evs_expansion_pct.d30, 0)} / ${pfSign(bm.evs_expansion_pct.d90, 0)} / ${pfSign(bm.evs_expansion_pct.d180, 0)}` : null]]
   }), k === "expectations_gap" && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(PfKv, {
     items: [["Consensus EPS (this qtr)", cur.consensus_eps != null ? `$${Number(cur.consensus_eps).toFixed(2)} (${cur.consensus_eps_analysts || "?"} analysts)` : null], ["Consensus revenue", pfBig(cur.consensus_revenue)], ["EPS revisions 7/30/90d", cur.eps_rev_pct ? `${pfSign(cur.eps_rev_pct.d7)} / ${pfSign(cur.eps_rev_pct.d30)} / ${pfSign(cur.eps_rev_pct.d90)}` : null], ["Up / down revisions (30d)", cur.revisions_up_30d != null ? `${cur.revisions_up_30d} / ${cur.revisions_down_30d}` : null], ["Estimate dispersion", pfFmt(cur.eps_dispersion_pct, 1, "%"), "(high − low) / |avg|. TIGHT dispersion = a crowded single-point consensus."], ["Required acceleration", pfSign(cur.required_accel_pp, 1, "pp"), "Consensus quarter growth minus the growth actually delivered last quarter."]]
   }), /*#__PURE__*/React.createElement("div", {
@@ -18149,15 +18203,20 @@ function PerfectionCard({
     if (bust) u += `&_r=${bust}`;
     return u;
   };
+  const still = useStillOn(ticker);
   const load = (withAsm, bust) => {
     setLoading(true);
     setErr(null);
     sharedJson(apiFetch, url(withAsm, bust), 10 * 60 * 1000).then(x => {
-      setD(x);
-      setLoading(false);
+      if (still()) {
+        setD(x);
+        setLoading(false);
+      }
     }).catch(e => {
-      setErr(String(e));
-      setLoading(false);
+      if (still()) {
+        setErr(String(e));
+        setLoading(false);
+      }
     });
   };
   useEffect(() => {

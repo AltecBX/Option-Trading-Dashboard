@@ -265,8 +265,10 @@ function StEmpty({
 // Shared polling loader. One place so all three tabs behave identically:
 // fetch on mount, refetch on an interval, skip the refetch while the tab is
 // hidden, and never let a slow response from an old request overwrite a new
-// one (the sequence guard).
-function useStFeed(apiFetch, url, refreshMs) {
+// one (the sequence guard). `about` is what the page puts its name on: when
+// it changes, the old answer is taken off at once, so one symbol's figures
+// never stand under another's name while the new ones load or fail (v5.51).
+function useStFeed(apiFetch, url, refreshMs, about) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -279,7 +281,7 @@ function useStFeed(apiFetch, url, refreshMs) {
       const d = await r.json();
       if (mine !== seq.current) return null; // a newer request won
       setData(d);
-      setErr(d && d.error && d.ok === false ? d.error : null);
+      setErr(d && d.error && (d.ok === false || !r.ok) ? d.error : null);
       return d;
     } catch (e) {
       if (mine === seq.current) setErr(String(e && e.message ? e.message : e));
@@ -288,6 +290,10 @@ function useStFeed(apiFetch, url, refreshMs) {
       if (mine === seq.current) setBusy(false);
     }
   }, [apiFetch, url]);
+  useEffect(() => {
+    setData(null);
+    setErr(null);
+  }, [about]);
   useEffect(() => {
     load(false);
     if (!refreshMs) return undefined;
@@ -970,7 +976,7 @@ function GexBars({
       className: "gx-strike",
       role: "cell",
       title: spot ? `${stNum((r.strike / spot - 1) * 100, 1)}% from the last price of $${stNum(spot, 2)}.` : ""
-    }, stNum(r.strike, r.strike >= 100 ? 0 : 2)), /*#__PURE__*/React.createElement("div", {
+    }, stNum(r.strike, r.strike >= 100 && Number.isInteger(r.strike) ? 0 : 2)), /*#__PURE__*/React.createElement("div", {
       className: "gx-track",
       role: "cell",
       title: mode === "oi" ? `Strike ${stNum(r.strike, 2)}: ${(r.call_oi || 0).toLocaleString()} call contracts and ${(r.put_oi || 0).toLocaleString()} put contracts open, ${(r.total_oi || 0).toLocaleString()} in total.` : `Strike ${stNum(r.strike, 2)}: calls ${stMoney(r.call_gex)}, puts ${stMoney(r.put_gex)}, net ${stMoney(r.net_gex)} of dealer delta per 1% move.`
@@ -1317,7 +1323,7 @@ function GexTab({
     err,
     busy,
     reload
-  } = useStFeed(apiFetch, url, 60000);
+  } = useStFeed(apiFetch, url, 60000, symbol);
 
   // A new underlying invalidates the expiry: last week's Friday does not
   // exist on every chain, and asking for it silently returns the nearest.

@@ -377,11 +377,13 @@ function PDIntraday({
   const [progress, setProgress] = useState(null);
   const [err, setErr] = useState(null);
   const pollRef = useRef(null);
+  const still = useStillOn(ticker);
   useEffect(() => {
     setRes(null);
     setErr(null);
+    setProgress(null);
     apiFetch(`/api/patterns/intraday?symbol=${encodeURIComponent(ticker)}`).then(r => r.json()).then(d => {
-      if (d && d.sequences) setRes(d);
+      if (still() && d && d.sequences) setRes(d);
     }).catch(() => {});
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
@@ -400,6 +402,7 @@ function PDIntraday({
         symbol: ticker
       })
     }).then(r => r.json()).then(d => {
+      if (!still()) return;
       if (!d.job) {
         setProgress(null);
         setErr(d.error || "could not start");
@@ -407,6 +410,7 @@ function PDIntraday({
       }
       pollRef.current = setInterval(() => {
         apiFetch(`/api/patterns/intraday?job=${d.job}`).then(r => r.json()).then(s => {
+          if (!still()) return;
           if (s.progress) setProgress(s.progress);
           if (s.status === "done" || s.status === "error") {
             clearInterval(pollRef.current);
@@ -417,8 +421,10 @@ function PDIntraday({
         }).catch(() => {});
       }, 1500);
     }).catch(e => {
-      setProgress(null);
-      setErr(String(e));
+      if (still()) {
+        setProgress(null);
+        setErr(String(e));
+      }
     });
   };
   return /*#__PURE__*/React.createElement("div", {
@@ -470,15 +476,19 @@ function PatternDiscoveryCard({
   const [filter, setFilter] = useState("all");
   const [watches, setWatches] = useState([]);
   const symRef = useRef(null);
+  const still = useStillOn(ticker);
   const load = sym => {
     setLoading(true);
     setErr(null);
     apiFetch(`/api/patterns?symbol=${encodeURIComponent(sym)}`).then(r => r.json()).then(d => {
+      if (!still()) return;
       setLoading(false);
       if (d.error) setErr(d.error);else setData(d);
     }).catch(e => {
-      setLoading(false);
-      setErr(String(e));
+      if (still()) {
+        setLoading(false);
+        setErr(String(e));
+      }
     });
   };
   const loadWatches = () => {
@@ -487,6 +497,7 @@ function PatternDiscoveryCard({
   useEffect(() => {
     if (ticker && ticker !== symRef.current) {
       symRef.current = ticker;
+      setData(null);
       load(ticker);
     }
     loadWatches();

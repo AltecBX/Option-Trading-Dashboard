@@ -1488,12 +1488,12 @@ function App() {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (j.error) throw new Error(j.error);
-      setEmaBacktest(j);
+      if (emaStill()) setEmaBacktest(j);
     } catch (err) {
       console.warn("ema backtest failed:", err);
-      setEmaBacktestError(err.message || "Backtest failed");
+      if (emaStill()) setEmaBacktestError(err.message || "Backtest failed");
     } finally {
-      setEmaBacktestRunning(false);
+      if (emaStill()) setEmaBacktestRunning(false);
     }
   };
 
@@ -1530,6 +1530,7 @@ function App() {
             error: String(e)
           };
         }
+        if (!emaScanStill()) return; // LONG or SHORT was switched: these rows are the other one's
         setEmaScanProgress({
           done: i + 1,
           total: symbols.length
@@ -1541,9 +1542,9 @@ function App() {
       setEmaScanAt(Date.now());
     } catch (err) {
       console.warn("ema scan failed:", err);
-      setEmaScanError(err.message || "Scan failed");
+      if (emaScanStill()) setEmaScanError(err.message || "Scan failed");
     } finally {
-      setEmaScanRunning(false);
+      if (emaScanStill()) setEmaScanRunning(false);
     }
   };
   // "Run all scanners" (v3.98) — one button for the whole Scanners tab.
@@ -2276,9 +2277,9 @@ function App() {
       // the refresh to fire across 13:30-21:00 UTC, i.e. roughly 9:30am
       // - 5:00pm ET regardless of DST.
       const inMarketHours = utcH >= 13 && utcH <= 21 && now.getUTCDay() >= 1 && now.getUTCDay() <= 5;
-      if (inMarketHours) {
-        setDataVersion(v => v + 1);
-      }
+      // refreshData asks the server; dataVersion only redraws what is
+      // already here, so the "auto 5m" figures never changed (v5.51).
+      if (inMarketHours) refreshData();
     }), autoRefreshSec * 1000);
     return () => clearInterval(id);
   }, [autoRefreshSec]);
@@ -3511,19 +3512,34 @@ function App() {
     total: 0
   });
   const [emaScanAt, setEmaScanAt] = useState(null);
-  // Reset backtest when ticker changes.
+  // What each result was asked for, so a late answer to an earlier question
+  // is dropped (v5.51), and a result is cleared when its question changes.
+  // "Running" is cleared too: that answer is no longer wanted.
+  const emaStill = useStillOn(ticker, emaDirection, emaFast);
   useEffect(() => {
     setEmaBacktest(null);
     setEmaBacktestError(null);
-  }, [ticker]);
-
-  // Reset research caches when ticker changes — they're per-symbol.
+    setEmaBacktestRunning(false);
+  }, [ticker, emaDirection, emaFast]);
+  const emaScanStill = useStillOn(emaDirection, emaFast);
+  useEffect(() => {
+    setEmaScan({});
+    setEmaScanAt(null);
+    setEmaScanError(null);
+    setEmaScanRunning(false);
+  }, [emaDirection, emaFast]);
+  const ladderStill = useStillOn(ticker);
   useEffect(() => {
     setEarningsLadder(null);
     setEarningsError(null);
+    setEarningsLoading(false);
+  }, [ticker]);
+  const backtestStill = useStillOn(ticker, backtestStrategy, backtestWeeks);
+  useEffect(() => {
     setBacktest(null);
     setBacktestError(null);
-  }, [ticker]);
+    setBacktestLoading(false);
+  }, [ticker, backtestStrategy, backtestWeeks]);
   useEffect(() => {
     setManualCallStrike(null);
     setManualPutStrike(null);
@@ -8274,18 +8290,10 @@ function App() {
     title: "Long = uptrend pullback to fast EMA. Short = downtrend bounce to fast EMA."
   }, /*#__PURE__*/React.createElement("button", {
     className: emaDirection === "long" ? "active up" : "",
-    onClick: () => {
-      setEmaDirection("long");
-      setEmaBacktest(null);
-      setEmaScan({});
-    }
+    onClick: () => setEmaDirection("long")
   }, "LONG"), /*#__PURE__*/React.createElement("button", {
     className: emaDirection === "short" ? "active down" : "",
-    onClick: () => {
-      setEmaDirection("short");
-      setEmaBacktest(null);
-      setEmaScan({});
-    }
+    onClick: () => setEmaDirection("short")
   }, "SHORT")))), /*#__PURE__*/React.createElement("div", {
     className: "ema-params-row"
   }, /*#__PURE__*/React.createElement("div", {
@@ -8302,7 +8310,6 @@ function App() {
     onChange: e => {
       const v = Math.max(2, Math.min(50, parseInt(e.target.value) || 9));
       setEmaFast(v);
-      setEmaBacktest(null);
     }
   }))), /*#__PURE__*/React.createElement("div", {
     className: "ema-section"
@@ -9504,11 +9511,12 @@ function App() {
         const r = await apiFetch(`/api/earnings_ladder?symbol=${encodeURIComponent(ticker)}&n=8`);
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const data = await r.json();
+        if (!ladderStill()) return;
         if (data.error) setEarningsError(data.error);else setEarningsLadder(data);
       } catch (e) {
-        setEarningsError(e.message || "Request failed");
+        if (ladderStill()) setEarningsError(e.message || "Request failed");
       } finally {
-        setEarningsLoading(false);
+        if (ladderStill()) setEarningsLoading(false);
       }
     }
   }, earningsLoading ? "Loading…" : earningsLadder ? "Refresh" : "Run analysis")), !earningsLadder && !earningsError && !earningsLoading && /*#__PURE__*/React.createElement("div", {
@@ -9627,11 +9635,12 @@ function App() {
         const r = await apiFetch(`/api/backtest?symbol=${encodeURIComponent(ticker)}&strategy=${backtestStrategy}&weeks=${backtestWeeks}&delta=0.20`);
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const data = await r.json();
+        if (!backtestStill()) return;
         if (data.error) setBacktestError(data.error);else setBacktest(data);
       } catch (e) {
-        setBacktestError(e.message || "Request failed");
+        if (backtestStill()) setBacktestError(e.message || "Request failed");
       } finally {
-        setBacktestLoading(false);
+        if (backtestStill()) setBacktestLoading(false);
       }
     }
   }, backtestLoading ? "Running…" : backtest ? "Refresh" : "Run backtest"))), !backtest && !backtestError && !backtestLoading && /*#__PURE__*/React.createElement("div", {
@@ -9816,8 +9825,8 @@ function App() {
   }, (() => {
     if (!calls.length && !puts.length) return null;
     // Per-strike GEX in dollars-per-1%-move terms.
-    // Convention used here (SqueezeMetrics-style): assume dealers
-    // are SHORT calls and LONG puts (customers buy calls, sell puts).
+    // Convention used here, the standard one gex_engine.py also uses:
+    // dealers are LONG calls and SHORT puts (customers sell calls, buy puts).
     //   GEX(K)_call = +gamma * call_OI * 100 * spot * spot * 0.01
     //   GEX(K)_put  = -gamma * put_OI  * 100 * spot * spot * 0.01
     //   Total = sum of both
@@ -9847,17 +9856,18 @@ function App() {
     // Gamma flip — strike where cumulative GEX from low strikes
     // crosses zero. Below flip, dealers are net negative gamma
     // (vol-amplifying); above flip they're net positive (dampening).
+    // It has to have been negative first (v5.51): a chain whose lowest
+    // strikes have no open interest starts at zero, which is no crossing.
     let cum = 0,
+      beenNegative = false,
       flipStrike = null;
-    for (let i = 0; i < gex.length; i++) {
-      cum += gex[i].value;
-      if (flipStrike == null && cum >= 0 && totalGex !== 0) {
-        flipStrike = gex[i].strike;
+    for (const g of gex) {
+      cum += g.value;
+      if (cum < 0) beenNegative = true;else if (cum > 0 && beenNegative) {
+        flipStrike = g.strike;
         break;
       }
     }
-    // If totalGex is positive but starts already positive, flip is below the chain.
-    // If totalGex is negative, no flip in chain.
 
     // Top contributing strikes by abs magnitude.
     const topStrikes = [...gex].filter(g => g.value !== 0).sort((a, b) => Math.abs(b.value) - Math.abs(a.value)).slice(0, 5);
@@ -9899,7 +9909,7 @@ function App() {
       className: "gex-refresh"
     }, /*#__PURE__*/React.createElement("button", {
       className: "gex-refresh-btn",
-      onClick: () => setDataVersion(v => v + 1),
+      onClick: refreshData,
       disabled: loading,
       title: "Refresh chain now"
     }, loading ? "…" : "↻"), /*#__PURE__*/React.createElement("select", {
@@ -9959,7 +9969,7 @@ function App() {
       }, fmtGex(g.value)));
     }))), /*#__PURE__*/React.createElement("div", {
       className: "gex-disclaimer"
-    }, "Convention: dealers short calls, long puts (typical). GEX values are estimates."));
+    }, "Convention: dealers long calls, short puts (typical). GEX values are estimates."));
   })()), /*#__PURE__*/React.createElement(CardErrorBoundary, {
     label: "Volatility skew"
   }, /*#__PURE__*/React.createElement(VolSkewCard, {
