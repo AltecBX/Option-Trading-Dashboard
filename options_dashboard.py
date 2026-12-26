@@ -7706,7 +7706,7 @@ def build_watchlist_earnings(days: int = 14) -> dict:
         except Exception:
             pass
 
-    bulk = _bulk_earnings_map(days)
+    bulk = dict(_bulk_earnings_map(days) or {})      # added to below; the cached one is shared (v5.51)
     # ALWAYS merge the board's per-symbol next_earnings dates for watchlist
     # names the bulk feed missed. The bulk Calendars() feed can come back
     # empty OR non-empty-but-with-zero-watchlist-overlap (it's a global list),
