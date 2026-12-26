@@ -199,6 +199,30 @@ class TestPeerSelection(PeersBase):
         self.assertLessEqual(len(g["peers"]), P.MAX_GROUP)
 
 
+class TestAPeerFarBehindItsFilings(PeersBase):
+    def test_it_is_no_yardstick(self):
+        # v5.51: Citigroup's data stopped at December 2025 a year later.
+        import fundamentals as F
+        saved = F.company_facts, F.reports_missing, P._QUOTE_FN
+        quarter = [("01-01", "03-31"), ("04-01", "06-30"), ("07-01", "09-30"), ("10-01", "12-31")]
+        rows = lambda v: [{"start": f"2025-{a}", "end": f"2025-{b}", "val": v, "form": "10-Q",
+                           "filed": "2026-02-20"} for a, b in quarter]
+        F.company_facts = lambda s, *a, **k: {"entityName": "Citi", "facts": {
+            "us-gaap": {"EarningsPerShareDiluted": {"units": {"USD/shares": rows(1.5)}},
+                        "NetIncomeLoss": {"units": {"USD": rows(3e9)}}},
+            "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+                {"end": "2026-01-31", "val": 1.8e9, "filed": "2026-02-20"}]}}}}}
+        P._QUOTE_FN = lambda s: {"price": 100.0}
+        gone = []
+        F.reports_missing = lambda s, f: gone
+        try:
+            self.assertAlmostEqual(6.0, P.member_metrics("C")["eps_ttm"])
+            gone = [{"form": "10-Q", "date": "2026-08-06"}, {"form": "10-Q", "date": "2026-05-07"}]
+            self.assertIsNone(P.member_metrics("C"))
+        finally:
+            F.company_facts, F.reports_missing, P._QUOTE_FN = saved
+
+
 class TestBuild(PeersBase):
     def setUp(self):
         super().setUp()

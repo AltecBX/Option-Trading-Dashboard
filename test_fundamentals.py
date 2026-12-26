@@ -1147,6 +1147,57 @@ class TestNothingOldAsCurrent(unittest.TestCase):
             SH.get = saved
 
 
+class TestReportsSecsDataLacks(unittest.TestCase):
+    """v5.51: in December 2026 Company Facts held none of Citigroup's three
+    10-Qs of the year, and the app rated the bank on December 2025."""
+
+    def setUp(self):
+        self.saved = (F._sec, F.company_facts)
+        rows = [dict(fact("2025-01-01", "2025-12-31", 14e9, form="10-K", filed="2026-02-20"), accn="A-10K")]
+        self.facts = facts(us_gaap={"NetIncomeLoss": concept("USD", rows), **four_quarters(
+            "EarningsPerShareDiluted", "USD/shares", [1.5] * 4)})
+        F.company_facts = lambda s, *a, **k: self.facts
+        self.list = [{"form": "8-K", "date": "2026-10-14", "accession": "X"},
+                     {"form": "10-K", "date": "2026-02-20", "accession": "A-10K"}]
+        outer = self
+
+        class Sec:
+            def __getattr__(self, name):
+                return getattr(outer.saved[0], name)
+
+            def filings(self, _s):
+                return outer.list
+        F._sec = Sec()
+
+    def tearDown(self):
+        F._sec, F.company_facts = self.saved
+
+    def test_nothing_missing(self):
+        out = F.fundamentals("C")
+        self.assertTrue(out["ok"])
+        self.assertEqual("", out["reports_note"])
+
+    def test_one_missing_is_said(self):
+        self.list.insert(0, {"form": "10-Q", "date": "2026-05-07", "accession": "Q1"})
+        out = F.fundamentals("C")
+        self.assertTrue(out["ok"])
+        self.assertIn("filed 2026-02-20", out["reports_note"])
+        self.assertIn("10-Q filed 2026-05-07 is not in it", out["reports_note"])
+
+    def test_two_missing_is_no_answer(self):
+        self.list[:0] = [{"form": "10-Q", "date": "2026-08-06", "accession": "Q2"},
+                         {"form": "10-Q", "date": "2026-05-07", "accession": "Q1"}]
+        out = F.fundamentals("C")
+        self.assertFalse(out["ok"])
+        self.assertIn("The 2 filed since, the newest a 10-Q on 2026-08-06", out["reason"])
+        self.assertIsNone(out["metrics"]["eps"]["value"])
+
+    def test_todays_report_is_given_time(self):
+        today = F.date.today().isoformat()
+        self.list.insert(0, {"form": "10-Q", "date": today, "accession": "Q9"})
+        self.assertEqual("", F.fundamentals("C")["reports_note"])
+
+
 class TestConceptScopeVersusCoverage(unittest.TestCase):
     """Citigroup tags both `NoninterestExpense` (the total) and
     `OtherNoninterestExpense` (one line inside it), both ending on the same

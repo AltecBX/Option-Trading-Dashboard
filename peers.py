@@ -303,6 +303,8 @@ def member_metrics(symbol: str) -> dict | None:
     facts = _fund.facts_today(sym)
     if not facts or not _fund.eligibility(facts)["ok"]:
         return None
+    if len(_fund.reports_missing(sym, facts)) > 1:
+        return None          # half a year behind its own filings (v5.51): no yardstick
     rev = _fund.metric(facts, "revenue")
     eps = _fund.metric(facts, "eps")
     ni = _fund.metric(facts, "net_income")

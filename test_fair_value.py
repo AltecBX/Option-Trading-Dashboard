@@ -171,6 +171,19 @@ class TestFairValueCombination(unittest.TestCase):
         self.assertGreater(got["MODERATE"], got["LOW"])
         self.assertGreater(got["LOW"], got["UNRELIABLE"])
 
+    def test_a_cap_put_on_afterwards_lowers_the_buy_zone(self):
+        # v5.51: the cross-check's cap was handed the whole valuation where the
+        # confidence belongs, found no level in it and changed nothing.
+        ms = [{**m, "bear": 60.0} for m in self.methods((100.0, 105.0))]
+        fair = FV.fair_value(ms, price=90.0)
+        self.assertEqual("HIGH", fair["confidence_level"])
+        low = FV.cap_fair_value(fair, "LOW", "Its newest report is missing.")
+        self.assertEqual("LOW", low["confidence_level"])
+        self.assertLess(low["buy_zone"], fair["buy_zone"])
+        self.assertGreater(low["premium_to_buy_zone_pct"], fair["premium_to_buy_zone_pct"])
+        self.assertIn("newest report is missing", low["confidence"]["reason"])
+        self.assertIs(low, FV.cap_fair_value(low, "MODERATE"), "never raised")
+
     def test_buy_zone_falls_when_confidence_falls(self):
         high = FV.fair_value(self.methods((100.0, 105.0)), price=90.0)
         low = FV.fair_value(self.methods((100.0, 260.0)), price=90.0)

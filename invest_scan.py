@@ -988,6 +988,7 @@ def _assemble(sym: str, fund: dict, prov: dict) -> dict:
         "entity_name": fund.get("entity_name") or "",
         "cik": fund.get("cik"),
         "unavailable_reason": "" if fund.get("ok") else (fund.get("reason") or ""),
+        "reports_note": fund.get("reports_note") or "",
 
         "price": price,
         "shares_outstanding": shares_out,
@@ -3085,11 +3086,13 @@ def payload(symbol: str, force: bool = False, years: int = 3) -> dict:
                 f"one it publishes in its own filing tables by {worst:,.0f}%. "
                 f"Until that is explained the valuation built on the rebuilt "
                 f"figure is not treated as reliable.")
-        out["fair_value"] = fv.cap_confidence(out["fair_value"], "LOW", note) \
-            if hasattr(fv, "cap_confidence") else {
-                **out["fair_value"],
-                "confidence": {**(out["fair_value"].get("confidence") or {}),
-                               "level": "LOW", "reason": note}}
+        out["fair_value"] = fv.cap_fair_value(out["fair_value"], "LOW", note, cfg)
+    # One report SEC's data does not have yet (v5.51): said first, and the
+    # valuation built on the older one is not trusted beyond LOW.
+    if out.get("reports_note"):
+        out["verdict"] = {**out["verdict"], "reasons":
+                          [out["reports_note"]] + list(out["verdict"].get("reasons") or [])}
+        out["fair_value"] = fv.cap_fair_value(out["fair_value"], "LOW", out["reports_note"], cfg)
     out["expected_return"] = expected_return_block(out, vhist, facts,
                                                    peer_payload, cfg, probs,
                                                    reit=out.get("reit"))

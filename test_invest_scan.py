@@ -975,6 +975,37 @@ class TestPhase3Payload(Phase3Base):
             self.assertTrue(p["entry"]["what_would_change"])
 
 
+class TestReportsMissingFromSecsData(Phase3Base):
+    """v5.51: Citigroup, December 2026. One missing report is a caution; two
+    is no answer."""
+
+    def missing(self, n):
+        saved = F.reports_missing
+        self.addCleanup(lambda: setattr(F, "reports_missing", saved))
+        days = ["2026-11-05", "2026-08-06"][-n:]
+        F.reports_missing = lambda s, f: [{"form": "10-Q", "date": d, "after": "2026-05-07"} for d in days]
+        S._MEM.clear()
+        return S.payload(self.SYM)
+
+    def test_one_missing_caps_the_valuation_and_says_so_first(self):
+        S._MEM.clear()
+        before = S.payload(self.SYM)["fair_value"]
+        p = self.missing(1)
+        self.assertTrue(p["ok"])
+        self.assertIn("10-Q filed 2026-08-06 is not in it", p["verdict"]["reasons"][0])
+        self.assertIn(p["fair_value"]["confidence_level"], ("LOW", "UNRELIABLE"))
+        self.assertLessEqual(p["fair_value"]["buy_zone"], before["buy_zone"])
+
+    def test_two_missing_is_not_rated(self):
+        p = self.missing(2)
+        self.assertFalse(p["ok"])
+        self.assertIn("Nothing is rated until SEC adds them", p["unavailable_reason"])
+        self.assertIsNone(p["eps_ttm"])
+        self.assertIsNone(p["market_cap"])
+        self.assertFalse(p["fair_value"]["available"])
+        self.assertEqual("INSUFFICIENT DATA", p["verdict"]["verdict"])
+
+
 class TestPhase3Snapshot(Phase3Base):
     def test_the_daily_row_records_the_state_that_produced_the_answer(self):
         S.payload(self.SYM, force=True)

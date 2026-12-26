@@ -2082,16 +2082,55 @@ def _weighed_covers(symbol: str | None, newest: str) -> dict | None:
             "source": "SEC filings (cover page)", "reason": ""}
 
 
+def reports_missing(symbol: str, facts: dict) -> list[dict]:
+    """The 10-Qs and 10-Ks this company has filed since the newest one in its
+    Company Facts, newest first (v5.51). SEC's machine-readable data can lack
+    them for months: in December 2026 it had none of Citigroup's three 10-Qs
+    of the year. The last three days are left out, while SEC catches up."""
+    if _sec is None:
+        return []
+    try:
+        import share_history as _sh
+        have = _sh._filings(facts)                       # noqa: SLF001
+        newest = max((m["filed"] for m in have.values()), default="")
+        settled = (date.today() - timedelta(days=3)).isoformat()
+        return [{"form": r["form"], "date": r["date"], "after": newest}
+                for r in (_sec.filings(symbol) if newest else [])
+                if r.get("form") in ("10-Q", "10-K", "10-KT")
+                and r.get("accession") not in have and newest < r["date"] <= settled]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def missing_note(gone: list) -> str:
+    """What `reports_missing` found, for the page. "" when nothing."""
+    if not gone:
+        return ""
+    many = len(gone) > 1
+    return (f"SEC's machine-readable data for this company stops at the report "
+            f"filed {gone[-1]['after']}. "
+            + (f"The {len(gone)} filed since, the newest a {gone[0]['form']} on "
+               f"{gone[0]['date']}, are" if many else
+               f"The {gone[0]['form']} filed {gone[0]['date']} is")
+            + " not in it, so its earnings and balance sheet here are out of date.")
+
+
 def fundamentals(symbol: str, as_of: str | None = None) -> dict:
     """Everything Phase 1 needs from the filings, for one ticker."""
     facts = facts_today(symbol)
     elig = eligibility(facts)
+    gone = reports_missing(symbol, facts) if elig["ok"] and as_of is None else []
+    if len(gone) > 1:
+        # Half a year of reports is more than a caution: nothing built on what
+        # is left describes the company the price is for.
+        elig = {"ok": False, "reason": missing_note(gone) + " Nothing is rated until SEC adds them."}
     out = {"symbol": (symbol or "").upper(), "ok": elig["ok"],
            "reason": elig["reason"], "schema": SCHEMA_VERSION,
            "source": "SEC EDGAR Company Facts (XBRL)",
            "entity_name": (facts or {}).get("entityName") or "",
            "cik": (facts or {}).get("_cik"),
            "fetched_ts": (facts or {}).get("_fetched_ts"),
+           "reports_note": missing_note(gone),
            "metrics": {}}
     if not elig["ok"]:
         for name in CONCEPTS:
