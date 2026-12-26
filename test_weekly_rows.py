@@ -191,6 +191,10 @@ class NoLivePrice(unittest.TestCase):
         p, closes = self.payload(True)
         self.assertAlmostEqual(closes["2026-12-18"], p["current"]["baseline"])
 
+    def test_without_a_chain_the_expiry_is_still_a_trading_day(self):
+        # Friday is Christmas: that week's options end on Thursday.
+        self.assertEqual("2026-12-24", self.payload(False)[0]["expiration"])
+
 
 if __name__ == "__main__":
     unittest.main()

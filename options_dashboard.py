@@ -4210,6 +4210,10 @@ def build_payload(
     # history and the live chain — not a fixed delta, and not the worst
     # thing the stock ever did. Never fatal: a failure here leaves the
     # panel on its own numbers rather than taking the whole payload down.
+    # No chain read: the week's expiry by the calendar, Thursday when that
+    # Friday is a holiday (v5.51).
+    import market_calendar as _mktcal
+    week_exp = _mktcal.weekly_expiry(_mktcal.expiry_friday(target_fri)).isoformat()
     sell_plan = None
     try:
         import weekly_sell
@@ -4218,7 +4222,7 @@ def build_payload(
             bars=daily,
             calls=calls,
             puts=puts,
-            expiration=exp or target_fri.strftime("%Y-%m-%d"),
+            expiration=exp or week_exp,
             earnings_date=earnings_date,
         )
     except Exception as exc:  # noqa: BLE001
@@ -4254,7 +4258,7 @@ def build_payload(
     return {
         "ticker": ticker.upper(),
         "fetchedAt": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "expiration": exp or target_fri.strftime("%Y-%m-%d"),
+        "expiration": exp or week_exp,
         "expirations": expirations,
         "baselineMode": "friday" if friday_baseline else "monday",
         "rows": rows,

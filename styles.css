@@ -12446,7 +12446,8 @@ a.tabsheet-btn.site { text-decoration: none; }
    a provenance line underneath it — that grey line is the honesty contract,
    so it is styled to be readable rather than hidden. */
 .inv-card .card-head { align-items: flex-start; }
-.inv-ctrl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.inv-card .card-head > div:first-child { flex: 1 1 360px; }
+.inv-card .inv-ctrl { display: flex; flex-flow: row wrap; gap: 8px; align-items: center; }
 .inv-sym { width: 90px; padding: 6px 9px; border-radius: var(--radius-sm);
   border: 1px solid var(--line-2); background: var(--bg-2); color: var(--fg);
   font: 700 13px var(--font-mono); letter-spacing: 0.04em; text-transform: uppercase; }
