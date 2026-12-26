@@ -1225,6 +1225,17 @@ function App() {
   // effect to fire and PUT the empty initial state, wiping the
   // server-side data.
   const watchlistDirtyRef = useRef(false);
+  // The list as the server last had it (v5.51). Only a list that differs is
+  // an edit of ours to save: a list just read from the server used to be
+  // written straight back, over whatever another device had saved meanwhile.
+  const serverListRef = useRef(null);
+  const listKey = (d) => JSON.stringify([d.symbols, d.tag_order || []]);
+  const adoptServerList = (data) => {
+    // Normalize away the transient `seeded` flag before storing.
+    const next = { version: 1, symbols: data.symbols, tag_order: data.tag_order || [] };
+    serverListRef.current = listKey(next);
+    setWatchlistData(next);
+  };
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -1255,8 +1266,7 @@ function App() {
             };
           });
         } else {
-          // Normalize away the transient `seeded` flag before storing.
-          setWatchlistData({ version: 1, symbols: data.symbols, tag_order: data.tag_order || [] });
+          adoptServerList(data);
         }
         // Only mark loaded after a SUCCESSFUL load. If we get here on a
         // failure path, watchlistLoaded stays false and the save effect
@@ -1274,7 +1284,7 @@ function App() {
               if (r.ok) {
                 const data = await r.json();
                 if (data && Array.isArray(data.symbols)) {
-                  setWatchlistData(data);
+                  adoptServerList(data);
                   setWatchlistLoaded(true);
                   return;
                 }
@@ -1289,7 +1299,7 @@ function App() {
     })();
     return () => { cancelled = true; };
   }, []);
-  // Debounced save: any change to watchlistData triggers a PUT after 600ms.
+  // Debounced save: any edit to watchlistData triggers a PUT after 600ms.
   // Don't save until initial load has completed (avoids overwriting server
   // with the empty initial state on first paint).
   //
@@ -1323,7 +1333,8 @@ function App() {
       // fetch-with-keepalive as the primary path and beacon fallback.
       const headers = { "Content-Type": "application/json" };
       if (cfg.apiKey) headers["X-API-Key"] = cfg.apiKey;
-      fetch(url, { method: "PUT", headers, body, keepalive: true })
+      // A browser refuses keepalive above 64 KB, and a long list is larger.
+      fetch(url, { method: "PUT", headers, body, keepalive: body.length < 60000 })
         .catch(() => {
           // best-effort beacon fallback (note: can't set headers, so
           // only works when API key gating is off)
@@ -1337,10 +1348,13 @@ function App() {
     if (!watchlistLoaded) return;
     // Mark a save as pending so the cross-device focus-refetch below knows
     // not to clobber local edits that haven't reached the server yet.
-    pendingSaveRef.current = true;
+    const key = listKey(watchlistData);
+    pendingSaveRef.current = key !== serverListRef.current;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    if (!pendingSaveRef.current) return;
     saveTimerRef.current = setTimeout(async () => {
       try {
+        serverListRef.current = null;   // unknown until this one is answered
         const r = await apiFetch("/api/watchlist", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -1358,14 +1372,15 @@ function App() {
               if (sr.ok) {
                 const sd = await sr.json();
                 if (sd && Array.isArray(sd.symbols)) {
-                  pendingSaveRef.current = false;
-                  setWatchlistData({ version: 1, symbols: sd.symbols, tag_order: sd.tag_order || [] });
+                  adoptServerList(sd);
                 }
               }
             } catch (_) {}
           }
         } else {
-          pendingSaveRef.current = false;
+          // An edit made while this was on its way is still to be saved.
+          serverListRef.current = key;
+          pendingSaveRef.current = listKey(latestWatchlistRef.current) !== key;
         }
       } catch (e) {
         console.error("Watchlist save error:", e);
@@ -1378,11 +1393,12 @@ function App() {
 
   // Flush on tab close / refresh / hide so rapid interactions don't
   // lose data. visibilitychange covers iOS Safari which doesn't always
-  // fire beforeunload.
+  // fire beforeunload. Only an unsaved edit is flushed (v5.51): a tab with
+  // nothing to say used to write its old list over one saved on the phone.
   useEffect(() => {
     if (!watchlistLoaded) return undefined;
-    const onUnload = () => flushWatchlist();
-    const onVis = () => { if (document.visibilityState === "hidden") flushWatchlist(); };
+    const onUnload = () => { if (pendingSaveRef.current) flushWatchlist(); };
+    const onVis = () => { if (document.visibilityState === "hidden") onUnload(); };
     window.addEventListener("beforeunload", onUnload);
     window.addEventListener("pagehide", onUnload);
     document.addEventListener("visibilitychange", onVis);
@@ -1402,7 +1418,7 @@ function App() {
     const refetch = async () => {
       if (pendingSaveRef.current || showWatchlistManager) return;
       try {
-        const r = await apiFetch("/api/watchlist");
+        const r = await apiFetch("/api/watchlist", { noCache: true });
         if (!r.ok) return;
         const data = await r.json();
         if (!data || !Array.isArray(data.symbols)) return;
@@ -1420,9 +1436,7 @@ function App() {
           flushWatchlist();
           return;
         }
-        if (JSON.stringify(incoming) !== JSON.stringify(local)) {
-          setWatchlistData(incoming);
-        }
+        if (listKey(incoming) !== listKey(local)) adoptServerList(incoming);
       } catch (_) { /* transient — ignore */ }
     };
     const onVis = () => { if (document.visibilityState === "visible") refetch(); };

@@ -114,6 +114,12 @@ class Page:
         (loc.last if last else loc.first).click()
         self.wait(wait)
 
+    def visible(self, yes):
+        """What the page is told when its tab is hidden or shown again."""
+        self.p.evaluate("""yes => { const set = (k, v) => Object.defineProperty(document, k, { value: v, configurable: true });
+            set('visibilityState', yes ? 'visible' : 'hidden'); set('hidden', !yes);
+            document.dispatchEvent(new Event('visibilitychange')); }""", yes)
+
     def symbol(self, sym, wait=900):
         """Type a symbol in the sidebar and press Enter."""
         self.p.evaluate("""s => { const i = document.querySelector('.sidebar input');
@@ -252,6 +258,44 @@ class ThePageTellsTheTruth(unittest.TestCase):
         page.click(f'.pd-head:has-text("{fall["sentence"][:60]}")')
         body = page.text(".pd-row.open .pd-stats")
         self.shows(body, f"avg MFE {pat['mae_avg']}%", f"avg MAE {pat['mfe_avg']}%")
+        self.assertFalse(page.errors, page.errors[:2])
+
+    # ── 7. one watchlist, two devices ─────────────────────────────────────
+    def test_an_open_tab_does_not_overwrite_the_phones_watchlist(self):
+        """Every tab wrote its whole list back when it was hidden or closed,
+        and again just after loading it, so a desktop left open undid what
+        the phone had added since."""
+        def server(*syms, starred=("AAPL",)):
+            return ans({"version": 1, "tag_order": [], "symbols": [
+                {"symbol": s, "tags": [], "notes": "", "preferred_strategy": None,
+                 "starred": s in starred, "added_at": 1} for s in syms]})
+
+        page = self.open(api={"/api/watchlist": server("AAPL", "TSLA"), "PUT /api/watchlist": ans({"ok": True})})
+
+        def saved():
+            return [{s["symbol"]: s["starred"] for s in json.loads(c["body"])["symbols"]}
+                    for c in page.calls("/api/watchlist", "PUT")]
+
+        self.assertEqual([], saved(), "a list just read from the server is not an edit")
+        page.api("/api/watchlist", server("AAPL", "TSLA", "NVDA"))       # the phone adds NVDA
+        page.visible(False)
+        page.p.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        page.wait(300)
+        self.assertEqual([], saved(), "a tab with no edits has nothing to write")
+        page.visible(True)
+        page.wait(900)
+        self.shows(page.text(".sb-manage-btn"), "Manage (3)")
+        self.assertEqual([], saved(), "the phone's list is not written back either")
+
+        # An edit here is saved, with the phone's symbol still in it.
+        page.click(".sb-pin-btn", wait=900)
+        self.assertEqual([{"AAPL": False, "TSLA": False, "NVDA": False}], saved())
+        # An edit is not lost when the page goes away before its save is due.
+        page.click(".sb-pin-btn", wait=50)
+        page.visible(False)
+        page.wait(100)
+        self.assertEqual({"AAPL": True, "TSLA": False, "NVDA": False}, saved()[-1])
+        self.assertEqual(2, len(saved()))
         self.assertFalse(page.errors, page.errors[:2])
 
 
