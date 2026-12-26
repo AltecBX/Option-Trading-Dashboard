@@ -508,6 +508,15 @@ class TestIntegrity(unittest.TestCase):
                                                        today="2026-08-18")]
         self.assertIn(A.CONTRACT_MISMATCH, kinds)
 
+    def test_the_recommended_put_is_right_whatever_ranked_first(self):
+        # v5.51: shares ranked first, the put was recommended and stored.
+        kinds = lambda structure: [f["finding"] for f in A.audit_history("SMPL", [row(
+            "2026-08-18", entry_verdict="SELL PORTFOLIO SECURED PUT", preferred_structure="SHARES",
+            recommended_contract={"structure": structure, "expiration": "2027-01-15",
+                                  "strike": 90.0, "bid": 2.0, "ask": 2.2})], today="2026-08-18")]
+        self.assertNotIn(A.CONTRACT_MISMATCH, kinds("PORTFOLIO SECURED PUT"))
+        self.assertIn(A.CONTRACT_MISMATCH, kinds("LEAPS"))
+
     def test_a_contract_whose_bid_is_above_its_ask_is_reported(self):
         bad = row("2026-08-18")
         bad["recommended_contract"].update({"bid": 3.0, "ask": 2.0})
