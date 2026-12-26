@@ -211,22 +211,44 @@ class TestMetrics(unittest.TestCase):
 
 class TestAverageBalance(unittest.TestCase):
     def test_average_uses_both_ends_of_the_year_when_both_exist(self):
-        facts = bank_facts()
-        facts["facts"]["us-gaap"]["StockholdersEquity"] = {
+        facts = {"facts": {"us-gaap": {"StockholdersEquity": {
             "units": {"USD": instants([10.0, 20.0, 30.0, 40.0, 50.0, 60.0,
-                                       70.0, 80.0])}}
+                                       70.0, 80.0])}}}}}
         avg = BM.average_balance(F, facts, "equity")
         # Latest is 80 at 2024-12-31; a year earlier is 40 at 2023-12-31.
         self.assertAlmostEqual(avg["value"], 60.0)
         self.assertIn("Average of", avg["basis"])
 
     def test_without_a_year_ago_reading_it_says_so(self):
-        facts = bank_facts()
-        facts["facts"]["us-gaap"]["StockholdersEquity"] = {
-            "units": {"USD": instants([10.0, 20.0])}}
+        facts = {"facts": {"us-gaap": {"StockholdersEquity": {
+            "units": {"USD": instants([10.0, 20.0])}}}}}
         avg = BM.average_balance(F, facts, "equity")
         self.assertAlmostEqual(avg["value"], 20.0)
         self.assertIn("closing balance rather than an average", avg["basis"])
+
+
+class TestReturnsAreOnCommonEquity(unittest.TestCase):
+    """v5.51: 6bn a year to the common shareholder, on 50bn of equity of which
+    10bn is preferred stock and 5.5bn goodwill and other intangibles."""
+
+    def test_the_preferred_stock_is_in_neither_denominator(self):
+        m = BM.metrics(F, bank_facts(preferred=10e9), price=100.0, shares_outstanding=1e9)
+        self.assertAlmostEqual(6 / 40 * 100, m["return_on_equity_pct"]["value"])
+        self.assertAlmostEqual(6 / 34.5 * 100, m["return_on_tangible_common_equity_pct"]["value"])
+
+    def test_insurers_and_brokers_use_the_same_helper(self):
+        import inspect
+        import broker_model
+        import insurance_model
+        for mod in (insurance_model, broker_model):
+            self.assertIn("bm.average_common(", inspect.getsource(mod.metrics), mod.__name__)
+
+    def test_an_unknown_preferred_claim_is_no_return(self):
+        # Bank of America tags no preferred balance and pays the dividends.
+        m = BM.metrics(F, bank_facts(preferred=None, preferred_dividends=4e8),
+                       price=100.0, shares_outstanding=1e9)
+        self.assertIsNone(m["return_on_equity_pct"]["value"])
+        self.assertIn("preferred", m["return_on_equity_pct"]["reason"])
 
 
 class TestJustifiedMultiple(unittest.TestCase):

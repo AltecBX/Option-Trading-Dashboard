@@ -1213,8 +1213,7 @@ def _annual_fact(gaap: dict, name: str, as_of: str | None) -> dict | None:
             "derived": False}
 
 
-# How far a twelve-month figure may end before the newest report it is read
-# beside. An average share count is often stated only in the annual report,
+# How far a figure may end before the newest report it is read beside. An average share count is often stated only in the annual report,
 # which is 280 days behind by the third quarter; anything past that is a tag
 # the filer has stopped using.
 _METRIC_MAX_LAG = 300.0
@@ -1231,6 +1230,14 @@ def _last_report(facts: dict) -> str:
                 for r in rows), default="")
 
 
+def _long_ago(facts: dict, end: str, as_of: str | None = None) -> str:
+    """The date of the report a figure dated `end` is too old to stand beside
+    (the newest one, or the newest by `as_of`), or "" when it is current."""
+    newest = _last_report(facts)
+    ref = min(as_of, newest) if as_of and newest else (as_of or newest)
+    return ref if (_days_between(end, ref) or 0.0) > _METRIC_MAX_LAG else ""
+
+
 def metric(facts: dict, name: str, as_of: str | None = None) -> dict:
     """One trailing-twelve-month metric with its full provenance, or an
     explicit N/A carrying the reason it could not be built.
@@ -1241,13 +1248,11 @@ def metric(facts: dict, name: str, as_of: str | None = None) -> dict:
     out = _metric(facts, name, as_of)
     if out.get("value") is None:
         return out
-    newest = _last_report(facts)
-    ref = min(as_of, newest) if as_of and newest else (as_of or newest)
-    lag = _days_between(out["period_end"], ref) if ref else None
-    if lag is not None and lag > _METRIC_MAX_LAG:
+    since = _long_ago(facts, out["period_end"], as_of)
+    if since:
         return _na(f"This company last reported that figure for the twelve "
                    f"months to {out['period_end']}. Its reports since then, up "
-                   f"to {ref}, do not carry it, so there is no current one.")
+                   f"to {since}, do not carry it, so there is no current one.")
     return out
 
 
@@ -1403,6 +1408,10 @@ def instant_pick(facts: dict, name: str,
     alternatives are synonyms. Every reader of a balance-sheet series goes
     through here, so a per-share figure and the ratio built on it can never
     end up reading two different concepts.
+
+    None too when the newest reading is long before the newest report
+    (v5.51, `_METRIC_MAX_LAG`): Wells Fargo's loans last came under these tags
+    in June 2022, and stood against this year's deposits.
     """
     gaap = facts.get("facts", {}).get("us-gaap") or {}
     strict = name in STRICT_INSTANT_PRIORITY
@@ -1419,7 +1428,9 @@ def instant_pick(facts: dict, name: str,
                  else (rows[-1]["end"], len(rows), -rank))
         if best is None or score > best[0]:
             best = (score, concept, rows)
-    return (best[1], best[2]) if best else None
+    if not best or _long_ago(facts, best[2][-1]["end"], as_of):
+        return None
+    return best[1], best[2]
 
 
 def instant(facts: dict, name: str, as_of: str | None = None) -> dict:
@@ -1427,7 +1438,7 @@ def instant(facts: dict, name: str, as_of: str | None = None) -> dict:
     best = instant_pick(facts, name, as_of)
     if not best:
         return _na("This company does not report that balance-sheet figure "
-                   "to the SEC in a machine-readable form.")
+                   "to the SEC in a machine-readable form, or no longer does.")
     concept, rows = best
     last = rows[-1]
     return {"value": last["val"], "concept": concept, "unit": "USD",

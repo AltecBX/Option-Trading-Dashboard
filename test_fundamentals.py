@@ -1092,6 +1092,15 @@ class TestNothingOldAsCurrent(unittest.TestCase):
         self.assertIn("2014-12-31", got["reason"])
         self.assertIn("2025-12-31", got["reason"])
 
+    def test_a_balance_last_tagged_years_ago(self):
+        # Wells Fargo's loans under these tags stop in June 2022.
+        assets = {"Assets": concept("USD", [instant_fact("2025-12-31", 900.0)])}
+        loans = {F.INSTANT_CONCEPTS["loans"][0]: concept("USD", [instant_fact("2022-06-30", 500.0)])}
+        f = facts(us_gaap={**assets, **loans})
+        self.assertIsNone(F.instant(f, "loans")["value"])
+        self.assertIsNone(F.instant_pick(f, "loans"))
+        self.assertEqual(500.0, F.instant(f, "loans", as_of="2022-12-31")["value"])
+
     def test_it_was_current_then(self):
         f = facts(us_gaap={**self.OLD, **self.NOW})
         self.assertEqual(400.0, F.metric(f, "operating_income", as_of="2015-03-01")["value"])
