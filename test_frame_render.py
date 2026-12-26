@@ -236,6 +236,7 @@ def sell_payload(symbol="DELL", strikes=range(82, 119), last_only=False):
     import random
     from statistics import NormalDist
 
+    import market_calendar
     import weekly_sell
 
     rnd = random.Random(5)
@@ -277,8 +278,9 @@ def sell_payload(symbol="DELL", strikes=range(82, 119), last_only=False):
     # A chain priced by Black-Scholes at one implied vol, not by eye. Hand
     # numbers made far-OTM weeklies worth dollars, which handed the engine a
     # fake edge and would have let a broken ranking pass this test.
-    sessions = weekly_sell.sessions_until(expiry, last) or 5
-    T = sessions / 252.0
+    # An option's volatility runs on calendar time (v5.51).
+    at = datetime.combine(last, datetime.min.time()) + timedelta(hours=8 if last_only else 13)
+    T = market_calendar.calendar_years(at, expiry)
     vol, rate = 0.30, 0.04
     nd = NormalDist()
 
@@ -311,12 +313,12 @@ def sell_payload(symbol="DELL", strikes=range(82, 119), last_only=False):
 
     plan = weekly_sell.build_plan(
         spot=spot, bars=bars, calls=calls, puts=puts, expiration=expiry.isoformat(),
-        now=datetime.combine(last, datetime.min.time()) + timedelta(hours=8 if last_only else 13))
+        now=at)
     # v5.37: When to sell, from the real decision on the same bars and chain
     # and Jerry's committed regime table (DELL is in it).
     import when_to_sell
     when = when_to_sell.build(symbol, spot=spot, bars=bars, calls=calls, puts=puts,
-                              today=last, data_dir=None)
+                              today=at, data_dir=None)
 
     return {
         "ticker": symbol, "fetchedAt": "2026-09-11 13:31",

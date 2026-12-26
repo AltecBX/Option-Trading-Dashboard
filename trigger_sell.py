@@ -81,10 +81,11 @@ pandas: every number below can be re-derived from its inputs.
 from __future__ import annotations
 
 import math
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from statistics import median
 from typing import Any, Iterable, Mapping, Sequence
 
+import market_calendar
 import metrics
 import weekly_sell as ws
 
@@ -669,8 +670,9 @@ def delta_strike(spot: float, sessions: float, sigma: Any, target_delta: float,
                  r: float = 0.045) -> float | None:
     """The call strike whose Black-Scholes delta is `target_delta`, found by
     bisection on `metrics._bs_delta` (call delta falls as the strike rises).
-    `sessions` of risk, at SESSIONS_PER_YEAR. A target above 0.5 returns an
-    in-the-money strike."""
+    `sessions` of risk, at SESSIONS_PER_YEAR, so `sigma` is per session year
+    too: a chain's IV goes through `market_calendar.session_vol` first. A
+    target above 0.5 returns an in-the-money strike."""
     s = _sigma(sigma)
     if not spot or spot <= 0 or not s or sessions is None or sessions <= 0:
         return None
@@ -762,8 +764,8 @@ def expected_weekly_premium(ticker: str | None, quintile: int, trigger_pct: floa
 
     The delta is the same adaptive map `decide` uses, from the quintile's
     median extension at this trigger, and capped at the money unless the
-    quintile's own stretched weeks proved the pullback. Volatility is `iv`,
-    or the bars' realized volatility. Premium only, as specified: what the
+    quintile's own stretched weeks proved the pullback. Volatility is `iv`
+    (per session year), or the bars' realized volatility. Premium only, as specified: what the
     trigger collects, not what assignment costs. That is why it leans to
     lower percentiles, and why `decide` (which does charge assignment) has
     the last word. None without enough weeks in the quintile."""
@@ -821,8 +823,18 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
            anchor_close: float | None = None,
            theta_history: Sequence[Any] = (), tapped: bool | None = None,
            ticker: str | None = None, regime_table: Any = None,
+           now: datetime | None = None, iv_clock: str = "calendar",
            r: float = 0.045) -> dict:
     """Wait for the trigger, or sell now? Both priced, per share.
+
+    THE CLOCK (v5.51). `iv_now` from an option chain is per calendar year and
+    is restated per session (`market_calendar.session_vol`), so the call sold
+    now costs what the chain says it costs, and a later sale gets its share of
+    the same movement. A volatility measured on daily bars is per session
+    already: say iv_clock="sessions". `today` can be a New York datetime, which
+    counts only what is left of the day; a plain date means that morning.
+    `now` is when the IV was read, when that is not today (a weekend, looking
+    at Monday).
 
     EV(now)   a DELTA_NOW call priced today with `metrics._bs_price`, minus
               the mean shortfall over this stock's forward windows of the
@@ -875,6 +887,8 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
     table cannot answer keeps the v1 percentile trigger.
     """
     today_d, exp_d = ws._as_date(today), ws._as_date(friday_expiry)
+    if now is None and today_d is not None:
+        now = today if isinstance(today, datetime) else datetime.combine(today_d, time(9, 30))
     out: dict[str, Any] = {"schema": SCHEMA, "ok": False, "action": None, "reason": None}
     spot = ws._f(spot) or 0.0
     sigma = _sigma(iv_now)
@@ -917,12 +931,16 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
         out["reason"] = "no prior Friday close to measure the trigger from"
         return out
     trigger_price = anchor * (1.0 + tp)
-    s_now = ws.sessions_until(exp_d, today_d) or 0
+    left = market_calendar.sessions_left(now, exp_d)      # what is left of today, and the days after
+    s_now = math.ceil(left)
     if s_now < 1:
         out["reason"] = "this expiry has no sessions left"
         return out
     out.update({"anchor": anchor, "trigger_pct": tp, "trigger_price": trigger_price,
                 "spot": spot, "sessions_now": s_now, "sigma": sigma})
+    if iv_clock == "calendar":
+        sigma = market_calendar.session_vol(sigma, now, exp_d)
+        r *= market_calendar.calendar_years(now, exp_d) / market_calendar.session_years(now, exp_d)
 
     # The guardrail's evidence: this stock's own trigger weeks, and with a
     # regime only those that started in the same quintile.
@@ -951,8 +969,12 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
 
     # ── EV(now)
     windows_now = ws.forward_windows(bars, s_now, drop_last_dated=today_d)
-    k_now = delta_strike(spot, s_now, sigma, DELTA_NOW, r=r)
-    c_now = call_price(spot, k_now, s_now, sigma, r=r)
+    # Mid-session the premium is for part of a day, so the movement charged
+    # against it is too (v5.51).
+    part = math.sqrt(left / s_now)
+    windows_now = [{**w, "term": w["term"] * part} for w in windows_now]
+    k_now = delta_strike(spot, left, sigma, DELTA_NOW, r=r)
+    c_now = call_price(spot, k_now, left, sigma, r=r)
     ev_now = ev_short_call(spot, k_now, c_now, windows_now)
     out["now"] = {"strike": k_now, "credit": c_now, "ev": ev_now, "delta": DELTA_NOW,
                   "sessions": s_now, "windows": len(windows_now)}
@@ -966,6 +988,8 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
                   "at_spot": spot >= trigger_price - _EPS}
     # ── p_hit and the sessions left after a tap, from today's weekday on
     idx_today = today_d.weekday()
+    if now.date() == today_d and left == market_calendar.sessions_left(today_d, exp_d):
+        idx_today += 1                    # today's bell has rung: a tap can only come tomorrow (v5.51)
     still_open, crossed_later, left_after = 0, [], []
     for w in base:
         j = _first_cross(w, tp)
@@ -983,8 +1007,9 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
 
     # ── EV(wait): the adaptive sale at the trigger
     sale_price = spot if tapped else trigger_price
-    k_w = delta_strike(sale_price, s_hit, sigma, delta_w, r=r)
-    c_w = call_price(sale_price, k_w, s_hit, sigma, r=r)
+    t_hit = min(left, s_hit)              # a sale today has only the rest of today
+    k_w = delta_strike(sale_price, t_hit, sigma, delta_w, r=r)
+    c_w = call_price(sale_price, k_w, t_hit, sigma, r=r)
     pool = crossed_later or [w for w in base if _first_cross(w, tp) is not None]
     if pool:
         short = [max(0.0, sale_price * ((1.0 + w["term_pct"]) / (1.0 + tp)) - k_w) for w in pool]
@@ -1019,9 +1044,9 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
 
     # ── the legs: A -> B (theta) -> C (strike) -> D (delta)
     a = c_now
-    b = call_price(spot, k_now, s_hit, sigma, r=r)
-    k_c = delta_strike(sale_price, s_hit, sigma, DELTA_NOW, r=r)
-    c = call_price(sale_price, k_c, s_hit, sigma, r=r)
+    b = call_price(spot, k_now, t_hit, sigma, r=r)
+    k_c = delta_strike(sale_price, t_hit, sigma, DELTA_NOW, r=r)
+    c = call_price(sale_price, k_c, t_hit, sigma, r=r)
     d = c_w
     theta, strike_up, delta_up = b - a, c - b, d - c
     diff = (ev_wait - ev_now) if (ev_wait is not None and ev_now is not None) else None
@@ -1074,7 +1099,7 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
         out["action"] = "sell_now"
         out["reason"] = (f"waiting is worth {ev_wait:.2f} a share, not clearly more than "
                          f"{ev_now:.2f} for selling the {DELTA_NOW:.2f}-delta call now")
-        if NO_MONDAY_SALE and idx_today == 0:
+        if NO_MONDAY_SALE and today_d.weekday() == 0:
             # The rule this system exists for (Codex, #424). The numbers stay
             # on the answer; the action does not become a Monday sale.
             out["action"] = "wait"

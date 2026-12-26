@@ -7,8 +7,9 @@ decision that prices the theta the wait costs. These tests pin that
 arithmetic on synthetic tapes whose answers are known in advance.
 """
 import math
+import random
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 
 import metrics
 import trigger_sell as ts
@@ -696,6 +697,78 @@ class TableWithoutEdges(unittest.TestCase):
         self.assertAlmostEqual(full["wait"]["p_hit"], bare["wait"]["p_hit"])
         self.assertAlmostEqual(full["wait"]["ev"], bare["wait"]["ev"])
 
+
+
+class PricedOnTheRightClock(unittest.TestCase):
+    """v5.51: a chain's IV is per calendar year. Read as if it were per
+    session, it made the call the card tells you to sell worth 1.4 times its
+    real price on a Tuesday and 4 times on a Thursday."""
+
+    def setUp(self):
+        self.bars = regime_tape()
+        self.mon = next_monday(38)
+        self.fri = self.mon + timedelta(days=4)
+        self.spot = self.bars[-1]["close"]
+
+    def decide(self, when, iv=0.45, **kw):
+        return ts.decide(self.spot, self.bars, when, self.fri, iv, **kw)
+
+    def test_the_call_sold_now_costs_what_the_chain_says(self):
+        for days, clock in ((1, time(9, 30)), (2, time(9, 30)), (3, time(9, 30)), (3, time(14, 45)),
+                            (4, time(12, 0))):
+            at = datetime.combine(self.mon + timedelta(days=days), clock)
+            now = self.decide(at)["now"]
+            T = (datetime.combine(self.fri, time(16)) - at).total_seconds() / 86400 / 365
+            worth = metrics._bs_price(self.spot, now["strike"], T, 0.45, "call")
+            self.assertAlmostEqual(worth, now["credit"], delta=worth * 0.005, msg=str(at))
+            self.assertAlmostEqual(ts.DELTA_NOW, metrics._bs_delta(self.spot, now["strike"], T, 0.45, "call"),
+                                   delta=0.002, msg=str(at))
+
+    def test_a_plain_date_means_that_morning(self):
+        tue = self.mon + timedelta(days=1)
+        self.assertAlmostEqual(self.decide(datetime.combine(tue, time(9, 30)))["now"]["credit"],
+                               self.decide(tue)["now"]["credit"])
+
+    def test_a_volatility_from_daily_bars_stays_on_sessions(self):
+        thu = self.mon + timedelta(days=3)
+        now = self.decide(thu, iv_clock="sessions")["now"]
+        self.assertAlmostEqual(metrics._bs_price(self.spot, now["strike"], 2 / 252, 0.45, "call"), now["credit"])
+
+    def test_a_later_sale_gets_its_share_of_the_same_movement(self):
+        """What the chain charges for Tuesday to Friday, spread over those four
+        sessions: the Thursday sale is priced on two of them."""
+        tue = datetime.combine(self.mon + timedelta(days=1), time(9, 30))
+        fb = self.decide(tue)["wait"]["fallback"]
+        self.assertEqual(2, fb["sessions"])
+        T = (3 + 6.5 / 24) / 365 * 2 / 4
+        self.assertAlmostEqual(metrics._bs_price(self.spot, fb["strike"], T, 0.45, "call"), fb["credit"],
+                               delta=fb["credit"] * 0.005)
+
+    def test_fairly_priced_options_do_not_look_like_free_money(self):
+        """A stock that moves 2.6% a day, and a chain that charges exactly
+        that. Selling the 20-delta call is worth about nothing."""
+        for days in (1, 2, 3, 4):
+            evs, credits = [], []
+            for seed in range(8):
+                rnd = random.Random(seed)
+                bars, px, d = [], 100.0, START
+                while d < self.mon + timedelta(days=days):
+                    if d.weekday() < 5:
+                        px *= math.exp(rnd.gauss(-0.5 * 0.026 ** 2, 0.026))
+                        bars.append({"date": d.isoformat(), "close": px, "high": px * 1.01, "low": px * 0.99})
+                    d += timedelta(days=1)
+                at = datetime.combine(d, time(9, 30))
+                T = (datetime.combine(self.fri, time(16)) - at).total_seconds() / 86400 / 365
+                got = ts.decide(px, bars, d, self.fri, 0.026 * math.sqrt((5 - days) / T))
+                evs.append(got["now"]["ev"] / px)
+                credits.append(got["now"]["credit"] / px)
+            self.assertLess(abs(sum(evs)), 0.30 * sum(credits), f"{5 - days} session(s) left")
+
+    def test_after_the_bell_today_is_over(self):
+        thu = self.mon + timedelta(days=3)
+        d = self.decide(datetime.combine(thu, time(16, 30)))
+        self.assertEqual(1, d["sessions_now"], "only Friday is left")
+        self.assertEqual(0, d["wait"]["fallback"]["sessions"])
 
 
 class ATriggerNeverReached(unittest.TestCase):

@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import math
 import threading
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
@@ -254,7 +254,8 @@ def build(ticker: str, *, spot: Any, bars: Sequence[dict], calls: Sequence[dict]
           puts: Sequence[dict] = (), earnings_dates: Iterable[Any] = (), today: date,
           data_dir=None, hv: Any = None, table: Any = "default",
           chain_expiry: Any = None, chain_fn=None) -> dict:
-    """The card for one ticker. `today` is the market's date (ET).
+    """The card for one ticker. `today` is the market's clock (ET): a datetime
+    prices what is left of the day, a plain date means that morning.
 
     `calls`/`puts` are the page's chain, for `chain_expiry`. When that is not
     this week's expiry (a later one picked, or next Friday's on a Friday),
@@ -263,6 +264,8 @@ def build(ticker: str, *, spot: Any, bars: Sequence[dict], calls: Sequence[dict]
     when it fails) realized volatility stands in (Codex, #426)."""
     try:
         tk = str(ticker or "").upper()
+        now = today if isinstance(today, datetime) else None
+        today = now.date() if now else today
         day = decision_day(today)
         weekend = day != today
         px = float(spot) if spot else None
@@ -284,7 +287,8 @@ def build(ticker: str, *, spot: Any, bars: Sequence[dict], calls: Sequence[dict]
         d = ts.decide(px or 0.0, bars, day, exp, iv,
                       earnings_dates=[e for e in (earnings_dates or []) if e],
                       theta_history=prior_records(data_dir, tk, week),
-                      ticker=tk, regime_table=tbl)
+                      ticker=tk, regime_table=tbl, now=now,
+                      iv_clock="calendar" if iv_source == "chain" else "sessions")
         out = card(d, weekend=weekend, iv_source=iv_source)
         if isinstance(out.get("regime"), dict):
             out["regime"]["why"] = why_trigger(out["regime"].get("source"), tbl, tk,

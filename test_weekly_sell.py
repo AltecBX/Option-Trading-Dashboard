@@ -585,5 +585,44 @@ class NoBidNoSale(unittest.TestCase):
         self.assertAlmostEqual(3.23, p["dte_cal"], places=2)
 
 
+class TheMarketsBandUsesItsOwnClock(unittest.TestCase):
+    """v5.51: implied volatility is per calendar year. Scaled by sessions, the
+    market's side of the sell zone was up to twice as wide as what the options
+    charged for."""
+    setUp = WholePlan.setUp
+
+    def plan(self, now, exp, **kw):
+        return WholePlan.plan(self, now=now, expiration=exp, **kw)
+
+    def test_the_band_is_what_the_options_price(self):
+        fri = date(2027, 1, 8)
+        for now in (datetime(2027, 1, 4, 9, 30), datetime(2027, 1, 7, 9, 30), datetime(2027, 1, 7, 15, 0),
+                    datetime(2027, 1, 8, 12, 0)):
+            p = self.plan(now, fri)
+            T = (datetime(2027, 1, 8, 16) - now).total_seconds() / 86400 / 365
+            want = ws.implied_band(0.29 * math.sqrt(T), ws.MAX_ITM, touch=False)
+            for side in ("low", "high"):
+                self.assertAlmostEqual(want[side] * 100, p["band"]["implied"][side], places=6, msg=str(now))
+
+    def test_after_the_bell_today_is_not_a_session(self):
+        tue, fri = date(2027, 1, 5), date(2027, 1, 8)
+        self.assertEqual(4, self.plan(datetime(2027, 1, 5, 15, 59), fri)["sessions"])
+        self.assertEqual(3, self.plan(datetime(2027, 1, 5, 16, 30), fri)["sessions"], tue)
+
+    def test_nothing_is_sold_on_an_option_that_has_expired(self):
+        for now, exp in ((datetime(2027, 1, 8, 16, 5), date(2027, 1, 8)),
+                         (datetime(2026, 12, 24, 13, 5), date(2026, 12, 24))):    # a 1 PM close
+            p = self.plan(now, exp)
+            self.assertFalse(p["ok"])
+            self.assertIn("no sessions left", p["note"])
+
+    def test_todays_bar_counts_once_the_day_is_over(self):
+        def newest(hour):
+            now = datetime.combine(self.last, datetime.min.time()) + timedelta(hours=hour)
+            return self.plan(now, self.exp + timedelta(days=7))["sample"]
+        open_, shut = newest(13), newest(17)
+        self.assertEqual(1 + open_["sessions"] - shut["sessions"], shut["n"] - open_["n"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

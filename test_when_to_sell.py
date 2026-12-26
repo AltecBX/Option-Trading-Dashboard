@@ -3,9 +3,10 @@
 import json
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+import metrics
 import test_trigger_sell as T
 import trigger_sell as ts
 import when_to_sell as wts
@@ -146,6 +147,58 @@ class Card(unittest.TestCase):
         c = wts.build("SYN", spot=self.spot, bars=self.bars, today="not a date", data_dir=self.dir)
         self.assertFalse(c["ok"])
 
+
+
+class TheCreditIsTheChains(unittest.TestCase):
+    """v5.51: the card's credit is what this call costs at the chain's own
+    volatility and time, not at sessions read as calendar days."""
+
+    def setUp(self):
+        self.bars = T.regime_tape()
+        self.mon = T.next_monday(38)
+        self.fri = self.mon + timedelta(days=4)
+        self.spot = self.bars[-1]["close"]
+        self.chain = [{"strike": round(self.spot), "iv": 0.45}]
+
+    def card(self, today, chain=True, **kw):
+        rows = self.chain if chain else ()
+        return wts.build("SYN", spot=self.spot, bars=self.bars, calls=rows, puts=rows, today=today,
+                         table=T.TABLE, chain_expiry=self.fri.isoformat(), hv=0.45, **kw)
+
+    def worth(self, strike, at):
+        T_ = (datetime.combine(self.fri, time(16)) - at).total_seconds() / 86400 / 365
+        return metrics._bs_price(self.spot, strike, T_, 0.45, "call")
+
+    def test_from_the_chain(self):
+        for day, clock in ((1, time(9, 30)), (3, time(9, 30))):
+            at = datetime.combine(self.mon + timedelta(days=day), clock)
+            c = self.card(at.date())
+            self.assertEqual("chain", c["iv_source"])
+            self.assertAlmostEqual(self.worth(c["now"]["strike"], at), c["now"]["credit"], delta=0.01)
+
+    def test_with_the_time_of_day(self):
+        at = datetime.combine(self.mon + timedelta(days=3), time(14, 0))
+        c = self.card(at)
+        self.assertTrue(c["ok"], c.get("reason"))
+        self.assertEqual(((self.mon + timedelta(days=3)).isoformat(), self.fri.isoformat()),
+                         (c["decision_day"], c["expiry"]))
+        self.assertEqual("chain", c["iv_source"], "the chain is this week's, whatever the time")
+        self.assertAlmostEqual(self.worth(c["now"]["strike"], at), c["now"]["credit"], delta=0.01)
+
+    def test_a_weekend_reads_the_iv_from_the_weekend(self):
+        """Saturday's chain still charges for Saturday: over the five sessions
+        to come, the Monday sale is worth what the option costs right now."""
+        at = datetime.combine(self.mon - timedelta(days=2), time(12, 0))
+        c = self.card(at)
+        self.assertTrue(c["weekend"])
+        self.assertEqual((self.mon.isoformat(), 5), (c["decision_day"], c["sessions_now"]))
+        self.assertAlmostEqual(self.worth(c["now"]["strike"], at), c["now"]["credit"], delta=0.01)
+
+    def test_realized_volatility_keeps_its_own_clock(self):
+        c = self.card(self.mon + timedelta(days=3), chain=False)
+        self.assertEqual("realized", c["iv_source"])
+        self.assertAlmostEqual(metrics._bs_price(self.spot, c["now"]["strike"], 2 / 252, 0.45, "call"),
+                               c["now"]["credit"], delta=0.01)
 
 
 class ThisWeeksChain(unittest.TestCase):

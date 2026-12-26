@@ -24,6 +24,7 @@ Pure module: no network, no I/O, no app imports.
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, time as dtime, timedelta
 
 __all__ = [
@@ -32,7 +33,7 @@ __all__ = [
     "close_time", "session_span", "session_seconds", "is_open",
     "next_session", "previous_session", "describe",
     "weekly_expiry", "is_weekly_expiry", "expiry_friday", "week_finished",
-    "SESSIONS_PER_YEAR", "sessions_left", "session_years", "calendar_years",
+    "SESSIONS_PER_YEAR", "sessions_left", "session_years", "calendar_years", "session_vol",
 ]
 
 SESSION_OPEN = dtime(9, 30)
@@ -323,3 +324,12 @@ def calendar_years(now: datetime, expiry: date) -> float:
     """Time to expiry for an implied volatility: to the expiry's own close."""
     bell = datetime.combine(expiry, close_time(expiry))
     return max(0.0, (bell - _eastern(now)).total_seconds() / 86400.0 / 365.0)
+
+
+def session_vol(iv: float, now: datetime, expiry: date) -> float | None:
+    """A broker's implied volatility restated per session year: the movement it
+    prices from `now` to the expiry, spread over the sessions left. Times
+    sqrt(session_years) it gives back exactly what the option charges, and a
+    later sale this week can be priced on its own share of the sessions."""
+    left = session_years(now, expiry)
+    return iv * math.sqrt(calendar_years(now, expiry) / left) if left > 0 else None

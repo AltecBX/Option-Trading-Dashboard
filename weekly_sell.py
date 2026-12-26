@@ -278,8 +278,9 @@ def implied_band(sigma_k: float | None, p: float, *, touch: bool = True) -> dict
             "high": math.exp(-z * sigma_k) - 1.0}
 
 
-def sigma_for_sessions(iv_annual: float | None, k: int) -> float | None:
-    """Annual implied vol scaled to a k-session horizon."""
+def sigma_for_sessions(iv_annual: float | None, k: float) -> float | None:
+    """A volatility per session year scaled to a k-session horizon. A chain's
+    IV goes through `market_calendar.session_vol` first."""
     iv = _f(iv_annual)
     if iv is None or iv <= 0 or not k:
         return None
@@ -648,9 +649,11 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
         return out
     out["expiration"] = exp_d.isoformat()
 
-    k = sessions_until(exp_d, today) or 0
+    # Whole sessions of risk, today's included until its bell (v5.51).
+    left = market_calendar.sessions_left(now_dt, exp_d)
+    k = math.ceil(left)
     out["sessions"] = k
-    exp_close = datetime.combine(exp_d, datetime.min.time()) + timedelta(hours=16)
+    exp_close = datetime.combine(exp_d, market_calendar.close_time(exp_d))
     dte_cal = max(0.05, round((exp_close - now_dt).total_seconds() / 86400.0, 2))
     out["dte_cal"] = dte_cal
     if k < 1:
@@ -658,7 +661,8 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
         return out
 
     # ── step 2: this stock's own k-session outcomes
-    windows = forward_windows(bars or [], k, drop_last_dated=today)
+    over = left == market_calendar.sessions_left(today, exp_d)      # today's bar is complete
+    windows = forward_windows(bars or [], k, drop_last_dated=None if over else today)
     n = len(windows)
     enough = n >= MIN_SAMPLE
     blank = {"low": None, "high": None}
@@ -671,9 +675,10 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
         "to": windows[-1]["date"].isoformat() if n and windows[-1]["date"] else None,
     }
 
-    # ── step 3: the same band from the option market, at the same odds
+    # ── step 3: the same band from the option market, at the same odds. Its
+    # volatility is per calendar year, and it charges for the time left now.
     iv = atm_iv(calls, puts, spot)
-    sigma_k = sigma_for_sessions(iv, k)
+    sigma_k = sigma_for_sessions(iv and market_calendar.session_vol(iv, now_dt, exp_d), left)
     impl = implied_band(sigma_k, max_itm, touch=False)
     impl_rx = implied_band(sigma_k, RELAXED_ITM, touch=False)
 
