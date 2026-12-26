@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
@@ -63,7 +63,9 @@ _STUB = """
   }
   const now = %(now)s;
   if (now != null) {
-    const Real = Date, off = now - Real.now();
+    const Real = Date;
+    let off;
+    (window.__setClock = (ms) => { off = ms - Real.now(); })(now);
     window.Date = class extends Real {
       constructor(...a) { if (a.length) super(...a); else super(Real.now() + off); }
       static now() { return Real.now() + off; }
@@ -731,6 +733,34 @@ class ThePageTellsTheTruth(unittest.TestCase):
         page.press(".pj-del", wait=200)
         with self.subTest("a removal that failed"):
             self.shows(page.text(".pj-card"), "Not removed: the disk is full")
+        self.assertFalse(page.errors, page.errors[:2])
+
+    # ── 10. days to earnings are days on the calendar ─────────────────────
+    def test_tomorrows_earnings_are_in_one_day(self):
+        """The pill said "in 2d" on the morning before a report and "in 1d" on
+        the day itself, and the badge could never say Today."""
+        def reports(on):
+            def edit(d):
+                d["earningsHistory"]["next"] = on
+            return edit
+
+        def at(y, m, d, h):
+            return int(datetime(y, m, d, h, tzinfo=timezone.utc).timestamp() * 1000)
+
+        # 15:00 UTC is 10:00 in New York; 03:00 is still the evening before.
+        cases = [("AAPL", at(2026, 12, 28, 15), "2026-12-29", "Earnings in 1d · Dec 29", "Dec 29 · 1d"),
+                 ("TSLA", at(2026, 12, 29, 3), "2026-12-29", "Earnings in 1d · Dec 29", "Dec 29 · 1d"),
+                 ("NVDA", at(2026, 12, 29, 15), "2026-12-29", "Earnings today · Dec 29", "Today · Dec 29"),
+                 ("MSFT", at(2026, 12, 30, 15), "2027-01-05", "Earnings in 6d · Jan 5", "Jan 5 · 6d")]
+        page = self.open(now=cases[0][1], api={
+            f"/api/ticker?symbol={sym}": self.payload(sym, reports(on)) for sym, _now, on, _p, _b in cases})
+        for sym, now, _on, pill, badge in cases:
+            page.p.evaluate("ms => window.__setClock(ms)", now)
+            if sym != "AAPL":
+                page.symbol(sym)
+            with self.subTest(sym):
+                self.assertEqual(pill, page.text(".earn-pill"))
+                self.shows(page.text(".earn-badge"), badge)
         self.assertFalse(page.errors, page.errors[:2])
 
 

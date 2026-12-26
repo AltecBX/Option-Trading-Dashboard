@@ -17056,13 +17056,7 @@ function FridayCard({ onOpenTab }) {
   // Days out is then derived from that date rather than computed a second
   // time, so there is nothing for the two to disagree about.
   const fridayISO = etNextFridayISO(now);
-  const daysOut = (() => {
-    if (!fridayISO) return null;
-    const today = etTodayISO(now);
-    if (!today) return null;
-    return Math.round((Date.parse(fridayISO + "T00:00:00Z")
-                       - Date.parse(today + "T00:00:00Z")) / 86400000);
-  })();
+  const daysOut = daysUntil(fridayISO, now);
   if (daysOut == null) return null;
   // v5.51: expiry day, not "Friday": a holiday Friday's weeklies die Thursday.
   const zeroDte = daysOut === 0 && et.mins < CLOSE;
@@ -17130,20 +17124,6 @@ function FridayCard({ onOpenTab }) {
       </p>
     </div>
   );
-}
-
-// Today, on New York's calendar — the other half of the day count, and the
-// same shape as etNextFridayISO so the two subtract cleanly.
-function etTodayISO(now) {
-  try {
-    const p = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
-    }).formatToParts(now || new Date());
-    const get = (t) => (p.find(x => x.type === t) || {}).value;
-    return `${get("year")}-${get("month")}-${get("day")}`;
-  } catch (_) {
-    return null;
-  }
 }
 
 // "Sep 25" from an ISO date, read as a calendar date rather than an instant

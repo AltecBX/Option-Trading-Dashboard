@@ -4651,11 +4651,11 @@ function App() {
                     if (!liveEarnings || !liveEarnings.next) return null;
                     const nd = new Date(liveEarnings.next + "T16:00:00");
                     if (Number.isNaN(nd.getTime())) return null;
-                    const days = Math.ceil((nd.getTime() - Date.now()) / 86400000);
+                    const days = daysUntil(liveEarnings.next);
                     if (days < 0 || days > 60) return null;
                     const cls = days <= 7 ? "earn-pill urgent" : days <= 14 ? "earn-pill close" : "earn-pill";
                     const label = nd.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-                    return <span className={cls}>Earnings in {days}d · {label}</span>;
+                    return <span className={cls}>Earnings {days === 0 ? "today" : `in ${days}d`} · {label}</span>;
                   })()}
                 </div>
               </div>
@@ -5052,14 +5052,11 @@ function App() {
               <div className="strikes-head-right">
                 {liveEarnings && liveEarnings.next && (() => {
                   const dt = new Date(liveEarnings.next + "T16:00:00");
-                  const today = new Date(); today.setHours(0,0,0,0);
-                  const days = Math.round((dt - today) / 86400000);
+                  const days = daysUntil(liveEarnings.next);
                   const dateStr = dt.toLocaleDateString("en-US", {month: "short", day: "numeric"});
                   const tone = days <= 7 ? "warn-strong" : days <= 14 ? "warn" : "soft";
                   const label = days < 0 ? `Past · ${dateStr}`
                               : days === 0 ? `Today · ${dateStr}`
-                              : days <= 7 ? `This week · ${dateStr}`
-                              : days <= 14 ? `Next week · ${dateStr}`
                               : `${dateStr} · ${days}d`;
                   return (
                     <div className={`earn-badge earn-${tone}`}>
@@ -5209,7 +5206,7 @@ function App() {
                     earnLabel = `Earnings ${d.toLocaleDateString("en-US", {month: "short", day: "numeric"})} inside exp · CAUTION`;
                     earnCls = "cat-caution";
                   } else if (!isNaN(d)) {
-                    const days = Math.round((d - new Date()) / 86400000);
+                    const days = daysUntil(earnDateStr);
                     earnLabel = `Earnings in ${days}d · clean for this exp`;
                   }
                 } catch {}

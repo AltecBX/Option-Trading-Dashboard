@@ -1087,7 +1087,7 @@ function PriceChart({ daily, expHigh, expLow, emHigh, emLow, callStrike, putStri
           const projW = Math.max(0, xRight - xLast);
           const frac = Math.min(1, daysAway / projDays);
           const xE = xLast + frac * projW;
-          const dteLabel = daysAway >= 30 ? `${Math.round(daysAway)}d` : `${Math.ceil(daysAway)}d`;
+          const dteLabel = `${window.daysUntil(earnings.next)}d`;   // from today, not from the last bar (v5.51)
           const isClose = daysAway <= 14;
           return (
             <g>

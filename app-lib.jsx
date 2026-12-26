@@ -188,6 +188,28 @@ function etNextFridayISO(now) {
   }
 }
 
+// Today, on New York's calendar — the other half of the day count, and the
+// same shape as etNextFridayISO so the two subtract cleanly.
+function etTodayISO(now) {
+  try {
+    const p = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(now || new Date());
+    const get = (t) => (p.find(x => x.type === t) || {}).value;
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Calendar days from today in New York to a YYYY-MM-DD: 0 on the day itself,
+// negative after it, null when there is no date (v5.51). Subtracting the
+// clock instead made tomorrow's earnings "in 2d" until 4pm.
+function daysUntil(iso, now) {
+  const n = (Date.parse(String(iso || "").slice(0, 10) + "T00:00:00Z") - Date.parse(etTodayISO(now) + "T00:00:00Z")) / 864e5;
+  return isNaN(n) ? null : n;
+}
+
 const TAB_KEY = "jerry_active_tab_v1";
 
 // ── Navigation groups (v4.92) ──────────────────────────────────────────────
@@ -984,4 +1006,4 @@ function fmtUSDate(s) {
   return `${+m[2]}-${+m[3]}-${m[1]}`;
 }
 
-Object.assign(window, { etNextFridayISO, fridayIsHoliday, useState, useEffect, useMemo, useRef, skipWhenHidden, useStillOn, okJson, ACCENT_PRESETS, fmt$M, fmtPct, fmtVol, fmt$, CardErrorBoundary, TABS, TAB_KEY, TAB_GROUPS, RootErrorBoundary, fmtUSDate, sharedJson, sharedJsonAge, loadChunk, LazyTab, useBoundedList, FINVIZ, TVIEW, UWHALES, SWST, HELPER_LATEST, throttleHit, throttleWaiting, throttleClear, sectorSourceTip, PHONE_Q, PHONE_FRAME_Q, FOCUS_FRAME_Q, useMediaQuery, useIsPhone, useIsPhoneFrame, workspaceEl, workspaceScrollTop, scrollWorkspaceTo, DATA_STATUS, DataStatus, fmtStatusAt, SectionNav, PanelMethod, PanelVerdict });
+Object.assign(window, { etNextFridayISO, etTodayISO, daysUntil, fridayIsHoliday, useState, useEffect, useMemo, useRef, skipWhenHidden, useStillOn, okJson, ACCENT_PRESETS, fmt$M, fmtPct, fmtVol, fmt$, CardErrorBoundary, TABS, TAB_KEY, TAB_GROUPS, RootErrorBoundary, fmtUSDate, sharedJson, sharedJsonAge, loadChunk, LazyTab, useBoundedList, FINVIZ, TVIEW, UWHALES, SWST, HELPER_LATEST, throttleHit, throttleWaiting, throttleClear, sectorSourceTip, PHONE_Q, PHONE_FRAME_Q, FOCUS_FRAME_Q, useMediaQuery, useIsPhone, useIsPhoneFrame, workspaceEl, workspaceScrollTop, scrollWorkspaceTo, DATA_STATUS, DataStatus, fmtStatusAt, SectionNav, PanelMethod, PanelVerdict });
