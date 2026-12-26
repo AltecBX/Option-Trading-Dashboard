@@ -6884,16 +6884,34 @@ def _invest_earnings(symbol: str) -> dict:
 
 
 def _invest_event(symbol: str) -> dict | None:
-    """The most recent structural filing — restatement, reverse split, late
-    filing. Reuses the Gap tab's filing tagger rather than reading EDGAR
-    again for the same documents."""
-    if not (_SEC_AVAILABLE and _sec_filings is not None):
-        return None
-    try:
-        return _sec_filings.latest_event_tag(symbol, days=(0, 365))
-    except Exception as exc:  # noqa: BLE001
-        _log_warn(symbol, "invest/event", exc)
-        return None
+    """The most consequential STRUCTURAL filing of the last year: a
+    restatement, reverse split, late filing and the like, by the Gap tab's
+    filing tagger. None says there is none; when SEC's list cannot be read
+    this raises, which the Investment tab takes as not known.
+
+    v5.51: `latest_event_tag` takes the days themselves, and was given the
+    pair (0, 365), so no filing was ever in it. It also returns one event of
+    any kind, and a buyout or a merger would stand in front of a restatement."""
+    rows = _sec_filings.filings(symbol) if (_SEC_AVAILABLE and _sec_filings is not None) else []
+    if not rows:
+        raise LookupError("SEC filing list unavailable")
+    since = (_et_today() - timedelta(days=365)).isoformat()
+    best, reads = None, 0
+    for row in rows:
+        if str(row.get("date") or "")[:10] < since or not _sec_filings._taggable(row):
+            continue
+        # The item codes are free. Opening a document is not, and its verdict
+        # is kept, so four new ones a pass, as the tagger itself does.
+        unread = (row.get("form") == "8-K"
+                  and (row.get("accession") or "") not in _sec_filings._fda_store(symbol))
+        said = [_sec_filings.tag_from_metadata(row),
+                _sec_filings.read_filing_event(symbol, row, allow_read=not unread or reads < 4)]
+        reads += unread
+        for hit in said:
+            if (hit and hit.get("kind") in _invest._STRUCTURAL_KINDS
+                    and _sec_filings._rank(hit["kind"]) > _sec_filings._rank(best and best["kind"])):
+                best = hit
+    return best
 
 
 def _invest_cc_chain(symbol: str, max_dte: int = 50,
