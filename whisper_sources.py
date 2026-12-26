@@ -413,16 +413,40 @@ def add_manual(symbol: str, source: str, eps=None, revenue=None,
         return {"ok": False, "error": str(exc)[:120]}
 
 
+# A company moves its report by a day or a week; two of its reports are never
+# this close together.
+MOVED_DAYS = 30
+# An entry made while no date was known is for the first report after it. Two
+# reports are at least 84 days apart, so this reach never gets to the second.
+UNDATED_DAYS = 80
+
+
+def _day(v) -> date | None:
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return None
+
+
 def manual_for_event(symbol: str, next_earnings: str | None) -> list[dict]:
     """Entries that belong to THIS upcoming event: tied to it at entry time,
     and entered before it happened. Old-event and post-event entries never
-    leak forward."""
+    leak forward.
+
+    The report's date is matched to within MOVED_DAYS (v5.51): matched to the
+    day, an entry was lost when the company moved it. With no date known now,
+    an entry for a report that is over still stays away."""
     rows = _load_manual().get(symbol.upper().strip()) or []
+    event, now = _day(next_earnings), _day(_now_iso())
     out = []
     for e in rows:
-        if next_earnings and e.get("next_earnings") and e["next_earnings"] != next_earnings:
+        made, meant = _day(e.get("asof")), _day(e.get("next_earnings"))
+        if event and made and made > event:
             continue
-        if next_earnings and str(e.get("asof", ""))[:10] > next_earnings:
+        if meant:
+            if (abs((event - meant).days) > MOVED_DAYS) if event else meant < now:
+                continue
+        elif made and ((event or now) - made).days > UNDATED_DAYS:
             continue
         out.append(e)
     return out
