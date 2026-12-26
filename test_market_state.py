@@ -117,6 +117,19 @@ class TestSessionPhases(unittest.TestCase):
         self.assertFalse(s["trading_day"])
         self.assertIn("Independence Day", s["reason"])
 
+    def test_a_half_day_ends_at_one(self):
+        """v5.51: Christmas Eve read "Market open" until 4:00 PM."""
+        s = MS.market_status(et(2026, 12, 24, 12, 30))
+        self.assertEqual("open", s["phase"])
+        self.assertIn("9:30 AM to 1:00 PM", s["reason"])
+        s = MS.market_status(et(2026, 12, 24, 14, 30))
+        self.assertEqual(("post", False, True), (s["phase"], s["is_open"], s["live_ok"]))
+        self.assertIn("closed at 1:00 PM", s["reason"])
+        s = MS.market_status(et(2026, 12, 24, 17, 30))
+        self.assertEqual("closed", s["phase"])
+        self.assertIn("5:00 PM", s["reason"])
+        self.assertIn("9:30 AM to 4:00 PM", MS.market_status(et(2026, 12, 23, 14, 30))["reason"])
+
 
 class TestWhichSessionTheStatesBelongTo(unittest.TestCase):
     """The calendar date is the wrong answer twice a week. Bucketing by it
@@ -134,6 +147,14 @@ class TestWhichSessionTheStatesBelongTo(unittest.TestCase):
     def test_once_open_it_reads_today(self):
         self.assertEqual(MS.session_date(et(2026, 8, 21, 10, 0)).isoformat(),
                          "2026-08-21")
+
+    def test_the_evening_still_belongs_to_the_day(self):
+        """v5.51: from 8 PM to midnight it went back a session, and the
+        board of 6 PM that evening was called behind."""
+        self.assertEqual(MS.session_date(et(2026, 8, 21, 21, 0)).isoformat(),
+                         "2026-08-21")
+        s = MS.market_status(et(2026, 8, 21, 21, 0))
+        self.assertEqual(("closed", False), (s["phase"], s["live_ok"]))
 
     def test_a_holiday_walks_back_past_it(self):
         # Saturday July 4th 2026 is observed on Friday the 3rd, so the last
