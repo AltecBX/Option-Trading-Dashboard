@@ -280,8 +280,8 @@ def simulate_position(bars: list, i_signal: int, structure: str,
     credit = entry_cash                                # >0 for selling structures
     is_credit = credit > 0
     stock_shares = built["stock"] * contracts          # covered call ownership
-    # Wheel continuity: shares already held (assigned at the put strike)
-    # carry their real basis into the covered-call links.
+    # Shares already held come in at the close that ended the link before:
+    # that link has booked everything up to there.
     stock_basis = (float(p["stock_basis"]) if stock_shares and p.get("stock_basis")
                    else (spot0 if stock_shares else 0.0))
 
@@ -298,6 +298,10 @@ def simulate_position(bars: list, i_signal: int, structure: str,
                          f"{'credit' if is_credit else 'debit'} ${abs(credit):.2f}/sh",
                "legs": [{k: L.get(k) for k in ("right", "strike", "qty", "entry_px", "fill_src")} for L in legs]}]
     marks = []                                         # daily {date, value} audit
+
+    def shares_pl(close):
+        """What the covered call's shares have made since they came in."""
+        return (close - stock_basis) * stock_shares
 
     def make_trade(exit_val_per_share, exit_date, reason, extra_cash=0.0,
                    n_close_legs=None):
@@ -352,7 +356,7 @@ def simulate_position(bars: list, i_signal: int, structure: str,
                     events.append({"date": b["date"][:10], "type": "assigned",
                                    "detail": f"shares called away at {sc['strike']}"})
                 else:
-                    stock_cash = (b["close"] - stock_basis) * stock_shares
+                    stock_cash = shares_pl(b["close"])
             if reason == "expired":
                 events.append({"date": b["date"][:10], "type": "expired",
                                "detail": f"settled at intrinsic ${settle:.2f}/sh"
@@ -369,12 +373,18 @@ def simulate_position(bars: list, i_signal: int, structure: str,
 
         if k == i_signal + 1:
             marks.append({"date": b["date"][:10],
-                          "value": round(legs_value(legs, b["close"], iv_k, days_left), 4)})
+                          "value": round(legs_value(legs, b["close"], iv_k, days_left), 4),
+                          "stock": round(shares_pl(b["close"]), 2)})
             continue   # management/assignment start the day AFTER entry
 
         # ── management (credit structures manage vs credit; debit vs debit) ──
+        # An early exit sells a covered call's shares at that day's close
+        # (v5.51: they were left out, so a falling stock looked like a win).
         val_close = legs_value(legs, b["close"], iv_k, days_left)
-        marks.append({"date": b["date"][:10], "value": round(val_close, 4)})
+        stock_cash = shares_pl(b["close"])
+        sold = f" · shares sold at ${b['close']:.2f}" if stock_shares else ""
+        marks.append({"date": b["date"][:10], "value": round(val_close, 4),
+                      "stock": round(stock_cash, 2)})
         if is_credit:
             cost_close = -val_close      # $ to buy back
             # Worst adverse mark inside the bar (stop first — conservative):
@@ -383,15 +393,15 @@ def simulate_position(bars: list, i_signal: int, structure: str,
             if stop_x is not None and worst >= credit * stop_x:
                 px = credit * stop_x
                 events.append({"date": b["date"][:10], "type": "stop",
-                               "detail": f"buy-back at {stop_x}× credit"})
+                               "detail": f"buy-back at {stop_x}× credit{sold}"})
                 spr = sum(option_spread(abs(L["entry_px"]), b["close"], L["strike"], days_left) for L in legs)
-                return make_trade(-(px + spr), b["date"][:10], "stop")
+                return make_trade(-(px + spr), b["date"][:10], "stop", stock_cash)
             if pt is not None and cost_close <= credit * (1 - pt / 100.0):
                 px = credit * (1 - pt / 100.0)
                 events.append({"date": b["date"][:10], "type": "profit_take",
-                               "detail": f"closed at {pt}% of max profit"})
+                               "detail": f"closed at {pt}% of max profit{sold}"})
                 spr = sum(option_spread(abs(L["entry_px"]) * 0.5, b["close"], L["strike"], days_left) for L in legs)
-                return make_trade(-(px + spr), b["date"][:10], "target")
+                return make_trade(-(px + spr), b["date"][:10], "target", stock_cash)
         else:
             # Debit structures: stop_x = FRACTION of the debit allowed to be
             # lost (0.5 → stop when value falls to half the debit paid);
@@ -419,15 +429,15 @@ def simulate_position(bars: list, i_signal: int, structure: str,
                                     b["close"], L["strike"], days_left) for L in legs)
             events.append({"date": b["date"][:10], "type": "roll",
                            "detail": f"closed at {days_left} DTE to roll"})
-            t = make_trade(val_close - spr, b["date"][:10], "roll")
+            t = make_trade(val_close - spr, b["date"][:10], "roll", stock_cash)
             t["roll_signal_i"] = k
             return t
         if exit_dte is not None and days_left <= exit_dte:
             spr = sum(option_spread(max(0.02, abs(val_close)) / max(1, len(legs)),
                                     b["close"], L["strike"], days_left) for L in legs)
             events.append({"date": b["date"][:10], "type": "dte_exit",
-                           "detail": f"closed at {days_left} DTE (rule: ≤{exit_dte})"})
-            return make_trade(val_close - spr, b["date"][:10], "dte_exit")
+                           "detail": f"closed at {days_left} DTE (rule: ≤{exit_dte}){sold}"})
+            return make_trade(val_close - spr, b["date"][:10], "dte_exit", stock_cash)
 
         # ── early assignment (shorts only; labeled model). Checked LAST
         # in the day's sequence: stops/profit-takes/DTE exits are trader
@@ -483,8 +493,11 @@ def simulate_chain(bars, i_signal, structure, iv_series, mgmt, contracts=1,
                    params=None, dividends=None, max_links=40, quote_fn=None):
     """simulate_position plus continuation logic:
       • reason "roll"            → re-enter the SAME structure next bar
-      • wheel: short_put assigned → covered calls (basis = put strike) until
-        called away → back to short puts.
+      • wheel: short_put assigned → covered calls until called away → back
+        to short puts.
+    Shares carried from one link to the next come in at the close that ended
+    the earlier one, so each move of the stock is booked once (v5.51: the fall
+    below the put's strike was booked again by every covered call).
     Returns the list of linked trades (chain_id stamped)."""
     p = dict(params or {})
     wheel = structure == "wheel"
@@ -512,11 +525,13 @@ def simulate_chain(bars, i_signal, structure, iv_series, mgmt, contracts=1,
                        if bars[k]["date"][:10] == t["exit_date"]), None)
         if exit_i is None:
             break
+        held = bars[exit_i]["close"]
         if t["reason"] == "roll":
+            basis = held if cur_struct == "covered_call" else None
             i = exit_i
             continue
         if wheel and t["reason"] == "assigned_shares":
-            basis = t["assigned_leg"]["strike"]
+            basis = held
             cur_struct = "covered_call"
             i = exit_i
             continue
@@ -527,6 +542,7 @@ def simulate_chain(bars, i_signal, structure, iv_series, mgmt, contracts=1,
             continue
         if wheel and t.get("stock_retained"):
             # CC expired OTM, still long shares → sell another call.
+            basis = held
             i = exit_i
             continue
         break
@@ -622,7 +638,7 @@ def run_portfolio(signals, bars_by_sym, iv_by_sym, structure, mgmt,
         for m in t["marks"]:
             if m["date"] >= t["exit_date"]:
                 continue
-            open_pl = (entry_cash + m["value"]) * t["contracts"] * CONTRACT
+            open_pl = (entry_cash + m["value"]) * t["contracts"] * CONTRACT + m["stock"]
             daily[m["date"]] = daily.get(m["date"], 0.0) + open_pl
     all_dates = sorted(set(list(daily.keys()) + list(realized.keys())))
     eq = start_equity

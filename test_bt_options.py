@@ -209,6 +209,40 @@ class TestCoveredCall(unittest.TestCase):
                             if e["type"] == "assigned"))
 
 
+    def _exit(self, after, mgmt):
+        """100 for five days, then `after`: the trade, and its closing price."""
+        bars = mk_bars(closes=[100.0] * 5 + [after] * 60)
+        t = bo.simulate_position(bars, 0, "covered_call", [IV] * 65, mgmt, params={"dte": 45})
+        return t, next(b["close"] for b in bars if b["date"] == t["exit_date"])
+
+    def test_every_exit_counts_the_shares(self):
+        """v5.51: a call closed early booked the option alone. A stock that
+        fell 20% showed as a win at "50% of max profit"."""
+        for after, mgmt, reason in ((80.0, {"profit_take_pct": 50}, "target"),
+                                    (80.0, {"exit_dte": 21}, "dte_exit"),
+                                    (80.0, {"roll_dte": 21}, "roll"),
+                                    (112.0, {"stop_x_credit": 2.0}, "stop")):
+            t, close = self._exit(after, mgmt)
+            self.assertEqual(reason, t["reason"])
+            shares = (close - 100.0) * 100
+            option = t["pnl"] - shares
+            # What is left is the option's own result: between losing three
+            # credits and keeping one.
+            self.assertLess(option, t["credit"] * 100, reason)
+            self.assertGreater(option, -t["credit"] * 300, reason)
+            self.assertEqual(after < 100, t["pnl"] < 0, reason)
+            self.assertEqual(reason != "roll", f"shares sold at ${after:.2f}" in t["events"][-1]["detail"])
+
+    def test_the_daily_curve_counts_them_too(self):
+        bars = mk_bars(closes=[100.0] * 5 + [80.0] * 60)
+        res = bo.run_portfolio([(bars[0]["date"], "S", 0)], {"S": bars}, {"S": [IV] * 65}, "covered_call",
+                               MGMT_NONE, params={"dte": 45}, start_equity=50_000)
+        t = res["trades"][0]
+        day = next(p for p in res["equity_curve"] if p["date"] == bars[10]["date"])
+        self.assertAlmostEqual(50_000 - 2000 + t["credit"] * 100, day["equity"], delta=20)
+        self.assertAlmostEqual(50_000 + t["pnl"], res["equity_curve"][-1]["equity"], places=2)
+
+
 class TestDefinedRisk(unittest.TestCase):
     def test_condor_max_loss_bounded_by_width(self):
         # Violent crash: condor loss can never exceed (width − credit).
@@ -285,9 +319,37 @@ class TestChains(unittest.TestCase):
         self.assertEqual(chain[0]["structure"], "short_put")
         self.assertEqual(chain[0]["reason"], "assigned_shares")
         self.assertEqual(chain[1]["structure"], "covered_call")
-        # CC links carry the put-strike basis, so their stock P/L is
-        # measured from the assignment price, not the later spot.
         self.assertGreater(chain[0]["legs"][0]["strike"], 90)
+
+    def test_the_shares_fall_only_once(self):
+        """v5.51: the assigned put booked the fall from its strike to the
+        close, and then every covered call booked it again from the strike."""
+        for after, mgmt in ((70.0, MGMT_NONE), (70.0, {"roll_dte": 10}), (85.0, MGMT_NONE)):
+            bars = mk_bars(closes=[100.0] * 3 + [after] * 137)
+            chain = bo.simulate_chain(bars, 0, "wheel", [IV] * 140, mgmt, params={"dte": 30})
+            self.assertEqual("assigned_shares", chain[0]["reason"])
+            self.assertGreaterEqual(len(chain), 3)
+            put = chain[0]
+            shares = (after - put["legs"][0]["strike"]) * 100
+            self.assertAlmostEqual(put["credit"] * 100 + shares - bo.leg_costs(1, 1), put["pnl"], places=2)
+            for t in chain[1:]:
+                self.assertGreater(t["pnl"], -5, "a flat stock costs a covered call nothing")
+                self.assertLessEqual(t["pnl"], t["credit"] * 100)
+
+    def test_a_rolled_covered_call_keeps_the_shares_it_has(self):
+        """The night between two calls belongs to the shares."""
+        closes = [100.0 - 0.5 * i for i in range(70)]
+        bars = mk_bars(closes=closes)
+        for b in bars[1:]:
+            b["open"] = b["open"] - 0.3                # part of every fall is a gap
+        chain = bo.simulate_chain(bars, 0, "covered_call", [IV] * 70, {"roll_dte": 21}, params={"dte": 45})
+        self.assertGreaterEqual(len(chain), 2)
+        by_day = {b["date"]: b for b in bars}
+        fell = (by_day[chain[-1]["exit_date"]]["close"] - bars[1]["open"]) * 100
+        options = sum(t["pnl"] for t in chain) - fell
+        credits = sum(t["credit"] for t in chain) * 100
+        self.assertGreater(options, 0)
+        self.assertLess(options, credits)
 
 
 class TestPortfolio(unittest.TestCase):
