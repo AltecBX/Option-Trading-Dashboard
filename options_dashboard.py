@@ -9069,6 +9069,22 @@ def build_watchlist_analyst() -> dict:
 _JSON_BODY_CACHE: dict = {}
 
 
+class _CountingReader:
+    """The connection's reader, counting what a request's body gave up."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.count = 0
+
+    def read(self, *args):
+        data = self._raw.read(*args)
+        self.count += len(data)
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class DashboardHandler(SimpleHTTPRequestHandler):
     # HTTP/1.1 → connection keep-alive. Every JSON path sets Content-Length
     # (verified across all 28 raw writers), so persistent connections are safe.
@@ -9105,8 +9121,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         """Wrap every request with wall clock timing (v1.39). The log
         line lands in server.log via _request_log for /api paths only,
         so static asset noise stays out."""
-        self._t0 = time.time()
         self._last_status = None
+        self._body_len = 0
         super().handle_one_request()
         try:
             path = getattr(self, "path", "") or ""
@@ -9115,6 +9131,24 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                              self._last_status, (time.time() - self._t0) * 1000.0)
         except Exception:
             pass
+        # A reply can go out before the body was read (wrong key, no such
+        # route). Read past it, or the next request on this connection starts
+        # in the middle of it (v5.51).
+        left = self._body_left()
+        while left > 0 and not self.close_connection:
+            if not self.rfile.read(min(left, 65536)):
+                self.close_connection = True
+            left = self._body_left()
+
+    # Nothing the app accepts is longer; past this the connection is closed.
+    _BODY_SKIP_MAX = 2_000_000
+
+    def setup(self):
+        super().setup()
+        self.rfile = _CountingReader(self.rfile)
+
+    def _body_left(self) -> int:
+        return getattr(self, "_body_len", 0) - self.rfile.count
 
     def send_response(self, code, message=None):  # noqa: N802
         self._last_status = code
@@ -9212,8 +9246,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         return ok
 
     def parse_request(self):  # noqa: D401
+        self._t0 = time.time()            # the request is here; idle time is not its own
         if not super().parse_request():
             return False
+        self.rfile.count = 0
+        try:
+            self._body_len = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            self._body_len = self._BODY_SKIP_MAX + 1
+        if self.headers.get("Transfer-Encoding"):
+            self._body_len = self._BODY_SKIP_MAX + 1      # length unknown
         if self._origin_ok():
             return True
         body = b"forbidden: origin check failed\n"
@@ -9354,7 +9396,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._send_store_error(exc)
             return
-        self.send_response(404); self.end_headers()
+        self._send_json({"error": "not found"}, status=404)
 
     def do_POST(self):  # noqa: N802
         parsed = urlparse(self.path)
@@ -10040,7 +10082,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 _log_warn(None, "api/edge", exc)
                 self._send_json({"error": str(exc)}, status=500)
             return
-        self.send_response(404); self.end_headers()
+        self._send_json({"error": "not found"}, status=404)
 
     def do_GET(self):  # noqa: N802
         parsed = urlparse(self.path)
@@ -14728,6 +14770,8 @@ whole screen and send it back.</p>
         if not getattr(self, "_cc_sent", False):
             self.send_header("Cache-Control", "no-store")
         self._cc_sent = False
+        if self._body_left() > self._BODY_SKIP_MAX and not self.close_connection:
+            self.send_header("Connection", "close")
         super().end_headers()
 
     def log_message(self, format, *args):  # noqa: A002
