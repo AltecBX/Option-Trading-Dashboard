@@ -472,6 +472,7 @@ def _row(c: dict) -> dict:
     """The table row: every decision-relevant field, flat."""
     pb = c.get("probability") or {}
     q = c["quote"] if c["legs"] < 4 else c["quote"]["put"]
+    lq = ((c.get("gates") or {}).get("liquidity") or {}).get("details") or q      # a condor's worse side
     prov = ((c.get("gates") or {}).get("data") or {}).get("provenance") or {}
     ev_ = (c.get("gates") or {}).get("events", {}).get("details") or {}
     return {
@@ -486,8 +487,8 @@ def _row(c: dict) -> dict:
         "dist_pct": c.get("dist_pct"), "expected_moves_out": c.get("expected_moves_out"),
         "k_sigma": c.get("k_sigma"), "delta": c.get("delta"),
         "credit": c.get("credit"), "net_credit": c.get("net_credit"), "credit_basis": c.get("credit_basis"),
-        "bid": q.get("bid"), "ask": q.get("ask"), "spread_pct": q.get("spread_pct"),
-        "oi": q.get("oi"), "volume": q.get("volume"),
+        "bid": q.get("bid"), "ask": q.get("ask"), "spread_pct": lq.get("spread_pct"),
+        "oi": lq.get("oi"), "volume": lq.get("volume"),
         "p0_model": pb.get("p0_model"), "p0_conservative": pb.get("p0_conservative"),
         "p0_measured": pb.get("p0_measured"), "p0_grade": pb.get("grade"),
         "p_touch": pb.get("p_touch"), "p_touch_measured": pb.get("p_touch_measured"),
