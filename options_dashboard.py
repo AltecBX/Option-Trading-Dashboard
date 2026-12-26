@@ -1303,6 +1303,78 @@ def load_daily(symbol: str, days: int = 90) -> list[dict]:
     return rows[-days:] if len(rows) > days else rows
 
 
+_UW_DOWN = ("Unusual Whales did not answer, so today's options flow is unavailable. "
+            "That says nothing about how busy the tape is.")
+
+
+def _flow_session() -> date:
+    """The session "today's flow" means: today once the bell has rung, the
+    last one before that. Without a start UW sends seven days (v5.51)."""
+    import market_calendar as _mktcal
+    now = datetime.now(_ET)
+    if _mktcal.is_session(now.date()) and now.time() >= _mktcal.SESSION_OPEN:
+        return now.date()
+    return _mktcal.previous_session(now.date())
+
+
+def _uw_num(v) -> float | None:
+    """UW sends most amounts as strings."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _uw_side_shares(a: dict) -> tuple[float | None, float | None]:
+    """How much of a flow alert's premium printed at the ask and at the bid,
+    0-1 each; the rest printed in between. None when UW did not say: a
+    guessed 50% made every alert half bullish (v5.51)."""
+    prem = _uw_num(a.get("total_premium"))
+    if not prem or prem <= 0:
+        return None, None
+    ask, bid = (None if v is None else max(0.0, min(1.0, v / prem))
+                for v in (_uw_num(a.get("total_ask_side_prem")), _uw_num(a.get("total_bid_side_prem"))))
+    return ask, bid
+
+
+def _uw_options_day(raw) -> dict:
+    """The latest day of UW's options-volume rows, with the totals it leaves
+    to the reader. Every field is None when UW did not send it."""
+    rows = [r for r in (raw if isinstance(raw, list) else [raw]) if isinstance(r, dict)]
+    rec = max(rows, key=lambda r: str(r.get("date") or ""), default={})
+    n = {k: _uw_num(rec.get(k)) for k in ("call_volume", "put_volume", "call_premium", "put_premium",
+                                          "avg_30_day_call_volume", "avg_30_day_put_volume")}
+
+    def both(a, b):
+        return None if n[a] is None or n[b] is None else n[a] + n[b]
+
+    def whole(v):
+        return None if v is None else int(v)
+    return {
+        "call_volume": whole(n["call_volume"]), "put_volume": whole(n["put_volume"]),
+        "call_premium": n["call_premium"], "put_premium": n["put_premium"],
+        "total_volume": whole(both("call_volume", "put_volume")),
+        "total_premium": both("call_premium", "put_premium"),
+        "avg_volume": whole(both("avg_30_day_call_volume", "avg_30_day_put_volume")),
+        # Contracts, like the call and put volume shown beside it.
+        "put_call_ratio": (n["put_volume"] / n["call_volume"]
+                           if n["put_volume"] is not None and n["call_volume"] else None),
+    }
+
+
+def _uw_iv_rank(uw: Any, symbol: str) -> dict | None:
+    """Where implied volatility sits in its own past year, from UW's daily
+    volatility. Worked out here because UW's docs show its ready-made rank
+    both as 0.65 and as 10.76. None when there is too little history."""
+    rows = [r for r in (uw.iv_rank(symbol) or []) if isinstance(r, dict)]
+    rows.sort(key=lambda r: str(r.get("date") or ""))
+    vols = [_uw_num(r.get("volatility")) for r in rows]
+    if not vols or not vols[-1] or vols[-1] <= 0:
+        return None
+    return rank_and_percentile([v for v in vols if v and v > 0], vols[-1])
+
+
 def _normalize_flow_trade(a: dict) -> dict:
     """UW flow alert shapes vary across endpoints and over time. Coerce
     one alert to a stable dict the frontend can render without
@@ -1325,10 +1397,11 @@ def _normalize_flow_trade(a: dict) -> dict:
     is_sweep = bool(_f("has_sweep", "is_sweep", default=False) or
                     _f("trade_code", default="") == "SWEEP" or
                     "sweep" in str(_f("flags", default="") or "").lower())
-    ask_pct_raw = _f("ask_side_perc", "ask_perc", default=0.5, cast=float) or 0.5
-    ask_pct = max(0.0, min(1.0, float(ask_pct_raw)))
-    side_label = "ask" if ask_pct >= 0.6 else ("bid" if ask_pct <= 0.4 else "mid")
-    sentiment = "bullish" if (side == "call" and side_label == "ask") or (side == "put" and side_label == "bid") \
+    volume, oi = _f("volume", cast=int), _f("open_interest", cast=int)
+    ask_pct, bid_pct = _uw_side_shares(a)
+    side_label = ("ask" if (ask_pct or 0) >= 0.6 else "bid" if (bid_pct or 0) >= 0.6
+                  else "n/a" if ask_pct is None or bid_pct is None else "mid")
+    sentiment = "n/a" if side_label == "n/a" else "bullish" if (side == "call" and side_label == "ask") or (side == "put" and side_label == "bid") \
         else ("bearish" if (side == "put" and side_label == "ask") or (side == "call" and side_label == "bid") else "neutral")
     return {
         "ts": _f("executed_at", "trade_time", "created_at", default=None),
@@ -1336,145 +1409,87 @@ def _normalize_flow_trade(a: dict) -> dict:
         "strike": _f("strike", default=None, cast=float),
         "expiry": _f("expiry", "expiration", default=None),
         "price": _f("price", "trade_price", default=None, cast=float),
-        "size": _f("size", "volume", default=None, cast=int),
+        # total_size is this alert; volume is the contract's whole day.
+        "size": _f("total_size", default=None, cast=int),
         "premium": _f("total_premium", "premium", default=0.0, cast=float),
-        "open_interest": _f("open_interest", default=None, cast=int),
-        "volume": _f("volume", default=None, cast=int),
+        "open_interest": oi,
+        "volume": volume,
         "iv": _f("implied_volatility", "iv", default=None, cast=float),
         "delta": _f("delta", default=None, cast=float),
         "ask_side_pct": ask_pct,
         "side_label": side_label,
         "is_sweep": is_sweep,
         "sentiment": sentiment,
-        "vol_oi_ratio": (
-            (_f("volume", default=0, cast=int) or 0) / max(1, (_f("open_interest", default=1, cast=int) or 1))
-        ),
+        "vol_oi_ratio": (volume / oi if volume is not None and oi else None),
     }
 
 
 def _compute_premium_richness(uw: Any, symbol: str) -> dict:
-    """Identify whether options premium for `symbol` is unusually
-    attractive to a covered-call seller. Pulls ticker-level options
-    volume + state + IV references and produces a Premium Richness
-    Score 0-100 plus a short verdict.
+    """Whether options premium for `symbol` is attractive to someone who
+    sells it: a score 0-100 and a short verdict.
 
-    Inputs (best-effort across UW response variations):
-      - total_volume, total_premium today
-      - put_call_ratio
-      - iv_rank / iv_pct (when present)
-      - implied_movement (ATM straddle)
+    What makes premium rich is implied volatility against its own past year,
+    so without that there is no verdict. Options volume against its 30-day
+    average and a one-sided put/call ratio can lift the score, but cannot
+    call cheap options rich (v5.51: every name UW reads was missing here, so
+    the scanner never had a row).
     """
     out = {
         "symbol": symbol,
         "score": 0,
         "verdict": "Insufficient data",
         "verdict_class": "verdict-wait",
-        "reason": "",
+        "reason": "Unusual Whales sent no volatility history for this stock, so its "
+                  "premium cannot be called rich or thin.",
         "stats": {},
         "data_available": False,
     }
     try:
-        vol_data = uw.ticker_options_volume(symbol) or {}
-        state = uw.stock_state(symbol) or {}
-    except Exception:  # noqa: BLE001
+        rank = _uw_iv_rank(uw, symbol)
+        day = _uw_options_day(uw.ticker_options_volume(symbol)) if rank else None
+    except Exception as exc:  # noqa: BLE001
+        _log_warn(symbol, "uw.premium_richness", exc)
+        return out
+    if not rank:
         return out
 
-    def _f(d, *keys, default=None, cast=None):
-        if not isinstance(d, dict):
-            return default
-        for k in keys:
-            v = d.get(k)
-            if v is None:
-                continue
-            if cast is None:
-                return v
-            try:
-                return cast(v)
-            except (TypeError, ValueError):
-                continue
-        return default
+    iv_rank = rank["rank"]
+    parts = [iv_rank]
+    facts = [f"Implied volatility is at {iv_rank:.0f}% of its one-year range"]
+    # A day still trading is always below its average, so only a busy one counts.
+    rel_vol = day["total_volume"] / day["avg_volume"] if day["total_volume"] and day["avg_volume"] else None
+    if rel_vol is not None and rel_vol >= 1:
+        parts.append(min(100, 30 * math.log2(rel_vol) + 30))   # 1x = 30, 2x = 60, 4x = 90
+        facts.append(f"options volume is {rel_vol:.1f}x its 30-day average")
+    pcr = day["put_call_ratio"]
+    if pcr is not None and (pcr >= 1.5 or pcr <= 0.7):
+        parts.append(70 if pcr >= 2.0 or pcr <= 0.5 else 50)
+        facts.append(f"the put/call ratio is {pcr:.2f}")
+    # Neither may argue the volatility down, nor call the cheap half rich.
+    score = max(iv_rank, sum(parts) / len(parts))
+    score = int(round(score if iv_rank >= 50 else min(score, 59)))
 
-    total_volume = _f(vol_data, "total_volume", "volume", default=None, cast=int)
-    total_premium = _f(vol_data, "total_premium", "premium", default=None, cast=float)
-    avg_volume = _f(vol_data, "avg_volume", "avg_30d_volume", default=None, cast=float)
-    pcr = _f(vol_data, "put_call_ratio", "pc_ratio", default=None, cast=float)
-    iv_rank = _f(state, "iv_rank", default=None, cast=float)
-    iv_pct = _f(state, "iv_percentile", "iv_pct", default=None, cast=float)
-    implied_move = _f(state, "implied_move", "atm_iv", default=None, cast=float)
-    last_price = _f(state, "last", "price", "last_price", default=None, cast=float)
-
-    # Some data was returned. Build score from whatever signals we have.
-    available = any(v is not None for v in (total_volume, total_premium, iv_rank, iv_pct, pcr))
-    if not available:
-        return out
-
-    score = 0
-    weights_used = 0
-
-    # Volume vs avg — high relative volume = catalyst-driven flow.
-    if total_volume and avg_volume and avg_volume > 0:
-        rel_vol = total_volume / avg_volume
-        # 1.0x = 30, 2.0x = 60, 4.0x = 90.
-        import math
-        score += max(0, min(100, 30 * math.log2(max(rel_vol, 0.5)) + 30))
-        weights_used += 1
-
-    # IV rank — when high, premium is rich vs the stock's own history.
-    if iv_rank is not None:
-        score += max(0, min(100, iv_rank))
-        weights_used += 1
-    elif iv_pct is not None:
-        score += max(0, min(100, iv_pct))
-        weights_used += 1
-
-    # PCR signal — extreme reads (≤0.5 or ≥2.0) suggest one-sided positioning,
-    # which usually means one side of premium is very rich.
-    if pcr is not None:
-        if pcr >= 2.0 or pcr <= 0.5:
-            score += 70
-            weights_used += 1
-        elif pcr >= 1.5 or pcr <= 0.7:
-            score += 50
-            weights_used += 1
-
-    if weights_used == 0:
-        return out
-
-    final_score = int(round(score / weights_used))
-    final_score = max(0, min(100, final_score))
-
-    if final_score >= 75:
-        verdict = "Premium is rich"
-        verdict_class = "verdict-sell"
-        reason = "Implied vol is elevated and/or volume is well above average. Conditions favor selling premium."
-    elif final_score >= 60:
-        verdict = "Premium is moderately rich"
-        verdict_class = "verdict-partial"
-        reason = "Decent edge for sellers, but not a fat pitch. Flow context matters."
-    elif final_score >= 40:
-        verdict = "Premium is fair"
-        verdict_class = "verdict-wait"
-        reason = "Pricing reflects historical norms. No special edge to selling."
+    if score >= 75:
+        verdict, verdict_class = "Premium is rich", "verdict-sell"
+    elif score >= 60:
+        verdict, verdict_class = "Premium is moderately rich", "verdict-partial"
+    elif score >= 40:
+        verdict, verdict_class = "Premium is fair", "verdict-wait"
     else:
-        verdict = "Premium is thin"
-        verdict_class = "verdict-avoid"
-        reason = "IV and volume are subdued. Selling premium here gives up upside without much credit."
-
+        verdict, verdict_class = "Premium is thin", "verdict-avoid"
     return {
         "symbol": symbol,
-        "score": final_score,
+        "score": score,
         "verdict": verdict,
         "verdict_class": verdict_class,
-        "reason": reason,
+        "reason": "; ".join(facts) + ".",
         "stats": {
-            "total_volume": total_volume,
-            "avg_volume": avg_volume,
-            "total_premium": total_premium,
+            "total_volume": day["total_volume"],
+            "avg_volume": day["avg_volume"],
+            "total_premium": day["total_premium"],
             "put_call_ratio": pcr,
             "iv_rank": iv_rank,
-            "iv_percentile": iv_pct,
-            "implied_move": implied_move,
-            "last_price": last_price,
+            "iv_percentile": rank["percentile"],
         },
         "data_available": True,
     }
@@ -1620,6 +1635,7 @@ def _compute_momentum_score(uw: Any, symbol: str) -> dict:
         )
     )
 
+    unconfirmed = "Flow not yet confirming." if has_flow else "No flow read to confirm it."
     if score >= 70 and flow_aligned:
         verdict = "Flow-confirmed bullish breakout"
         verdict_class = "verdict-sell"
@@ -1627,7 +1643,7 @@ def _compute_momentum_score(uw: Any, symbol: str) -> dict:
     elif score >= 70:
         verdict = "Bullish momentum"
         verdict_class = "verdict-sell"
-        reason = f"Price action bullish (gap {gap_pct:+.2f}%, +{from_open_pct:.2f}% from open). Flow not yet confirming."
+        reason = f"Price action bullish (gap {gap_pct:+.2f}%, +{from_open_pct:.2f}% from open). {unconfirmed}"
     elif score <= 30 and flow_aligned:
         verdict = "Flow-confirmed bearish breakdown"
         verdict_class = "verdict-avoid"
@@ -1635,7 +1651,7 @@ def _compute_momentum_score(uw: Any, symbol: str) -> dict:
     elif score <= 30:
         verdict = "Bearish momentum"
         verdict_class = "verdict-avoid"
-        reason = f"Price action bearish ({from_open_pct:+.2f}% from open). Flow not yet confirming."
+        reason = f"Price action bearish ({from_open_pct:+.2f}% from open). {unconfirmed}"
     elif flow_diverges:
         verdict = "Flow divergence"
         verdict_class = "verdict-partial"
@@ -1734,9 +1750,23 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
         "data_available": False,
     }
 
-    alerts = uw.flow_alerts(symbol, limit=200, min_premium=0)
+    session = _flow_session().isoformat()
+    empty["session"] = session
+    if session != _et_today().isoformat():
+        empty["reason"] = (f"No unusual options flow in the last session ({session}). "
+                           "Standard covered-call decisioning applies.")
+    # A call that failed is not a quiet tape (v5.51).
+    unavailable = {**empty, "overall": None, "verdict": "Flow unavailable",
+                   "reason": _UW_DOWN, "unavailable": True}
+    alerts = uw.flow_alerts(symbol, limit=200, min_premium=0, newer_than=session)
+    if alerts is None:
+        return unavailable
     if not alerts:
         return empty
+    if not current_price or current_price <= 0:
+        # Covered-call risk needs a price; the newest alert carries one.
+        current_price = next((p for p in (_uw_num(a.get("underlying_price")) for a in alerts
+                                          if isinstance(a, dict)) if p), 0.0)
 
     # Aggregate — UW alert payloads vary; tolerate missing fields.
     total_call_prem = 0.0
@@ -1748,6 +1778,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
     call_above = 0.0
     put_below = 0.0
     n_alerts = 0
+    call_known = put_known = 0.0        # premium whose side UW gave
     for a in alerts:
         try:
             t = (a.get("type") or a.get("option_type") or "").lower()
@@ -1755,15 +1786,9 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
             if prem <= 0:
                 continue
             n_alerts += 1
-            # Ask-side share — UW flags this multiple ways; use whatever is present.
-            ask_pct = a.get("ask_side_perc")
-            if ask_pct is None:
-                ask_pct = a.get("ask_perc") or 0.5
-            try:
-                ask_pct = float(ask_pct)
-            except (TypeError, ValueError):
-                ask_pct = 0.5
-            ask_share = prem * max(0.0, min(1.0, ask_pct))
+            share, _ = _uw_side_shares(a)
+            ask_share = prem * (share or 0.0)
+            known = prem if share is not None else 0.0
             # Sweep flag — different keys observed across UW responses.
             is_sweep = bool(a.get("has_sweep") or a.get("is_sweep") or
                             (a.get("trade_code") == "SWEEP") or
@@ -1774,6 +1799,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
                 strike = 0.0
             if t.startswith("c"):
                 total_call_prem += prem
+                call_known += known
                 ask_call_prem += ask_share
                 if is_sweep:
                     call_sweeps += 1
@@ -1783,6 +1809,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
                     call_above += ask_share
             elif t.startswith("p"):
                 total_put_prem += prem
+                put_known += known
                 ask_put_prem += ask_share
                 if is_sweep:
                     put_sweeps += 1
@@ -1793,10 +1820,13 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
 
     if n_alerts == 0:
         return empty
+    if call_known + put_known <= 0:
+        return {**unavailable, "reason": "Unusual Whales did not say which side today's options traded "
+                                         "on, so the flow cannot be read as bullish or bearish."}
 
     # ── Bullish sub-score ──
     # Ask-side call concentration + sweep density + total premium magnitude.
-    call_ask_share = (ask_call_prem / total_call_prem) if total_call_prem > 0 else 0.0
+    call_ask_share = (ask_call_prem / call_known) if call_known > 0 else 0.0
     call_sweep_share = (call_sweeps / max(1, n_alerts))
     # Magnitude factor: log-scaled. $50K = 30, $500K = 60, $5M = 90.
     import math
@@ -1811,7 +1841,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
     bullish = max(0, min(100, bullish))
 
     # ── Bearish sub-score (mirror) ──
-    put_ask_share = (ask_put_prem / total_put_prem) if total_put_prem > 0 else 0.0
+    put_ask_share = (ask_put_prem / put_known) if put_known > 0 else 0.0
     put_sweep_share = (put_sweeps / max(1, n_alerts))
     put_mag = 0.0
     if ask_put_prem > 0:
@@ -1927,6 +1957,7 @@ def _compute_flow_score(uw: Any, symbol: str, current_price: float = 0.0) -> dic
             "put_below_strike_premium": round(put_below, 2),
             "alert_count": n_alerts,
         },
+        "session": session,
         "data_available": True,
     }
 
@@ -7853,24 +7884,7 @@ def build_earnings_extra(symbol: str) -> dict:
         if _UW_AVAILABLE and _uw_client is not None:
             uw = _uw_client.get_client()
             if uw is not None:
-                raw = uw.ticker_options_volume(symbol)
-                rec = None
-                if isinstance(raw, list) and raw:
-                    s = [x for x in raw if isinstance(x, dict)]
-                    s.sort(key=lambda x: x.get("date") or "", reverse=True)
-                    rec = s[0] if s else None
-                elif isinstance(raw, dict):
-                    rec = raw
-                if isinstance(rec, dict):
-                    for k in ("total_volume", "volume", "options_volume",
-                              "total_options_volume"):
-                        v = rec.get(k)
-                        if v is not None:
-                            try:
-                                out["options_volume"] = int(float(v))
-                                break
-                            except (TypeError, ValueError):
-                                continue
+                out["options_volume"] = _uw_options_day(uw.ticker_options_volume(symbol))["total_volume"]
     except Exception:
         pass
     return out
@@ -10828,8 +10842,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if uw is None:
                     _uw_send({"data": []})
                     return
-                data = uw.flow_alerts(symbol, limit=limit, min_premium=min_premium)
-                _uw_send({"symbol": symbol, "data": data or []})
+                data = uw.flow_alerts(symbol, limit=limit, min_premium=min_premium,
+                                      newer_than=_flow_session().isoformat())
+                if data is None:
+                    _uw_send({"symbol": symbol, "error": _UW_DOWN}, status=502)
+                    return
+                _uw_send({"symbol": symbol, "data": data})
                 return
 
             if parsed.path == "/api/uw/option_chains":
@@ -11020,7 +11038,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if uw is None:
                     _uw_send({"data": []})
                     return
-                alerts = uw.flow_alerts(symbol, limit=limit, min_premium=0) or []
+                alerts = uw.flow_alerts(symbol, limit=limit, min_premium=0,
+                                        newer_than=_flow_session().isoformat())
+                if alerts is None:
+                    _uw_send({"symbol": symbol, "error": _UW_DOWN}, status=502)
+                    return
                 normalized = []
                 for a in alerts:
                     try:
@@ -11049,7 +11071,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 # but is heavier; flow_alerts already covers what we
                 # need for the strike card's "today's volume + ask
                 # share" overlay and reuses the cache.
-                alerts = uw.flow_alerts(symbol, limit=200, min_premium=0) or []
+                alerts = uw.flow_alerts(symbol, limit=200, min_premium=0,
+                                        newer_than=_flow_session().isoformat())
+                if alerts is None:
+                    _uw_send({"symbol": symbol, "error": _UW_DOWN}, status=502)
+                    return
                 buckets = {}  # (side, strike, expiry) -> aggregates
                 for a in alerts:
                     if not isinstance(a, dict):
@@ -11075,7 +11101,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         b["volume"] += int(n["size"] or 0)
                     prem = float(n.get("premium") or 0)
                     b["premium"] += prem
-                    b["ask_premium"] += prem * float(n.get("ask_side_pct") or 0.5)
+                    b["ask_premium"] += prem * (n.get("ask_side_pct") or 0.0)
                     if n.get("is_sweep"):
                         b["sweep_count"] += 1
                     if n.get("vol_oi_ratio") and n["vol_oi_ratio"] > b["vol_oi_max"]:
@@ -11091,7 +11117,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/uw/premium_richness":
                 # Single-ticker premium richness — used by the
                 # watchlist Premium Richness scanner. Lightweight:
-                # one ticker_options_volume call plus one stock_state.
+                # one ticker_options_volume call plus one iv_rank.
                 qs = parse_qs(parsed.query)
                 symbol = (qs.get("symbol", [""])[0] or "").upper().strip()
                 if not symbol:
@@ -11164,7 +11190,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     _uw_send({"candidates": []})
                     return
                 try:
-                    alerts = uw.market_flow_alerts(limit=300, min_premium=50000) or []
+                    alerts = uw.market_flow_alerts(limit=300, min_premium=50000,
+                                                   newer_than=_flow_session().isoformat())
+                    if alerts is None:
+                        _uw_send({"error": _UW_DOWN}, status=502)
+                        return
                     # Aggregate per-symbol: total premium, ask-side share, alert count.
                     by_sym: dict[str, dict] = {}
                     for a in alerts:
@@ -11182,13 +11212,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                             prem = 0.0
                         if prem <= 0:
                             continue
-                        ap = a.get("ask_side_perc")
-                        if ap is None:
-                            ap = a.get("ask_perc") or 0.5
-                        try:
-                            ap = max(0.0, min(1.0, float(ap)))
-                        except (TypeError, ValueError):
-                            ap = 0.5
+                        ap = _uw_side_shares(a)[0] or 0.0
                         side = (a.get("type") or a.get("option_type") or "").lower()
                         is_call = side.startswith("c")
                         is_put = side.startswith("p")
@@ -11259,103 +11283,28 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     flow_score = _compute_flow_score(uw, symbol, float(last_price or 0))
                 except Exception:
                     flow_score = None
-                # IV rank from stock_state (lightweight).
                 iv_rank = None
                 try:
-                    state = uw.stock_state(symbol) or {}
-                    if isinstance(state, dict):
-                        iv_rank_raw = state.get("iv_rank") or state.get("iv_percentile")
-                        if iv_rank_raw is not None:
-                            iv_rank = float(iv_rank_raw)
-                except Exception:
-                    pass
+                    iv_rank = (_uw_iv_rank(uw, symbol) or {}).get("rank")
+                except Exception as exc:  # noqa: BLE001
+                    _log_warn(symbol, "scanner.iv_rank", exc)
                 # Total options premium today across ALL trades (not just
                 # unusual). UW's flow_alerts only captures unusual flow,
                 # which can be a small slice of the day's total — e.g.
                 # AKAM might have $10M+ total premium with only $112K
                 # flagged as unusual. ticker_options_volume covers the
                 # full-day picture and is what the UW website chart shows.
-                #
-                # The response shape on basic plan can be:
-                #   - dict (flat single-day):   {"total_premium": ..., ...}
-                #   - dict-with-data:           {"data": {...}}  (already unwrapped by client)
-                #   - list of daily dicts:      [{"date": "2026-05-01", ...}, ...]
-                # We tolerate all three — pick today's row from a list, else
-                # use the dict directly.
-                total_premium_today = None
-                total_volume_today = None
-                call_premium_today = None
-                put_premium_today = None
-                call_volume_today = None
-                put_volume_today = None
-                pcr_today = None
-                avg_volume_30d = None
                 try:
-                    raw = uw.ticker_options_volume(symbol)
-                    # Normalize to a single record dict for today.
-                    rec = None
-                    if isinstance(raw, list) and raw:
-                        # Pick the most recent entry (sort by date desc).
-                        try:
-                            sortable = [r for r in raw if isinstance(r, dict)]
-                            sortable.sort(key=lambda r: r.get("date") or "", reverse=True)
-                            rec = sortable[0] if sortable else None
-                        except Exception:
-                            rec = raw[-1] if isinstance(raw[-1], dict) else None
-                    elif isinstance(raw, dict):
-                        rec = raw
-
-                    def _f(d, *keys):
-                        if not isinstance(d, dict):
-                            return None
-                        for k in keys:
-                            v = d.get(k)
-                            if v is not None:
-                                try:
-                                    return float(v)
-                                except (TypeError, ValueError):
-                                    continue
-                        return None
-
-                    if isinstance(rec, dict):
-                        total_premium_today = _f(rec, "total_premium", "premium",
-                                                 "options_premium", "total_options_premium")
-                        call_premium_today = _f(rec, "call_premium", "calls_premium",
-                                                "total_call_premium", "bullish_premium")
-                        put_premium_today = _f(rec, "put_premium", "puts_premium",
-                                               "total_put_premium", "bearish_premium")
-                        tv_raw = _f(rec, "total_volume", "volume", "options_volume", "total_options_volume")
-                        total_volume_today = int(tv_raw) if tv_raw is not None else None
-                        cv_raw = _f(rec, "call_volume", "calls_volume", "total_call_volume")
-                        call_volume_today = int(cv_raw) if cv_raw is not None else None
-                        pv_raw = _f(rec, "put_volume", "puts_volume", "total_put_volume")
-                        put_volume_today = int(pv_raw) if pv_raw is not None else None
-                        pcr_today = _f(rec, "put_call_ratio", "pc_ratio", "p_c_ratio")
-                        avg_raw = _f(rec, "avg_30_day_volume", "avg_volume", "average_volume")
-                        avg_volume_30d = int(avg_raw) if avg_raw is not None else None
-
-                    # If we got call+put premium but not total, derive it.
-                    if total_premium_today is None and (call_premium_today is not None or put_premium_today is not None):
-                        total_premium_today = (call_premium_today or 0) + (put_premium_today or 0)
-                    # Same fallback for volume — UW returns call_volume + put_volume
-                    # separately on most tickers, no flat total_volume field.
-                    if total_volume_today is None and (call_volume_today is not None or put_volume_today is not None):
-                        total_volume_today = (call_volume_today or 0) + (put_volume_today or 0)
-                    # If we got total but not call/put, leave the split as None.
-                    # If we got call+put but not P/C ratio, derive it.
-                    if pcr_today is None and call_premium_today and call_premium_today > 0 and put_premium_today is not None:
-                        try:
-                            pcr_today = put_premium_today / call_premium_today
-                        except (TypeError, ZeroDivisionError):
-                            pass
-                except Exception:
-                    pass
+                    day = _uw_options_day(uw.ticker_options_volume(symbol))
+                except Exception as exc:  # noqa: BLE001
+                    _log_warn(symbol, "scanner.options_volume", exc)
+                    day = _uw_options_day(None)
                 # Net premium = call premium - put premium. The UW chart in
                 # screenshot shows this as "Net Prem". When call_premium and
                 # put_premium are available, compute it; otherwise leave None.
                 net_premium_today = None
-                if call_premium_today is not None and put_premium_today is not None:
-                    net_premium_today = call_premium_today - put_premium_today
+                if day["call_premium"] is not None and day["put_premium"] is not None:
+                    net_premium_today = day["call_premium"] - day["put_premium"]
 
                 # Analyst catalyst signals — lightweight subset of the full
                 # analyst card. Only the fields the scanner ranks on:
@@ -11394,15 +11343,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     "earnings_class": earnings_class,
                     "iv_rank": iv_rank,
                     "flow_score": flow_score,
-                    "total_premium_today": total_premium_today,
-                    "total_volume_today": total_volume_today,
-                    "call_premium_today": call_premium_today,
-                    "put_premium_today": put_premium_today,
-                    "call_volume_today": call_volume_today,
-                    "put_volume_today": put_volume_today,
+                    "total_premium_today": day["total_premium"],
+                    "total_volume_today": day["total_volume"],
+                    "call_premium_today": day["call_premium"],
+                    "put_premium_today": day["put_premium"],
+                    "call_volume_today": day["call_volume"],
+                    "put_volume_today": day["put_volume"],
                     "net_premium_today": net_premium_today,
-                    "put_call_ratio": pcr_today,
-                    "avg_volume_30d": avg_volume_30d,
+                    "put_call_ratio": day["put_call_ratio"],
+                    "avg_volume_30d": day["avg_volume"],
                     "analyst": analyst_signal,
                 })
                 return
@@ -11415,7 +11364,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 method = (qs.get("method", [""])[0] or "").strip()
                 symbol = (qs.get("symbol", [""])[0] or "").upper().strip()
                 allowed = {
-                    "ticker_options_volume", "stock_state", "flow_alerts",
+                    "ticker_options_volume", "stock_state", "flow_alerts", "iv_rank",
                     "option_chains", "greek_exposure", "net_premium",
                     "market_tide", "sector_flow", "spike",
                 }
