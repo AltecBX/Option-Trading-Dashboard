@@ -5379,8 +5379,8 @@ function App() {
                           setPositions={setPositions} />
         </TabPanel>
 
-        {/* Earnings vol crush (v1.15) — heuristic post-earnings IV crush
-            for watchlist tickers with earnings inside 14 days. Auto-hides
+        {/* Earnings vol crush — how far option prices say volatility falls
+            after the report, for watchlist names inside 14 days. Auto-hides
             when no upcoming earnings on the watchlist. */}
         <TabPanel tab="flow" active={activeTab}>
         <EarningsCrushCard

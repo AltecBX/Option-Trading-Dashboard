@@ -735,7 +735,7 @@ class TheFrameStaysOnScreen(unittest.TestCase):
                  quotes=None, tab_order=None, setup_board=None, live=None, uw=None,
                  buyers=None, report_card=None, hotlist=None, debt=None, daily_history=None,
                  share_history=None, swings=None, intraday=None, credit_risk=None,
-                 ewhispers=None, push=None):
+                 ewhispers=None, push=None, crush=None):
         """Open the app with a production-sized news feed and measure the
         frame. Returns (geometry, page errors)."""
         from playwright.sync_api import sync_playwright
@@ -783,6 +783,7 @@ class TheFrameStaysOnScreen(unittest.TestCase):
         # asked for (the calendar picture comes through the dashboard).
         self._ewhispers = ewhispers
         self._push = push
+        self._crush = crush
         self.ewhispers_urls = []
         pw = sync_playwright().start()
         kw = {"executable_path": CHROMIUM} if Path(CHROMIUM).exists() else {}
@@ -818,6 +819,9 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
                 self.offsite.append(host)
                 r.abort()
+                return
+            if self._crush is not None and "/api/earnings_iv_crush" in url:
+                r.fulfill(status=200, content_type="application/json", body=json.dumps(self._crush))
                 return
             if self._push is not None and "/api/push/status" in url:
                 r.fulfill(status=200, content_type="application/json", body=json.dumps(self._push))
@@ -3987,6 +3991,26 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             self.assertIn("Yahoo's latest balance sheet", page.inner_text(".cr-debt-note"))
             tip = page.evaluate("[...document.querySelectorAll('.cr-stats span')].map(s => s.title).join(' ')")
             self.assertIn("Yahoo's latest balance sheet, for every day", tip)
+            self.assertEqual(errs, [], f"the page threw: {errs[:2]}")
+        finally:
+            self._close(handles)
+
+    def test_the_earnings_vol_crush_card(self):
+        # v5.51: it had not been seen for months (every symbol failed on the
+        # server), and its figure was wrong when it was.
+        row = {"symbol": "DAL", "next_earnings": "2027-01-12", "days_to_earnings": 17, "expiry": "2027-01-15",
+               "iv_now_pct": 61.4, "iv_after_pct": 34.2, "crush_pct": 44.3, "priced_move_pct": 7.9}
+        geo, errs, handles = self._measure(390, 844, tab="flow", crush={
+            "rows": [row, dict(row, symbol="GOOGL", crush_pct=12.0)], "building": False})
+        page = handles[2]
+        try:
+            page.wait_for_selector(".earnings-crush-card .ec-row", timeout=20000)
+            text = page.inner_text(".ec-row")
+            for bit in ("DAL", "61%", "34%", "44%", "±7.9%"):
+                self.assertIn(bit, text)
+            over = page.evaluate("[...document.querySelectorAll('.ec-head, .ec-row, .ec-row span')]"
+                                 ".filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.innerText)")
+            self.assertEqual([], over, "nothing is cut off on a phone")
             self.assertEqual(errs, [], f"the page threw: {errs[:2]}")
         finally:
             self._close(handles)

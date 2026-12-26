@@ -7339,7 +7339,7 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
 }
 .ec-head, .ec-row {
   display: grid;
-  grid-template-columns: 80px 100px 60px 100px 90px 70px;
+  grid-template-columns: 1.1fr 1.5fr .7fr .9fr .9fr .9fr 1.1fr;
   gap: 8px;
   padding: 8px 12px;
   font-family: var(--font-mono);
@@ -7364,7 +7364,7 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
 .ec-row .down { color: var(--down); font-weight: 700; }
 .ec-row .warn { color: var(--warn); font-weight: 700; }
 @media (max-width: 900px) {
-  .ec-head, .ec-row { grid-template-columns: 60px 80px 40px 80px 70px 50px; font-size: 10px; }
+  .ec-head, .ec-row { gap: 5px; padding: 8px 6px; font-size: 10px; }
 }
 
 /* ─── Roll P/L modeling section (v1.16) ───────────────────────────── */

@@ -28,7 +28,6 @@ import os
 import re
 import sys
 import socket
-import statistics
 import functools
 import threading
 import time
@@ -8165,106 +8164,81 @@ def _mc_snapshot(kind: str, days: int) -> dict:
 _mc_load_disk()
 
 # ── Earnings vol crush (v5.51) ──────────────────────────────────────────────
-# The route worked through the whole watchlist inside one request: two Yahoo
-# calls for each of 1,276 names, had it run at all. The board already knows
-# who reports when, so only the soonest _CRUSH_MAX reporters are asked, on a
-# background thread, and the answer is kept.
+# What option prices say volatility falls to once the report is out. The old
+# card worked through the whole watchlist inside one request, and compared
+# price swings before a report with swings after it, the earnings jump
+# included: Delta "crushed" -121%. The board knows who reports when, so the
+# soonest _CRUSH_MAX reporters are read, one chain each, on a background
+# thread, and the answer is kept.
 
 _CRUSH_MAX = 30
-_CRUSH_TTL = 6 * 3600.0
+_CRUSH_TTL = 2 * 3600.0
 _CRUSH_LOCK = threading.Lock()
 _CRUSH: dict = {"key": None, "ts": 0.0, "rows": [], "running": False}
 
 
-def _crush_samples(hist, past_dates: list) -> list[float]:
-    """For each past print, how much realized vol fell from the five sessions
-    before it to the five from it on, in percent."""
-    crush_samples = []
-    for ev in past_dates:
-        # Find the bar on or just after the earnings date.
-        after = [d for d in hist.index if d.date() >= ev]
-        before = [d for d in hist.index if d.date() < ev]
-        if not after or not before:
+def _crush_from_chain(chain: dict, earn: date, today: date) -> dict | None:
+    """The volatility left after the report, from two expiries that both span
+    it. Each one's total variance is the everyday variance for its days plus
+    the same earnings jump, so the difference between them is everyday
+    variance alone. None when the quotes can't answer."""
+    import premium_edge as _pe
+    cfg = _pe.config()[0]
+    und = (chain or {}).get("underlying") or {}
+    spot = und.get("last") or und.get("bid")
+    if not spot:
+        return None
+    marks = []
+    for exp, sides in sorted((chain.get("chains") or {}).items()):
+        d = date.fromisoformat(exp[:10])
+        # On the report's own day an expiry may be over before the news.
+        if d <= earn or (d - earn).days > 75:
             continue
-        # Pre-earnings 5-day realized vol (annualized) as a
-        # rough proxy for the implied 30-day vol the market
-        # was pricing in just before the print.
-        window = [d for d in before[-5:]]
-        if len(window) < 3:
-            continue
-        closes = hist.loc[window]["Close"].values
-        rets = []
-        for i in range(1, len(closes)):
-            if closes[i - 1] > 0:
-                rets.append((closes[i] / closes[i - 1]) - 1.0)
-        if len(rets) < 2:
-            continue
-        stdev = statistics.pstdev(rets)
-        pre_iv_proxy = stdev * (252.0 ** 0.5)
-        # Post-earnings 5-day realized vol.
-        after_window = after[:5]
-        if len(after_window) < 3:
-            continue
-        closes_a = hist.loc[after_window]["Close"].values
-        rets_a = []
-        for i in range(1, len(closes_a)):
-            if closes_a[i - 1] > 0:
-                rets_a.append((closes_a[i] / closes_a[i - 1]) - 1.0)
-        if len(rets_a) < 2:
-            continue
-        stdev_a = statistics.pstdev(rets_a)
-        post_iv_proxy = stdev_a * (252.0 ** 0.5)
-        if pre_iv_proxy <= 0:
-            continue
-        # Crush = drop from pre to post, as a percent of pre.
-        crush_pct = (1.0 - (post_iv_proxy / pre_iv_proxy)) * 100.0
-        crush_samples.append(round(crush_pct, 1))
-    return crush_samples
+        got = _pe.atm_iv_for_expiry(sides.get("calls"), sides.get("puts"), float(spot), cfg, market_open=False)
+        if got:
+            marks.append((d, (d - today).days / 365.0, got["iv"]))
+    later = [m for m in marks if (m[0] - marks[0][0]).days >= 14] if marks else []
+    if not later:
+        return None
+    (d1, t1, iv1), (_d2, t2, iv2) = marks[0], min(later, key=lambda m: abs((m[0] - marks[0][0]).days - 28))
+    base_var = (t2 * iv2 ** 2 - t1 * iv1 ** 2) / (t2 - t1)
+    if base_var <= 0:
+        return None
+    after = min(math.sqrt(base_var), iv1)          # no jump priced: nothing to crush
+    jump = math.sqrt(max(0.0, t1 * (iv1 ** 2 - after ** 2)))
+    return {"expiry": d1.isoformat(), "iv_now_pct": round(iv1 * 100, 1), "iv_after_pct": round(after * 100, 1),
+            "crush_pct": round((1 - after / iv1) * 100, 1),
+            "priced_move_pct": round(jump * math.sqrt(2 / math.pi) * 100, 1)}
 
 
-def _earnings_crush_rows(horizon_days: int, lookback_events: int) -> list[dict]:
-    today = _et_today()
-    board = (_wltable.get_board() or {}).get("rows") or [] if _WLTABLE_AVAILABLE else []
-    near = sorted((r["days_to_earnings"], r["symbol"]) for r in board
-                  if r.get("symbol") and isinstance(r.get("days_to_earnings"), (int, float))
-                  and 0 <= r["days_to_earnings"] <= horizon_days)[:_CRUSH_MAX]
-    rows = []
-    for _days, sym in near:
+def _earnings_crush_rows(horizon_days: int) -> list[dict]:
+    today, sc = _et_today(), _schwab()
+    if sc is None or not _WLTABLE_AVAILABLE:
+        return []
+    near = []
+    for r in (_wltable.get_board() or {}).get("rows") or []:
         try:
-            stock = yf.Ticker(sym)
-            ed = stock.earnings_dates
-            if ed is None or ed.empty:
-                continue
-            days = sorted({d.date() for d in ed.index})
-            future = [d for d in days if d >= today]
-            past = [d for d in days if d < today][::-1][:lookback_events]
-            if not future or (future[0] - today).days > horizon_days or len(past) < 2:
-                continue
-            hist = stock.history(start=str(min(past) - timedelta(days=10)), auto_adjust=False)
-            if hist is None or hist.empty:
-                continue
-            samples = _crush_samples(hist, past)
-            if not samples:
-                continue
-            rows.append({
-                "symbol": sym,
-                "next_earnings": future[0].isoformat(),
-                "days_to_earnings": (future[0] - today).days,
-                # Median is robust to one-off outliers.
-                "median_crush_pct": round(statistics.median(samples), 1),
-                "avg_crush_pct": round(sum(samples) / len(samples), 1),
-                "samples": samples,
-                "sample_count": len(samples),
-            })
+            earn = date.fromisoformat(str(r.get("next_earnings"))[:10])
+        except ValueError:
+            continue
+        if r.get("symbol") and 0 <= (earn - today).days <= horizon_days:
+            near.append((earn, r["symbol"]))
+    rows = []
+    for earn, sym in sorted(near)[:_CRUSH_MAX]:
+        try:
+            chain = sc.get_option_chain(sym, earn.isoformat(), 10, (earn + timedelta(days=75)).isoformat())
+            got = _crush_from_chain(chain, earn, today) if chain else None
+            if got:
+                rows.append({"symbol": sym, "next_earnings": earn.isoformat(),
+                             "days_to_earnings": (earn - today).days, **got})
         except Exception as exc:  # noqa: BLE001
             _log_warn(sym, "earnings_iv_crush.symbol", exc)
-    rows.sort(key=lambda r: r["days_to_earnings"])
     return rows
 
 
-def _earnings_crush(horizon_days: int, lookback_events: int) -> dict:
+def _earnings_crush(horizon_days: int) -> dict:
     """The kept answer at once; a stale or missing one is rebuilt behind it."""
-    key = (horizon_days, lookback_events)
+    key = horizon_days
     with _CRUSH_LOCK:
         same = _CRUSH["key"] == key
         due = not same or time.time() - _CRUSH["ts"] > _CRUSH_TTL
@@ -8272,11 +8246,11 @@ def _earnings_crush(horizon_days: int, lookback_events: int) -> dict:
         if start:
             _CRUSH["running"] = True
         out = {"rows": _CRUSH["rows"] if same else [], "horizon_days": horizon_days,
-               "lookback_events": lookback_events, "building": _CRUSH["running"]}
+               "as_of": _CRUSH["ts"] if same else None, "building": _CRUSH["running"]}
 
     def work():
         try:
-            rows = _earnings_crush_rows(horizon_days, lookback_events)
+            rows = _earnings_crush_rows(horizon_days)
             with _CRUSH_LOCK:
                 # Nothing at all is tried again in half an hour, not kept.
                 _CRUSH.update(key=key, rows=rows,
@@ -12784,19 +12758,13 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": str(exc), "picks": []}, status=500)
             return
         if parsed.path == "/api/earnings_iv_crush":
-            # Estimates the typical post-earnings vol crush for watchlist
-            # names reporting inside the next N days: realized vol in the
-            # five days before past prints against the five after. HEURISTIC,
-            # not a real IV time series (that is paid data), and the card
-            # says so. Built in the background and kept (v5.51).
-            qs = parse_qs(parsed.query)
-
-            def _whole(name, default, lo, hi):
-                try:
-                    return max(lo, min(hi, int(qs.get(name, [str(default)])[0])))
-                except (TypeError, ValueError):
-                    return default
-            self._send_json(_earnings_crush(_whole("horizon", 14, 1, 45), _whole("events", 6, 2, 12)))
+            # How far option prices say volatility falls after the report, for
+            # watchlist names reporting inside the next N days (v5.51).
+            try:
+                horizon = max(1, min(45, int(parse_qs(parsed.query).get("horizon", ["14"])[0])))
+            except (TypeError, ValueError):
+                horizon = 14
+            self._send_json(_earnings_crush(horizon))
             return
         if parsed.path == "/api/push/status":
             # Lightweight status check so the frontend can show a

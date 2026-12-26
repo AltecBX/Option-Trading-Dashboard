@@ -6192,7 +6192,7 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
     setLoading(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/earnings_iv_crush?horizon=14&events=6");
+      const r = await apiFetch("/api/earnings_iv_crush?horizon=14");
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       setRows(Array.isArray(j.rows) ? j.rows : []);
@@ -6214,7 +6214,7 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  if (rows.length === 0 && !loading && !error) return null;
+  if (rows.length === 0 && !error) return null;
 
   return (
     <div className="card earnings-crush-card"
@@ -6222,8 +6222,8 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
       <div className="card-head">
         <div>
           <div className="kicker"
-               title="Watchlist tickers with earnings inside 14 days, ranked by proximity. The crush figure is HEURISTIC: it uses pre vs post realized vol around past earnings as a proxy for implied vol crush since historical IV is paid data. Treat as directional not exact.">
-            Watchlist · next 14 days · heuristic
+               title="Watchlist tickers reporting in the next 14 days, soonest first. Worked out from today's option prices: the first expiry after the report against a later one. The difference is how much volatility is there only for the report. An estimate by the market, not a promise.">
+            Watchlist · next 14 days · from option prices
           </div>
           <div className="card-title">Earnings vol crush</div>
         </div>
@@ -6236,7 +6236,7 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
         <button className="ec-refresh-btn"
                 disabled={loading}
                 onClick={fetchCrush}
-                title="Re-fetch earnings dates and recompute crush samples. Slower than the rest of the dashboard since it pulls daily history per ticker.">
+                title="Ask again. Option prices are read every two hours.">
           {loading ? "Loading…" : "Refresh"}
         </button>
       </div>
@@ -6247,22 +6247,22 @@ function EarningsCrushCard({ apiFetch, onSwitchTicker, onOpenEarnOps }) {
             <span title="Ticker symbol. Click any row to load it on the dashboard.">Ticker</span>
             <span title="Next earnings date.">Earnings</span>
             <span title="Days until the next earnings event.">In</span>
-            <span title="Median post-earnings IV crush across past prints. Calculated as 1 minus the ratio of post-earnings 5-day realized vol over pre-earnings 5-day realized vol. Higher = more typical crush, which means short premium going into earnings tends to work but you are giving back vega the day after.">Median crush</span>
-            <span title="Average post-earnings crush across past prints. Compared to median this shows whether one outlier earnings move skewed the average.">Avg crush</span>
-            <span title="Number of past earnings events sampled for the crush calculation. More = more reliable.">Samples</span>
+            <span title="Implied volatility today on the first expiry after the report.">IV now</span>
+            <span title="Where that volatility should settle once the report is out, if option prices are right.">After</span>
+            <span title="How much of today's implied volatility should vanish overnight. Short premium gains from it, long options lose it even when the direction is right.">Crush</span>
+            <span title="The average move, up or down, that option prices allow for the report itself.">Priced move</span>
           </div>
           {rows.map(r => (
             <div key={r.symbol} className="ec-row"
                  onClick={() => onSwitchTicker && onSwitchTicker(r.symbol)}
-                 title={`Click to switch the dashboard to ${r.symbol}. Past samples: ${r.samples.map(s => s.toFixed(0) + "%").join(", ")}`}>
+                 title={`Click to switch the dashboard to ${r.symbol}. Read from the ${fmtUSDate(r.expiry)} expiry.`}>
               <span className="ec-sym">{r.symbol}</span>
               <span>{fmtUSDate(r.next_earnings)}</span>
               <span className={r.days_to_earnings <= 3 ? "warn" : ""}>{r.days_to_earnings}d</span>
-              <span className={r.median_crush_pct >= 30 ? "up" : r.median_crush_pct < 10 ? "warn" : ""}>
-                {r.median_crush_pct >= 0 ? "" : "+"}{r.median_crush_pct.toFixed(1)}%
-              </span>
-              <span>{r.avg_crush_pct.toFixed(1)}%</span>
-              <span className="muted">{r.sample_count}</span>
+              <span>{r.iv_now_pct.toFixed(0)}%</span>
+              <span>{r.iv_after_pct.toFixed(0)}%</span>
+              <span className={r.crush_pct >= 30 ? "up" : ""}>{r.crush_pct.toFixed(0)}%</span>
+              <span>±{r.priced_move_pct.toFixed(1)}%</span>
             </div>
           ))}
         </div>
