@@ -2607,42 +2607,13 @@ function App() {
     });
     setPositions(prev => [pos, ...prev]);
   };
+  // Positions from the chain builder. Closing one keeps the stock's price
+  // that day, not what each leg closed at, so there is no profit to put in
+  // the trade journal; My positions writes there (v5.51).
   const closePosition = (id, exitPrice) => {
-    setPositions(prev => {
-      const updated = prev.map(p => p.id === id
-        ? {...p, status: "closed", closedAt: new Date().toISOString(), exitPrice}
-        : p);
-      // v1.15: persist to trade journal so the win-rate tracker picks
-      // it up. Best-effort POST: if the request fails, the position
-      // local state still updates correctly.
-      const closed = updated.find(p => p.id === id);
-      if (closed && (closed.type === "call" || closed.type === "put" || closed.kind === "call" || closed.kind === "put")) {
-        const journalEntry = {
-          ticker: closed.ticker || closed.symbol || "",
-          type: closed.type || closed.kind,
-          strike: closed.strike != null ? Number(closed.strike) : null,
-          expiration: closed.expDate || closed.expiration || null,
-          qty: closed.contracts != null ? -Math.abs(Number(closed.contracts)) : (closed.qty || -1),
-          entry_premium: closed.entryPrice != null ? Number(closed.entryPrice) : (closed.entryPremium || 0),
-          closed_premium: exitPrice != null ? Number(exitPrice) : 0,
-          entry_delta: closed.entryDelta != null ? Number(closed.entryDelta) : null,
-          opened_at: closed.openedAt || null,
-          closed_at: closed.closedAt || new Date().toISOString(),
-        };
-        try {
-          apiFetch("/api/trade_journal", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(journalEntry),
-          })
-            .then(() => window.dispatchEvent(new CustomEvent("jerry:position-closed", { detail: journalEntry })))
-            .catch(e => console.warn("trade journal write failed", e));
-        } catch (e) {
-          console.warn("trade journal write threw", e);
-        }
-      }
-      return updated;
-    });
+    setPositions(prev => prev.map(p => p.id === id
+      ? {...p, closed: true, status: "closed", closedAt: new Date().toISOString(), exitPrice}
+      : p));
   };
   const deletePosition = (id) => {
     setPositions(prev => prev.filter(p => p.id !== id));
@@ -8718,7 +8689,7 @@ function App() {
                     <button className="pos-btn pos-btn-close"
                             onClick={() => {
                               const exitP = p.ticker === ticker ? currentPrice : null;
-                              if (window.confirm(`Close this ${p.ticker} position?`)) {
+                              if (window.confirm(`Close this ${p.ticker} position?\n\nIt keeps the stock's price at the close, not what each option closed at, so it is not added to the trade journal or the win rate.`)) {
                                 closePosition(p.id, exitP);
                               }
                             }}>

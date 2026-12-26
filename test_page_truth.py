@@ -602,6 +602,137 @@ class ThePageTellsTheTruth(unittest.TestCase):
             self.shows(page.text(panel), "$222.00")
         self.assertFalse(page.errors, page.errors[:2])
 
+    # ── 14. saved means the server has it ─────────────────────────────────
+    def test_a_closed_position_is_one_trade_in_the_journal(self):
+        """Closing a position never reached the trade journal, so the win
+        rate, its chart and the CSV export stayed empty whatever was traded."""
+        lot = {"ticker": "AAPL", "type": "call", "qty": -200, "strike": 105, "entryPremium": 2.5,
+               "expiration": self.EXP, "closed": False, "entryDate": "2026-12-01"}
+        built = {"id": "b1", "ticker": "AAPL", "legs": [{"type": "call", "strike": 101, "qty": -100, "premium": 3}],
+                 "openedAt": "2026-12-01T15:00:00Z", "entryPrice": 99.5, "expDate": self.EXP, "contracts": 1,
+                 "status": "open", "notes": ""}
+        full = "trade not saved: the journal file could not be written"
+        page = self.open(tab="manage", api={
+            "/api/trade_journal": ans({"trades": [], "count": 0}),
+            "POST /api/trade_journal": [ans({"ok": False, "error": full}, 500), ans({"ok": True, "count": 1}, delay=200)]},
+            ls={POSITIONS: [{**lot, "id": "a"}, {**lot, "id": "b"}, {**lot, "id": "c", "entryPremium": None},
+                            {**lot, "id": "s", "type": "stock", "strike": None}, built]})
+        page.wait(400)
+        asked = []
+        page.p.on("dialog", lambda d: (asked.append(d.message), d.accept("1.10")))
+
+        def close(n=0, clicks=1):
+            page.p.evaluate("""([n, k]) => { const b = [...document.querySelectorAll('.pos-row-actions .pos-action')]
+                .filter(e => e.innerText === 'Close')[n]; for (let i = 0; i < k; i++) b.click(); }""", [n, clicks])
+            page.wait(100)
+
+        def sent():
+            return [json.loads(c["body"]) for c in page.calls("/api/trade_journal", "POST")]
+
+        close(clicks=2)
+        self.assertEqual(1, len(asked), "a double click asks once")
+        self.assertEqual(1, len(sent()))
+        first = sent()[0]
+        self.assertEqual({"ticker": "AAPL", "type": "call", "strike": 105, "expiration": self.EXP, "qty": -2,
+                          "entry_premium": 2.5, "closed_premium": 1.1, "entry_delta": None,
+                          "opened_at": "2026-12-01", "position_id": "a"},
+                         {k: v for k, v in first.items() if k != "closed_at"})
+        row = page.text(".pos-list")
+        self.shows(row, "✓ closed", "Not saved to the trade journal: " + full)
+
+        # The server can write again: the same trade, sent once more.
+        page.api("/api/trade_journal", ans({"trades": [first], "count": 1}))
+        page.press(".pos-roll-flag button", "Save again")
+        page.press(".pos-roll-flag button", "Save again", wait=500)
+        self.assertEqual([first, first], sent())
+        self.hides(page.text(".pos-list"), "Not saved to the trade journal")
+        self.shows(page.text(".tab-panel[data-tab=manage]"), "Win rate 100")
+
+        close()
+        page.wait(300)
+        self.assertEqual("b", sent()[-1]["position_id"], "an identical lot is its own trade")
+        close()
+        self.shows(page.text(".pos-list"), "Not saved to the trade journal: its entry price is missing")
+        close()                                                   # shares: no option trade to score
+        page.click(".pos-btn-close")
+        self.shows(asked[-1], "not added to the trade journal")
+        self.assertEqual(3, len(sent()))
+        self.hides(page.text(".pos-list"), "NaN")
+        page.p.reload()
+        page.p.wait_for_selector(".shell", timeout=30000)
+        page.wait(500)
+        self.assertEqual(1, page.text(".pos-list").count("Not saved to the trade journal"))
+        self.assertFalse(page.errors, page.errors[:2])
+
+    def test_logged_and_saved_are_said_only_when_the_server_saved(self):
+        """A pick said "Logged" and a fade stayed silent whatever the server
+        answered, and a radar short was saved without its direction."""
+        full = ans({"ok": False, "error": "the disk is full"}, 500)
+        mover = {"symbol": "NVDA", "company": "NVIDIA", "last": 100, "sector": "Tech", "market_cap": 1e9,
+                 "flow_available": True, "call_prem": 9e6, "put_prem": 1e5, "net_prem": 8.9e6, "ask_call_prem": 8e6,
+                 "ask_put_prem": 1e5, "call_sweeps": 9, "put_sweeps": 0, "flow_net": 60, "from_ma50": 15,
+                 "flow_agree": "agrees", "flow_quality": 100, "rel_vol": 2, "flow_alerts": 15,
+                 "swing_stage": "early", "swing_dir": "long", "swing_pct": 3, "swing_med_pct": 20,
+                 "swing_days": 2, "swing_med_days": 10, "swing_from": 97}
+        short = {"symbol": "AMD", "side": "short", "score": 82, "last": 150, "groups": {}, "spark": [], "stretch": 2.1,
+                 "reasons": ["volume climax"], "ticket": {"entry": 150, "stop": 153, "t1": 146, "t2": 143}}
+        old = {"id": "AMD-1", "symbol": "AMD", "kind": "radar", "side": "short", "score": 82, "price": 150, "stop": 153,
+               "t1": 146, "t2": 143, "note": "Radar short 82: volume climax", "saved_at": "2026-12-24T15:00:00",
+               "now_price": 147, "pct_since": -2, "pct_toward": 2}
+        leg = {"strike": 105, "bid": 2, "ask": 2.2, "last": 2.1, "delta": 0.3, "iv": 0.4}
+        page = self.open(api={
+            "/api/watchlist_table": ans({"rows": [mover]}),
+            "/api/radar": ans({"long": [], "short": [short], "market_open": True, "universe": 9, "regime": {}}),
+            "/api/reprice/chain": ans({"expirations": [{"date": self.EXP, "dte": 20}],
+                                       "chains": {self.EXP: {"calls": [leg], "puts": [leg]}}}),
+            "POST /api/fade": ans({"implied_vol_now": 0.4, "capture_per_contract": 55, "sell_price": 3, "cover_price": 2}),
+            "POST /api/fade/save": [full, ans({"ok": True})],
+            "POST /api/pick_journal": full,
+            "/api/pick_journal": [ans({"error": "journal unreadable", "picks": []}, 500), ans({"picks": [old], "count": 1})],
+            "POST /api/pick_journal/delete": full})
+        page.wait(400)
+        page.click(".pc-pick-log")
+        with self.subTest("an early mover"):
+            self.shows(page.text(".pc-picks"), "NVDA not saved: the disk is full")
+            self.assertEqual(0, page.p.locator(".pc-pick-log.done").count())
+
+        page.press(".level-reprice-card button", "fade")
+        for title, v in (("Stock level where you sell", "105"), ("Stock level where you buy", "101")):
+            page.p.fill(f".level-reprice-card input[title^='{title}']", v)
+        page.press(".level-reprice-card .lr-run", wait=300)
+        page.press(".lr-fade .lr-save", wait=200)
+        with self.subTest("a fade"):
+            self.shows(page.text(".level-reprice-card"), "AAPL fade not saved: the disk is full", "Save fade")
+        page.press(".lr-fade .lr-save", wait=200)
+        self.shows(page.text(".lr-fade .lr-save"), "Saved")
+
+        page.tab("scanners")
+        page.press(".rr-main", wait=150)
+        page.press(".rr-btn", "Log pick", wait=200)
+        with self.subTest("a radar signal"):
+            self.shows(page.text(".rr-actions"), "Not saved: the disk is full", "Log pick")
+        page.api("POST /api/pick_journal", ans({"ok": True}))
+        page.press(".rr-btn", "Log pick", wait=200)
+        self.shows(page.text(".rr-actions"), "Logged ✓")
+        self.hides(page.text(".rr-actions"), "not saved")
+        pick = json.loads(page.calls("/api/pick_journal", "POST")[-1]["body"])
+        self.assertEqual(["short", 150], [pick.get("dir"), pick["price"]])
+
+        page.tab("journal")
+        with self.subTest("the journal itself"):
+            self.shows(page.text(".pj-card"), "Your picks did not load: journal unreadable")
+            self.hides(page.text(".pj-card"), "No picks logged yet")
+        page.press(".pj-card .card-note-retry", wait=300)
+        text = page.text(".pj-card")
+        with self.subTest("a radar pick in it"):
+            self.shows(text, "Radar short · stop $153.00 · T1 $146.00 · T2 $143.00", "short · score 82",
+                       "volume climax", "+2%")
+            self.hides(text, "?%", "did not load")
+        page.press(".pj-del", wait=200)
+        with self.subTest("a removal that failed"):
+            self.shows(page.text(".pj-card"), "Not removed: the disk is full")
+        self.assertFalse(page.errors, page.errors[:2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

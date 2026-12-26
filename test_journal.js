@@ -102,5 +102,19 @@ ok("what was saved in an unreadable entry is kept", readJunk[3].strike === "abc"
 ok("storage that is not a list is an empty list",
    ["{", "null", '{"a":1}', null, ""].every(r => J.readPositions(r).length === 0));
 
+// ── Closing a position (v5.51) ──
+const shut = (p, premium) => J.closedTrade(J.readPosition({ ...p, closed: true, closedPremium: premium, closedAt: "2026-12-24T15:00:00Z" }));
+ok("a closed position is one journal trade, in contracts, whatever screen saved it",
+   [formPos, schwabPos].every(p => { const t = shut(p, 0.4);
+     return t.ticker === "AAPL" && t.type === "call" && t.strike === 260 && t.expiration === "2027-01-08" && t.qty === -2
+       && t.closed_at === "2026-12-24T15:00:00Z" && String(t.opened_at).startsWith("2026-12-20")
+       && close(J.tradePnl(t), 420); }));
+ok("two identical lots stay two trades", shut(formPos, 1).position_id === "f1" && shut(schwabPos, 1).position_id === "schwab_x");
+ok("an option that expired worthless is a trade at zero", shut(formPos, 0).closed_premium === 0);
+ok("nothing is journaled for an open position, shares, a missing price or an unreadable entry",
+   [J.closedTrade(J.readPosition(formPos)), shut({ id: 1, ticker: "AAPL", type: "stock", qty: 100, entryPremium: 9 }, 10),
+    shut({ ...formPos, entryPremium: "" }, 1), shut(formPos, null), shut({ ...formPos, strike: "abc" }, 1), J.closedTrade(null)]
+     .every(t => t === null));
+
 console.log("\n" + passed + "/" + (passed + failed) + " passed, " + failed + " failed");
 if (failed) { console.log("FAILED: " + fails.join(", ")); process.exit(1); }

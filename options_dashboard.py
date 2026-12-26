@@ -12872,7 +12872,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         # Signed toward the trade thesis: long → up is good, short → down is good.
                         raw = (now_px / p0 - 1.0) * 100.0
                         row["pct_since"] = round(raw, 2)
-                        row["pct_toward"] = round(raw if e.get("dir") != "short" else -raw, 2)
+                        # Radar picks saved before v5.51 say the way in `side` only.
+                        way = e.get("dir") or e.get("side")
+                        row["pct_toward"] = round(raw if way != "short" else -raw, 2)
                     else:
                         row["pct_since"] = None
                         row["pct_toward"] = None

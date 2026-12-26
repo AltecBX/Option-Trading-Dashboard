@@ -221,6 +221,7 @@ function MarketPosture({ apiFetch, onSwitchTicker }) {
   const [mkt, setMkt] = useState(null);       // macro strip (for regime + VIX)
   const [loading, setLoading] = useState(true);
   const [logged, setLogged] = useState(() => new Set());   // journaled this session
+  const [logErr, setLogErr] = useState(null);              // why the last one was not
   const [chainTk, setChainTk] = useState({}); // sym -> chain-validated contract
 
   useEffect(() => {
@@ -433,10 +434,11 @@ function MarketPosture({ apiFetch, onSwitchTicker }) {
       why: tk.why || p.edge_tip || "",
       posture: v.label, score: v.score, regime: v.regime ? v.regime.label : null,
     };
+    setLogErr(null);
     try {
-      await apiFetch("/api/pick_journal", { method: "POST", body: JSON.stringify(snap) });
+      await okJson(await apiFetch("/api/pick_journal", { method: "POST", body: JSON.stringify(snap) }));
       setLogged(s => { const n = new Set(s); n.add(p.symbol); return n; });
-    } catch (_) { /* best-effort */ }
+    } catch (e) { setLogErr(`${p.symbol} not saved: ${e.message}`); }
   };
   return (
     <div className="posture-card">
@@ -508,6 +510,7 @@ function MarketPosture({ apiFetch, onSwitchTicker }) {
           </div>
           );
         }) : <div className="pc-empty">No fresh setups — tape's extended, sit tight.</div>}
+        {logErr && <div className="pc-empty down" role="alert">{logErr}</div>}
       </div>
     </div>
   );
@@ -5773,8 +5776,9 @@ function LevelRepriceCard({ ticker, currentPrice, calls, puts, sugCall, sugPut, 
           sell_spot: fade._sellS, cover_spot: fade._coverS, stop_spot: fade._stopS,
           contracts: parseInt(contracts, 10) || 1, fade }),
       });
-      if (r.ok) setSaved(true);
-    } catch (e) { /* non-fatal */ }
+      await okJson(r);
+      if (still()) setSaved(true);
+    } catch (e) { setErr(`${ticker} fade not saved: ${e.message}`); }
   };
 
   const live = livePrice ?? currentPrice;
@@ -6000,9 +6004,8 @@ function WinRateCard({ apiFetch }) {
     setLoading(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/trade_journal");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      // Fresh (v5.51): right after a close, the cached answer lacks it.
+      const j = await okJson(await apiFetch("/api/trade_journal", { noCache: true }));
       setTrades(Array.isArray(j.trades) ? j.trades : []);
     } catch (e) {
       setError(String(e.message || e));
@@ -10381,6 +10384,7 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
     setPositions(list => list.filter(p => p.id !== id));
   }
   function closePosition(p) {
+    if (sending.current.has(p.id)) return;   // the second click of a double click
     const v = valuate(p);
     const suggested = v.currentPremium != null ? v.currentPremium.toFixed(2) : "";
     const promptMsg = `Closing ${p.ticker} ${p.type} ${p.strike ? "$" + p.strike : ""}\n\nClose price ($/share or $/contract):`;
@@ -10388,9 +10392,30 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
     if (px == null) return;
     const closedPremium = parseFloat(px);
     if (isNaN(closedPremium)) { alert("Invalid number."); return; }
-    setPositions(list => list.map(x => x.id === p.id ? {
-      ...x, closed: true, status: "closed", closedPremium, closedDate: new Date().toISOString().slice(0, 10)
-    } : x));
+    const done = { ...p, closed: true, status: "closed", closedPremium, closedDate: mcEtToday(),
+                   closedAt: new Date().toISOString(), journaled: p.type === "stock" ? undefined : false };
+    setPositions(list => list.map(x => x.id === p.id ? done : x));
+    journal(done);
+  }
+
+  // Writes a closed option to the trade journal, which is what the win rate
+  // counts (v5.51: nothing ever did). The row says it is missing there, and
+  // why, until the server has it. A second click finds the first one here;
+  // sending it again later is the same trade to the server.
+  const sending = React.useRef(new Set());
+  async function journal(p) {
+    const trade = window.JournalUtil.closedTrade(p);
+    if (!trade || sending.current.has(p.id)) return;
+    sending.current.add(p.id);
+    let why = null;
+    try {
+      await okJson(await apiFetch("/api/trade_journal", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(trade),
+      }));
+      window.dispatchEvent(new CustomEvent("jerry:position-closed", { detail: trade }));
+    } catch (e) { why = String(e.message || e); }
+    sending.current.delete(p.id);
+    setPositions(list => list.map(x => x.id === p.id ? { ...x, journaled: !why, journalError: why } : x));
   }
 
   return (
@@ -10478,6 +10503,13 @@ function PositionsCard({ positions, setPositions, showAdd, setShowAdd, filter, s
                   {v.rollFlag && (
                     <div className="pos-roll-flag" title="Position is approaching in-the-money near expiration. Common short-options heuristic: roll out (and possibly down for puts, up for calls) when DTE < 7 and |Δ| > 0.40 to defer assignment and collect more premium.">
                       ⚠ {v.rollFlag}
+                    </div>
+                  )}
+                  {p.closed && p.journaled === false && !sending.current.has(p.id) && (
+                    <div className="pos-roll-flag" title="The win rate, the P/L chart and the CSV export count only what is in the trade journal.">
+                      Not saved to the trade journal: {window.JournalUtil.closedTrade(p)
+                        ? <>{p.journalError || "the page was closed first"} <button className="pos-action" onClick={() => journal(p)}>Save again</button></>
+                        : "its entry price is missing"}
                     </div>
                   )}
                 </div>
@@ -12876,9 +12908,11 @@ const pj2 = (v) => v != null && v === v ? Number(v).toFixed(2) : "—";
 
 function PicksJournalCard({ apiFetch, onSwitchTicker }) {
   const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
   const load = React.useCallback(async () => {
-    try { const r = await apiFetch("/api/pick_journal"); const d = await r.json(); setData(d); } catch (_) {}
+    try { setData(await okJson(await apiFetch("/api/pick_journal", { noCache: true }))); setErr(null); }
+    catch (e) { setErr("Your picks did not load: " + e.message); }
     setLoading(false);
   }, [apiFetch]);
   useEffect(() => {
@@ -12889,7 +12923,10 @@ function PicksJournalCard({ apiFetch, onSwitchTicker }) {
     document.addEventListener("visibilitychange", onVis);
     return () => { stop = true; if (t) clearTimeout(t); document.removeEventListener("visibilitychange", onVis); };
   }, [load]);
-  const del = async (id) => { try { await apiFetch("/api/pick_journal/delete", { method: "POST", body: JSON.stringify({ id }) }); load(); } catch (_) {} };
+  const del = async (id) => {
+    try { await okJson(await apiFetch("/api/pick_journal/delete", { method: "POST", body: JSON.stringify({ id }) })); load(); }
+    catch (e) { setErr("Not removed: " + e.message); }
+  };
   const picks = (data && data.picks) || [];
   const stats = useMemo(() => {
     const scored = picks.filter(p => p.pct_toward != null);
@@ -12911,29 +12948,35 @@ function PicksJournalCard({ apiFetch, onSwitchTicker }) {
           {stats.avg != null ? <> · avg <b className={stats.avg >= 0 ? "up" : "down"}>{stats.avg > 0 ? "+" : ""}{stats.avg}%</b> toward thesis</> : null}
         </div>
       </div>
+      {err && <CardNote kind="error" onRetry={load}>{err}</CardNote>}
       {!picks.length
-        ? <CardNote kind="empty">No picks logged yet. On the Market Posture card up top, hit the ＋ on an early mover to snapshot it here — price, time, the ticket and the full reasoning.</CardNote>
+        ? !err && <CardNote kind="empty">No picks logged yet. On the Market Posture card up top, hit the ＋ on an early mover to snapshot it here — price, time, the ticket and the full reasoning.</CardNote>
         : (
         <div className="pj-list">
           {picks.map(p => {
             const t = p.pct_toward;
+            // A radar signal has a plan instead of a ticket, and said which
+            // way in `side` alone until v5.51.
+            const radar = p.kind === "radar", dir = p.dir || p.side || "?";
             return (
             <div key={p.id} className="pj-entry">
               <div className="pj-row1">
                 <button className="pj-sym" onClick={() => onSwitchTicker && onSwitchTicker(p.symbol)} title={`Load ${p.symbol}`}>{p.symbol}</button>
                 <span className="pj-when" title="When you logged it">{pjWhen(p.saved_at)}</span>
-                <span className={`pj-tkt ${p.action === "buy" ? "buy" : "sell"}`}>{p.ticket}</span>
+                <span className={`pj-tkt ${p.action === "buy" ? "buy" : "sell"}`}>
+                  {radar ? `Radar ${dir} · stop $${pj2(p.stop)} · T1 $${pj2(p.t1)} · T2 $${pj2(p.t2)}` : p.ticket}</span>
                 {t != null && <span className={`pj-move ${t >= 0 ? "up" : "down"}`} title="Move toward the pick's thesis since you logged it (long → up is good, short → down is good)">{t > 0 ? "+" : ""}{t}%</span>}
                 <button className="pj-del" onClick={() => del(p.id)} title="Remove from journal" aria-label="Delete">✕</button>
               </div>
               <div className="pj-row2">
                 logged @ <b>${pj2(p.price)}</b>{p.now_price != null && <> → now <b>${pj2(p.now_price)}</b></>}
-                {" · "}{p.dir || "?"} · {p.swing_pct != null ? Math.round(p.swing_pct) : "?"}% into a {p.swing_med_pct != null ? Math.round(p.swing_med_pct) : "?"}% move
+                {" · "}{dir} · {radar ? `score ${p.score ?? "?"}`
+                  : <>{p.swing_pct != null ? Math.round(p.swing_pct) : "?"}% into a {p.swing_med_pct != null ? Math.round(p.swing_med_pct) : "?"}% move</>}
                 {p.edge != null && <> · edge {p.edge > 0 ? "+" : ""}{p.edge}</>}
                 {p.posture ? <> · {p.posture}{p.score != null ? ` (${p.score})` : ""}</> : null}
                 {p.regime ? ` · ${p.regime}` : ""}
               </div>
-              {p.why && <div className="pj-why">{p.why}</div>}
+              {(p.why || p.note) && <div className="pj-why">{p.why || p.note}</div>}
             </div>
             );
           })}
@@ -14382,20 +14425,24 @@ function RRSpark({ points, side }) {
 
 function RRRow({ r, expanded, onToggle, onSwitchTicker, onOpenIntraday, onOpenFinviz, apiFetch }) {
   const [logged, setLogged] = useState(false);
+  const [logErr, setLogErr] = useState(null);
   const scoreCls = r.score >= 80 ? "rr-hot" : r.score >= 70 ? "rr-warm" : "rr-cool";
   const tk = r.ticket || {};
   const logPick = async () => {
+    setLogErr(null);
     try {
-      await apiFetch("/api/pick_journal", {
+      // `dir` is what the server scores by (v5.51): without it a short that
+      // worked was counted as a miss.
+      await okJson(await apiFetch("/api/pick_journal", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          symbol: r.symbol, kind: "radar", side: r.side, score: r.score,
+          symbol: r.symbol, kind: "radar", side: r.side, dir: r.side, score: r.score,
           price: tk.entry, stop: tk.stop, t1: tk.t1, t2: tk.t2,
           note: `Radar ${r.side} ${r.score}: ${(r.reasons || []).join("; ")}`,
         }),
-      });
+      }));
       setLogged(true);
-    } catch (e) { console.warn("radar log failed", e); }
+    } catch (e) { setLogErr("Not saved: " + e.message); }
   };
   return (
     <div className={`rr-row ${expanded ? "rr-open" : ""}`}>
@@ -14450,6 +14497,7 @@ function RRRow({ r, expanded, onToggle, onSwitchTicker, onOpenIntraday, onOpenFi
                     title="Write this signal + plan into the Picks Journal. (Signals scoring 70+ are also auto-logged server-side for the hit-rate report.)">
               {logged ? "Logged ✓" : "Log pick"}
             </button>
+            {logErr && <span className="down" role="alert">{logErr}</span>}
           </div>
         </div>
       )}

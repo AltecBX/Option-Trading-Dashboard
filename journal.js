@@ -198,6 +198,20 @@
     });
   }
 
+  // What a closed position adds to the trade journal (v5.51). Contracts are
+  // signed there, and position_id tells two identical lots apart, so sending
+  // the same close twice is still one trade. null when there is nothing to
+  // score: shares, or a price at either end that is not known (a missing one
+  // would count as zero and turn the whole premium into profit or loss).
+  function closedTrade(p) {
+    if (!p || p.bad || !p.closed || !isOption(p) || p.entryPremium === null || p.closedPremium === null) return null;
+    return {
+      ticker: p.ticker, type: p.type, strike: p.strike, expiration: p.expiration, qty: p.qty / 100,
+      entry_premium: p.entryPremium, closed_premium: p.closedPremium, entry_delta: num(p.entryDelta),
+      opened_at: p.openedAt || p.entryDate, closed_at: p.closedAt || day(p.closedDate), position_id: p.id,
+    };
+  }
+
   var api = {
     tradePnl: tradePnl,
     premiumCollected: premiumCollected,
@@ -208,6 +222,7 @@
     readPosition: readPosition,
     readPositions: readPositions,
     positionLegs: positionLegs,
+    closedTrade: closedTrade,
   };
 
   if (typeof window !== "undefined") { window.JournalUtil = api; }
