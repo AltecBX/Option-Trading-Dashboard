@@ -14938,6 +14938,13 @@ def serve(host: str, port: int, weeks: int, friday_baseline: bool) -> None:
             _spfwd.start_scheduler()
         except Exception as exc:  # noqa: BLE001
             print(f"[sell_scan] forward-test scheduler start failed: {exc}", file=sys.stderr)
+    if not os.environ.get("JERRY_NO_NET"):
+        try:
+            # v5.51: pushes for the watched patterns; they used to start only
+            # when somebody opened the Patterns tab after a deploy
+            _patterns.ensure_pinger()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[patterns] watch pusher start failed: {exc}", file=sys.stderr)
     if _INVEST_AVAILABLE:
         try:
             _invest.start_scheduler(
