@@ -559,6 +559,49 @@ class ThePageTellsTheTruth(unittest.TestCase):
             self.hides(page.text(".tab-panel[data-tab=earnops]"), "No earnings candidates")
         self.assertFalse(page.errors, page.errors[:2])
 
+    # ── 6. a refresh asks the server ──────────────────────────────────────
+    def test_a_refresh_brings_new_numbers(self):
+        def owned(n):
+            def edit(d):
+                for q in d["chain"]["calls"]:
+                    q["openInterest"] = n
+            return self.payload(edit=edit)
+
+        def board(last, scanning):
+            return ans({"rows": [{"symbol": "AAPL", "company": "Apple", "last": last, "open": last, "change": 0,
+                                  "market_cap": 3e12}],
+                        "status": {"scanning": scanning, "last_scan": "2026-12-24T14:00:00Z"}})
+
+        # A Monday, 11 in the morning in New York.
+        page = self.open(now=1798473600000, api={
+            "/api/ticker?symbol=AAPL": owned(900), "/api/watchlist_table": board(100, False),
+            "/api/watchlist_table/scan": ans({"started": True}), "/api/quote": ans({"results": {}})})
+        # Timers set from here on run 20 times faster.
+        page.p.evaluate("(real => { window.setInterval = (f, ms) => real(f, ms / 20); })(window.setInterval)")
+        before = page.text(".gex-total-val")
+        page.api("/api/ticker?symbol=AAPL", owned(5000))
+        with self.subTest("the refresh button of the gamma card"):
+            page.click(".gex-refresh-btn", wait=600)
+            self.assertNotEqual(before, page.text(".gex-total-val"))
+        with self.subTest("auto refresh"):
+            before = page.text(".gex-total-val")
+            page.api("/api/ticker?symbol=AAPL", owned(9000))
+            page.p.select_option(".gex-auto-sel", "60")
+            page.wait(3600)
+            self.assertNotEqual(before, page.text(".gex-total-val"))
+            page.p.select_option(".gex-auto-sel", "0")
+        with self.subTest("Watchlist, Scan now"):
+            page.tab("watchlist")
+            panel = ".tab-panel[data-tab=watchlist]"
+            self.shows(page.text(panel), "$100.00")
+            page.api("/api/watchlist_table", board(100, True))
+            page.press(f"{panel} button", "Scan now", wait=300)
+            self.shows(page.text(panel), "Scanning")
+            page.api("/api/watchlist_table", board(222, False))
+            page.wait(500)
+            self.shows(page.text(panel), "$222.00")
+        self.assertFalse(page.errors, page.errors[:2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

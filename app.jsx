@@ -1819,9 +1819,9 @@ function App() {
       // the refresh to fire across 13:30-21:00 UTC, i.e. roughly 9:30am
       // - 5:00pm ET regardless of DST.
       const inMarketHours = utcH >= 13 && utcH <= 21 && now.getUTCDay() >= 1 && now.getUTCDay() <= 5;
-      if (inMarketHours) {
-        setDataVersion(v => v + 1);
-      }
+      // refreshData asks the server; dataVersion only redraws what is
+      // already here, so the "auto 5m" figures never changed (v5.51).
+      if (inMarketHours) refreshData();
     }), autoRefreshSec * 1000);
     return () => clearInterval(id);
   }, [autoRefreshSec]);
@@ -8073,7 +8073,7 @@ function App() {
                   </div>
                   <div className="gex-refresh">
                     <button className="gex-refresh-btn"
-                            onClick={() => setDataVersion(v => v + 1)}
+                            onClick={refreshData}
                             disabled={loading}
                             title="Refresh chain now">
                       {loading ? "…" : "↻"}

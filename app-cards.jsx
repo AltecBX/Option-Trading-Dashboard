@@ -3157,18 +3157,25 @@ function WatchlistTableCard({ apiFetch, onSwitchTicker, market, onRemoveSymbol, 
     return () => { stop = true; clearInterval(t); };
   }, []);
 
-  const load = async () => {
-    try { const d = await sharedJson(apiFetch, "/api/watchlist_table", 20000); setBoard(d); setErr(null); return d; }
-    catch (e) { setErr(String(e)); return null; }
+  // `fresh` goes past the shared copy (v5.51): while a scan runs, that copy is
+  // the board from before it, whose "not scanning" ended the wait at once.
+  const load = async (fresh) => {
+    try {
+      const d = fresh ? await okJson(await apiFetch("/api/watchlist_table", { noCache: true }))
+                      : await sharedJson(apiFetch, "/api/watchlist_table", 20000);
+      setBoard(d); setErr(null); return d;
+    }
+    catch (e) { setErr(e.message || String(e)); return null; }
   };
   useEffect(() => { load(); return () => { if (pollRef.current) clearInterval(pollRef.current); }; }, []);
   const startScan = async () => {
     setErr(null);
-    try { await apiFetch("/api/watchlist_table/scan?force=1"); } catch (e) { setErr(String(e)); return; }
-    await load();
+    try { await okJson(await apiFetch("/api/watchlist_table/scan?force=1", { noCache: true })); }
+    catch (e) { setErr(e.message || String(e)); return; }
+    await load(true);
     if (pollRef.current) clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
-      const d = await load();
+      const d = await load(true);
       if (!d || !d.status || !d.status.scanning) { clearInterval(pollRef.current); pollRef.current = null; }
     }, 4000);
   };
