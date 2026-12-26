@@ -20,6 +20,8 @@ const EDGE_SIG_TONE = {
 const edgeIvPct = v => v == null ? "—" : `${(v * 100).toFixed(1)}%`;
 const edgeNum = (v, d = 2) => v == null ? "—" : Number(v).toFixed(d);
 const edgeProb = v => v == null ? "—" : `${(v * 100).toFixed(1)}%`;
+// A condor adds its two sides and one week can touch both: at most (v5.51).
+const edgeTouch = (kind, v) => (kind === "iron_condor" && v != null ? "≤ " : "") + edgeProb(v);
 const edgeSgn = (v, d = 1) => v == null ? "—" : `${v >= 0 ? "+" : ""}${Number(v).toFixed(d)}`;
 // Dates render as "Oct 28, 2026" — never raw ISO (house rule: Month Day, Year).
 const edgeDate = s => {
@@ -308,7 +310,7 @@ function EdgeStructRow({
     className: "scan-num"
   }, edgeProb(s.p_itm_model)), /*#__PURE__*/React.createElement("td", {
     className: "scan-num"
-  }, edgeProb(s.p_touch_model)), /*#__PURE__*/React.createElement("td", {
+  }, edgeTouch(s.kind, s.p_touch_model)), /*#__PURE__*/React.createElement("td", {
     className: "scan-num"
   }, s.prem_pct_collateral != null ? `${edgeNum(s.prem_pct_collateral, 1)}%` : "—"), /*#__PURE__*/React.createElement("td", {
     className: "scan-num"
@@ -597,7 +599,7 @@ function EdgeDetail({
     title: "Model probability the short strike finishes in the money."
   }, "P(ITM)"), /*#__PURE__*/React.createElement("th", {
     className: "scan-th-num",
-    title: "Model probability price touches the short strike before expiry \u2014 always \u2265 P(ITM)."
+    title: "Model probability price touches the short strike before expiry \u2014 always \u2265 P(ITM). A condor adds its two sides, so it is at most (\u2264)."
   }, "P(touch)"), /*#__PURE__*/React.createElement("th", {
     className: "scan-th-num",
     title: "Credit as % of collateral."
@@ -968,7 +970,7 @@ function EdgeTab({
     className: "scan-table-wrap"
   }, /*#__PURE__*/React.createElement("table", {
     className: "scan-table edge-table"
-  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, th("Ticker", "symbol", "Underlying symbol. Click a row for the full volatility detail view."), th("Signal", "signal", "Decision state. SELL VOL requires the options to be attractive AFTER liquidity, event, tail-risk and execution gates — never just high IV."), th("Score", "score", "Premium Edge Score 0-100 with an itemized breakdown in the detail view. Weights live in thresholds.json and are validated by the backtest, not asserted."), th("IV30", "iv30", "True 30-calendar-day implied vol, interpolated on total variance between the bracketing expirations from liquid near-ATM call+put quotes."), th("ExpRV", "erv30", "Walk-forward-validated forecast of the realized vol this stock is likely to deliver over the next ~30 days. NOT trailing HV."), th("VRP", "vrp", "Volatility risk premium in vol points: IV30 − Expected RV30. Positive = option buyers paying more than the stock is expected to move."), th("Ratio", "ratio", "IV30 / Expected RV30. 1.33 means options price a third more volatility than forecast."), th("Z", "z", "Current VRP vs this ticker's OWN historical VRP distribution, in standard deviations. Blank until ~60 daily observations accrue — the store is filling daily."), th("Pctl", "pctl", "Current VRP's percentile in the ticker's own history (needs the same history as Z)."), th("Class", "class", "PURE = ordinary vol premium · EVENT = mostly known-event pricing (earnings) · MIXED = both. Event premium is not free premium."), th("Skew", "skew", "25Δ risk reversal in vol points, put minus call. Positive = downside puts richer (cash-secured put territory); negative = upside calls richer (covered calls)."), th("Earnings", "earn", "Next earnings date. Bold when it falls inside the trade horizon."), th("Best structure", "score", "Highest EV-per-tail-risk structure at the richest expiry (defined-risk scan). Click through for all candidates and other intents."), th("P(ITM)", "pitm", "Model probability the best structure's short strike finishes in the money (driftless lognormal at Expected RV)."), th("P(touch)", "ptouch", "Model probability of touching the short strike before expiry — roughly double P(ITM)."), th("RoC", "roc", "Credit as % of collateral for the best structure."), th("Danger", "signal", "JUICY = premium without a live reason to expect the move · DANGEROUS = the market may be pricing something real. Max premium is not max edge."))), /*#__PURE__*/React.createElement("tbody", null, shown.map(r => /*#__PURE__*/React.createElement("tr", {
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, th("Ticker", "symbol", "Underlying symbol. Click a row for the full volatility detail view."), th("Signal", "signal", "Decision state. SELL VOL requires the options to be attractive AFTER liquidity, event, tail-risk and execution gates — never just high IV."), th("Score", "score", "Premium Edge Score 0-100 with an itemized breakdown in the detail view. Weights live in thresholds.json and are validated by the backtest, not asserted."), th("IV30", "iv30", "True 30-calendar-day implied vol, interpolated on total variance between the bracketing expirations from liquid near-ATM call+put quotes."), th("ExpRV", "erv30", "Walk-forward-validated forecast of the realized vol this stock is likely to deliver over the next ~30 days. NOT trailing HV."), th("VRP", "vrp", "Volatility risk premium in vol points: IV30 − Expected RV30. Positive = option buyers paying more than the stock is expected to move."), th("Ratio", "ratio", "IV30 / Expected RV30. 1.33 means options price a third more volatility than forecast."), th("Z", "z", "Current VRP vs this ticker's OWN historical VRP distribution, in standard deviations. Blank until ~60 daily observations accrue — the store is filling daily."), th("Pctl", "pctl", "Current VRP's percentile in the ticker's own history (needs the same history as Z)."), th("Class", "class", "PURE = ordinary vol premium · EVENT = mostly known-event pricing (earnings) · MIXED = both. Event premium is not free premium."), th("Skew", "skew", "25Δ risk reversal in vol points, put minus call. Positive = downside puts richer (cash-secured put territory); negative = upside calls richer (covered calls)."), th("Earnings", "earn", "Next earnings date. Bold when it falls inside the trade horizon."), th("Best structure", "score", "Highest EV-per-tail-risk structure at the richest expiry (defined-risk scan). Click through for all candidates and other intents."), th("P(ITM)", "pitm", "Model probability the best structure's short strike finishes in the money (driftless lognormal at Expected RV)."), th("P(touch)", "ptouch", "Model probability of touching the short strike before expiry — roughly double P(ITM). A condor adds its two sides, so it is at most (≤)."), th("RoC", "roc", "Credit as % of collateral for the best structure."), th("Danger", "signal", "JUICY = premium without a live reason to expect the move · DANGEROUS = the market may be pricing something real. Max premium is not max edge."))), /*#__PURE__*/React.createElement("tbody", null, shown.map(r => /*#__PURE__*/React.createElement("tr", {
     key: r.symbol,
     className: "scan-row edge-row",
     onClick: () => r.data_ok !== false && setEdgeSym(r.symbol),
@@ -1006,7 +1008,7 @@ function EdgeTab({
     className: "scan-num"
   }, edgeProb(r.best_p_itm)), /*#__PURE__*/React.createElement("td", {
     className: "scan-num"
-  }, edgeProb(r.best_p_touch)), /*#__PURE__*/React.createElement("td", {
+  }, edgeTouch(r.best_kind, r.best_p_touch)), /*#__PURE__*/React.createElement("td", {
     className: "scan-num"
   }, r.best_roc_pct != null ? `${edgeNum(r.best_roc_pct, 1)}%` : "—"), /*#__PURE__*/React.createElement("td", {
     className: `scan-num ${r.danger === "DANGEROUS" ? "down" : r.danger === "JUICY" ? "up" : ""}`

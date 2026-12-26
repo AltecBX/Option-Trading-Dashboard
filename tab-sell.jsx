@@ -63,8 +63,8 @@ const SL_TIP = {
   p0_model: "P0 — the probability the option expires WORTHLESS on the model: a driftless lognormal at the forecast volatility for this horizon, with the measured tail correction applied (the model under-predicts beyond 1.5 expected moves; the correction table was built from ten years of 100 names).",
   p0_conservative: "P0 on the CONSERVATIVE bound: the lower of the model and the Wilson lower bound of this stock's own measured history at this distance and horizon (when 20+ independent windows exist; otherwise the model less five points). This is what the sizing and the Conservative mode use.",
   p0_measured: "P0 from this stock's OWN history at this distance and horizon, shrunk toward its sector peers and the universe when the sample is thin. Overlapping windows are not independent trials — the sample size shown is the independent count.",
-  p_touch: "The probability the stock TOUCHES the short strike at some point before expiration (model, reflection principle) — it can touch and still expire worthless. This is what you would feel; P0 is what you would keep.",
-  p_touch_measured: "How often this stock actually touched a strike this far out within this horizon, from its measured history.",
+  p_touch: "The probability the stock TOUCHES the short strike at some point before expiration (model, reflection principle) — it can touch and still expire worthless. This is what you would feel; P0 is what you would keep. An iron condor adds its two sides, and one week can touch both, so it is shown as at most (≤).",
+  p_touch_measured: "How often this stock actually touched a strike this far out within this horizon, from its measured history. An iron condor adds its two sides, and one week can touch both, so it is shown as at most (≤).",
   p_profit: "The probability of a profit after costs: that the option finishes worth less than the net credit.",
   p_hit_50: "In modeled price paths (2,000 paths at the entry implied volatility), how often half the credit could be bought back before expiration, and the typical day it happens. MODELED — the forward test grades whether taking it beat holding.",
   ev: "Expected value per CONTRACT after commissions: what you are paid minus what the option is worth at the forecast volatility. Positive means the market overpays for this risk.",
@@ -101,6 +101,8 @@ const SL_TIP = {
 
 const slNum = (v, d = 2) => (v == null || !isFinite(v) ? "—" : Number(v).toFixed(d));
 const slPct = (v, d = 0) => (v == null || !isFinite(v) ? "—" : `${(Number(v) * 100).toFixed(d)}%`);
+// A condor's two touch rates are added and one week can touch both: a ceiling (v5.51).
+const slTouch = (r, v) => (r.side === "both" && v != null ? "≤ " : "") + slPct(v);
 const slPctRaw = (v, d = 1) => (v == null || !isFinite(v) ? "—" : `${Number(v).toFixed(d)}%`);
 const slMoney = (v, d = 2) => (v == null || !isFinite(v) ? "—" : `$${Number(v).toFixed(d)}`);
 const slSigned = (v, d = 0) =>
@@ -176,8 +178,8 @@ const SL_COLS = [
   ["P0 model", "p0_model", "p0_model", (r) => slPct(r.p0_model), true],
   ["P0 conservative", "p0_conservative", "p0_conservative", (r) => slPct(r.p0_conservative), true],
   ["P0 measured", "p0_measured", "p0_measured", (r) => `${slPct(r.p0_measured)}${r.n_eff ? ` (${r.n_eff})` : ""}`, true],
-  ["Touch", "p_touch", "p_touch", (r) => slPct(r.p_touch), true],
-  ["Touch measured", "p_touch_measured", "p_touch_measured", (r) => slPct(r.p_touch_measured), true],
+  ["Touch", "p_touch", "p_touch", (r) => slTouch(r, r.p_touch), true],
+  ["Touch measured", "p_touch_measured", "p_touch_measured", (r) => slTouch(r, r.p_touch_measured), true],
   ["Profit", "p_profit", "p_profit", (r) => slPct(r.p_profit), true],
   ["Half credit by", "p_hit_50", "p_hit_50",
     (r) => (r.p_hit_50 == null ? "—" : `${slPct(r.p_hit_50)} · day ${slNum(r.days_to_50, 0)}`), true],

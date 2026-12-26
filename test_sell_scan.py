@@ -266,6 +266,8 @@ class ACondorIsAsGoodAsItsWorseSide(unittest.TestCase):
         self.assertGreater(call["p_itm"], 0)
         self.assertAlmostEqual(1 - put["p_itm"] - call["p_itm"], pb["p0_measured"], places=6)
         self.assertAlmostEqual(put["p_touch"] + call["p_touch"], pb["p_touch_measured"], places=6)
+        # One week can touch both strikes, so that sum is a ceiling, and said so.
+        self.assertRegex(E.explain(c)["evidence"], r"first: at most \d+% model, at most \d+% measured")
         n = min(put["n_eff"], call["n_eff"])
         self.assertEqual(n, pb["n_eff"])
         low = 1 - wilson_interval(round((put["p_itm"] + call["p_itm"]) * n), n)["hi"]

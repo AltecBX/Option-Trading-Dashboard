@@ -7019,6 +7019,8 @@ reproduced before it was fixed, and its test fails on the old code.
   as 2.8 sessions, so options sold too cheap showed a profit.
 - "When to sell" priced the call at up to four times what the chain charges.
 - An iron condor has to pass on both sides, not only the put side.
+- A condor's touch odds are "at most" (≤): its two sides are added, and one
+  week can touch both.
 - Schwab's -999 ("could not compute") was read as a volatility of -999%.
 - Worth Selling Today refuses names marked dangerous, and any report that
   falls inside the option it picked.

@@ -402,6 +402,8 @@ def build_calibration(grades: list[dict], min_n: int = MIN_N_DEFAULT) -> dict:
             y = g.get(of)
             if p is None or y is None:
                 continue
+            if of == "touched" and g.get("strategy") == "iron_condor":
+                continue                     # its two sides added: a ceiling, not a prediction (v5.51)
             pair = (float(p), int(y))
             pairs_all.append(pair)
             for sl, keyf in (("side", g.get("side")), ("dte_bucket", g.get("dte_bucket")),

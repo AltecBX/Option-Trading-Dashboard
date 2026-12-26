@@ -207,6 +207,15 @@ class Tables(unittest.TestCase):
         self.assertEqual(c2["fields"]["p0_model"]["slices"]["side"]["put"]["status"], "MEASURED")
         self.assertEqual(c2["labels"]["early_profit_targets"], "UNAVAILABLE")
 
+    def test_a_condors_touch_ceiling_is_not_graded_as_a_prediction(self):
+        """Its two sides' rates are added, and a week can touch both."""
+        condors = [{**g, "side": "both", "strategy": "iron_condor", "claims": {"p0_model": 0.9, "p_touch": 0.8}}
+                   for g in self._grades(40)]
+        f = fw.build_calibration(self._grades(40) + condors)["fields"]
+        self.assertEqual(80, f["p0_model"]["overall"]["n"])
+        self.assertEqual(40, f["p_touch"]["overall"]["n"])
+        self.assertNotIn("iron_condor", f["p_touch"]["slices"]["strategy"])
+
     def test_fields_without_claims_are_unavailable(self):
         c = fw.build_calibration(self._grades(40))
         self.assertEqual(c["fields"]["p_profit"]["overall"]["status"], "UNAVAILABLE")

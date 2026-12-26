@@ -129,6 +129,13 @@ ok("the scanner drops a board from an earlier session", /def _fresh_only/.test(s
 ok("a contract at or past its expiration is not offered", /def _expired/.test(scan));
 ok("timestamps carry a timezone", /def _stamp/.test(scan) && /astimezone\(\)/.test(scan));
 
+{
+  const touch = new Function(src.match(/const slPct = [^\n]+/)[0] + src.match(/const slTouch = [^\n]+/)[0] + "return slTouch;")();
+  ok("a condor's touch odds are shown as a ceiling", touch({ side: "both" }, 0.8) === "≤ 80%"
+     && touch({ side: "put" }, 0.4) === "40%" && touch({ side: "both" }, null) === "—"
+     && /slTouch\(r, r\.p_touch\)/.test(src) && /slTouch\(r, r\.p_touch_measured\)/.test(src));
+}
+
 // ── 6. the backend contract ─────────────────────────────────────────────
 ok("/api/sell routes exist", /parsed\.path == "\/api\/sell"/.test(dash) && /section == "calibration"/.test(dash) && /section == "detail"/.test(dash));
 ok("the sell scan rides the Premium Edge chain pass (one fetch)", /register_chain_consumer\(on_chain\)/.test(scan) && /_CHAIN_CONSUMERS/.test(read("edge_scan.py")));

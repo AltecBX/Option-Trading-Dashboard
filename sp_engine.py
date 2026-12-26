@@ -398,8 +398,10 @@ def _sides(c: dict) -> list[tuple]:
 
 def _both_evidence(p: dict, q: dict) -> dict:
     """What history says of a condor: finishing below the put and finishing
-    above the call are separate weeks, so the rates add. The sample is the
-    smaller one, and a side without a measured rate leaves nothing measured."""
+    above the call are separate weeks, so the rates add. One week can TOUCH
+    both, and the tables do not say how often, so that sum is a ceiling and is
+    shown as one ("at most"). The sample is the smaller one, and a side without
+    a measured rate leaves nothing measured."""
     n = min(int(p.get("n_eff") or 0), int(q.get("n_eff") or 0))
     if p.get("p_itm") is None or q.get("p_itm") is None or not n:
         return {"n_eff": n, "basis": p.get("basis")}
@@ -906,11 +908,12 @@ def explain(top: dict, runner_up: dict | None = None, ctx: dict | None = None) -
                         "forecast and the evidence.",
                 "both": "Both sides are sold (iron condor) because each wing clears the gates on its own "
                         "and the two events are disjoint."}[top["side"]]
+    most = "at most " if top["legs"] == 4 else ""       # _both_evidence: two sides, added
     support = (f"P0 (expires worthless) is {_pct(pb.get('p0_model'))} on the model at the "
                f"{_vol(top.get('sigma_h'))} forecast, {_pct(pb.get('p0_measured'))} on this "
                f"stock's own measured history, and {_pct(pb.get('p0_conservative'))} on the conservative "
                f"bound ({pb.get('conservative_basis')}). Probability of touching the strike first: "
-               f"{_pct(pb.get('p_touch'))} model, {_pct(pb.get('p_touch_measured'))} measured. "
+               f"{most}{_pct(pb.get('p_touch'))} model, {most}{_pct(pb.get('p_touch_measured'))} measured. "
                f"Probability of profit after costs: {_pct(pb.get('p_profit'))}.")
     overpay = (f"The market pays {top.get('credit')} at the bid against a fair value of "
                f"{top.get('fair_at_forecast')} at the forecast volatility — an expected value of "
