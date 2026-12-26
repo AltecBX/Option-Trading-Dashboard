@@ -13558,14 +13558,14 @@ function PfComponentDetail({ k, c, d, asm, setAsm, applyAsm, apiFetch, reload })
           <PfKv items={[
             ["Market cap", pfBig(cur.market_cap)], ["Enterprise value", pfBig(cur.enterprise_value)],
             ["Revenue (TTM)", pfBig(cur.revenue_ttm)],
-            ["Implied revenue CAGR", pfFmt(cur.implied_rev_cagr_pct, 1, "%"),
+            ["Implied revenue CAGR", `${cur.implied_edge || ""}${pfFmt(cur.implied_rev_cagr_pct, 1, "%")}`,
              "Revenue growth the current EV requires under the assumptions below (reverse DCF, bisection-solved)."],
             ["Consensus growth (FY0/FY1 blend)", pfFmt(cur.consensus_rev_growth_pct, 1, "%")],
             ["Delivered 3y CAGR", pfFmt(cur.revenue_cagr_3y_pct, 1, "%")],
             ["Gap vs consensus", pfSign(bm.gap_vs_consensus_pp, 1, "pp"),
              "Positive = the price demands MORE than analysts model."],
             ["Gap vs history", pfSign(bm.gap_vs_history_pp, 1, "pp")],
-            ["Required FCF margin", pfFmt(cur.required_fcf_margin_pct, 1, "%")],
+            ["Required FCF margin", `${cur.required_edge || ""}${pfFmt(cur.required_fcf_margin_pct, 1, "%")}`],
             ["FCF margin now / best-3y", `${pfFmt(cur.fcf_margin_ttm_pct, 1, "%")} / ${pfFmt(cur.fcf_margin_best_pct, 1, "%")}`],
           ]} />
           <div className="pf-asm">
@@ -13605,8 +13605,9 @@ function PfComponentDetail({ k, c, d, asm, setAsm, applyAsm, apiFetch, reload })
           ["Forward P/E", pfFmt(cur.forward_pe, 1, "×")], ["EV/Revenue", pfFmt(cur.ev_to_revenue, 1, "×")],
           ["EV/EBITDA", pfFmt(cur.ev_to_ebitda, 1, "×")], ["PEG", pfFmt(cur.peg, 2)],
           ["Price/FCF", pfFmt(cur.price_to_fcf, 1, "×")], ["FCF yield", pfFmt(cur.fcf_yield_pct, 2, "%")],
-          ["EV/S percentile (own 3y, trailing)", pfFmt(bm.evs_hist_pctile, 0)],
-          ["P/E percentile (own 3y, trailing)", pfFmt(bm.pe_hist_pctile, 0)],
+          [`EV/S percentile (own ${bm.evs_hist_years || 3}y, trailing)`, pfFmt(bm.evs_hist_pctile, 0),
+           "Needs a year of daily multiples from SEC filings; a foreign filer without them shows none."],
+          [`P/E percentile (own ${bm.evs_hist_years || 3}y, trailing)`, pfFmt(bm.pe_hist_pctile, 0)],
           ["vs peers (fwd P/E pctile)", bm.peer_fwd_pe_pctile != null ? `${Math.round(bm.peer_fwd_pe_pctile)} (median ${pfFmt(bm.peer_median_fwd_pe, 1, "×")})` : null],
           ["Multiple expansion 30/90/180d", bm.evs_expansion_pct ?
             `${pfSign(bm.evs_expansion_pct.d30, 0)} / ${pfSign(bm.evs_expansion_pct.d90, 0)} / ${pfSign(bm.evs_expansion_pct.d180, 0)}` : null],

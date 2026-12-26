@@ -159,6 +159,122 @@ class TestCountsAroundTheSplitDay(unittest.TestCase):
         self.assertLevel(dict(pdm._split_adjusted(pts, self.SPLIT)))
 
 
+class TestThreeYearsMeansThreeYears(_Base):
+    """v5.51: Yahoo has five or six quarters, so two or three twelve-month
+    totals: a percentile "of its own 3y history" was of the last six months."""
+
+    def quarters(self, revenue=25e9, income=5e9):
+        """Four years of SEC quarters, each filed 35 days after it ends."""
+        ends = pd.date_range(end=IDX[-1] - pd.Timedelta(days=40), periods=18, freq="QE")
+        def rows(v):
+            return {"units": {"USD": [
+                {"start": DAY(a + pd.Timedelta(days=1)), "end": DAY(b), "val": v, "form": "10-Q",
+                 "filed": DAY(b + pd.Timedelta(days=35))} for a, b in zip(ends, ends[1:])]}}
+        return ends[1:], {"facts": {"us-gaap": {"Revenues": rows(revenue), "NetIncomeLoss": rows(income)}}}
+
+    def six(self, ends, revenue=25e9, income=5e9):
+        self.tk.quarterly_income_stmt = pd.DataFrame(
+            [[revenue] * 6, [income] * 6], index=["Total Revenue", "Net Income"], columns=ends[-6:])
+
+    def test_the_filings_fill_the_three_years(self):
+        ends, self.facts = self.quarters()
+        self.six(ends)
+        out = self.run_it()
+        self.assertEqual(N, out["evs_series_n"])
+        self.assertEqual(3.0, out["evs_hist_years"])
+        self.assertIsNotNone(out["evs_hist_pctile"])
+        self.assertIsNotNone(out["pe_hist_pctile"])
+
+    def test_yahoo_alone_is_too_short_for_a_percentile(self):
+        ends, _ = self.quarters()
+        self.six(ends)
+        out = self.run_it()
+        self.assertLess(out["evs_series_n"], 250)
+        self.assertIsNone(out["evs_hist_pctile"])
+        self.assertIsNone(out["pe_hist_pctile"])
+        self.assertAlmostEqual(10.0, out["evs_current_trailing"], delta=0.2)
+
+    def test_filings_that_measure_something_else_are_not_mixed_in(self):
+        ends, self.facts = self.quarters(revenue=15e9)
+        self.six(ends)
+        self.assertLess(self.run_it()["evs_series_n"], 250)
+
+    def test_a_loss_today_has_no_pe_percentile(self):
+        ends, self.facts = self.quarters()
+        self.six(ends)
+        rows = self.facts["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"]
+        rows[-1]["val"] = -40e9
+        self.tk.quarterly_income_stmt.loc["Net Income", ends[-1]] = -40e9
+        out = self.run_it()
+        self.assertIsNone(out.get("pe_hist_pctile"), "the last P/E was before the loss")
+        self.assertIsNotNone(out["evs_hist_pctile"])
+
+    def test_a_failed_read_is_asked_again_soon(self):
+        self.tk.history = lambda **k: None
+        self.assertEqual({}, pdm._valuation_history("TEST", {"net_debt": 0.0}, []))
+        self.assertLessEqual(pdm._CACHE["shares:TEST"][2], 900, "was kept for a day")
+
+
+class TestAForeignFiler(_Base):
+    """v5.51: Taiwan Semiconductor reports in Taiwan dollars, 32 to the US
+    dollar; its shares and market value are in US dollars."""
+    INFO = {"marketCap": 1e12, "enterpriseValue": 11.5e12, "currency": "USD", "financialCurrency": "TWD",
+            "totalDebt": 1.6e12, "totalCash": 4.8e12, "enterpriseToRevenue": 2.3, "ebitda": 1.6e12}
+
+    def setUp(self):
+        super().setUp()
+        self.rates = pd.DataFrame({"Close": [1 / 32.0] * N}, index=IDX)
+        self.tk.info = dict(self.INFO)
+        cols = self.tk.quarterly_income_stmt.columns
+        self.tk.quarterly_income_stmt = pd.DataFrame(
+            [[25e9 * 32] * 12, [5e9 * 32] * 12], index=["Total Revenue", "Net Income"], columns=cols)
+        self.tk.quarterly_cashflow = pd.DataFrame(
+            [[7e9 * 32] * 12, [-2e9 * 32] * 12], index=["Operating Cash Flow", "Capital Expenditure"], columns=cols)
+        self.tk.quarterly_balance_sheet = self.tk.income_stmt = self.tk.cashflow = pd.DataFrame()
+        self.tk.recommendations = self.tk.upgrades_downgrades = None
+        fx = type("FX", (), {"history": lambda _s, **k: self.rates})()
+        pdm._yft = lambda sym: fx if sym == "TWDUSD=X" else self.tk
+
+    def fund(self):
+        return pdm._fundamentals("TEST", [])
+
+    def test_its_statements_are_put_in_dollars(self):
+        f = self.fund()
+        self.assertAlmostEqual(100e9, f["revenue_ttm"], delta=1)
+        self.assertAlmostEqual(20e9, f["fcf_ttm"], delta=1)
+        self.assertAlmostEqual(-100e9, f["net_debt"], delta=1)
+        self.assertAlmostEqual(0.9e12, f["enterprise_value"], delta=1)
+        self.assertAlmostEqual(9.0, f["ev_to_revenue"])
+        self.assertAlmostEqual(18.0, f["ev_to_ebitda"])
+        self.assertAlmostEqual(0.20, f["fcf_margin_ttm"])
+
+    def test_its_history_is_in_dollars(self):
+        out = self.run_it(self.fund())
+        self.assertAlmostEqual(9.0, out["evs_current_trailing"], delta=0.2)
+
+    def test_without_a_rate_nothing_is_mixed(self):
+        self.rates = None
+        f = self.fund()
+        for k in ("revenue_ttm", "fcf_ttm", "net_debt", "enterprise_value", "ev_to_revenue", "ev_to_ebitda"):
+            self.assertIsNone(f[k], k)
+        self.assertIsNone(pdm._valuation_history("TEST", f, []).get("evs_current_trailing"))
+
+    def test_a_us_filer_is_untouched(self):
+        self.tk.info["financialCurrency"] = "USD"
+        f = self.fund()
+        self.assertEqual(11.5e12, f["enterprise_value"])
+        self.assertEqual(100e9 * 32, f["revenue_ttm"])
+
+
+class TestSurprises(_Base):
+    def test_a_small_surprise_is_already_a_percentage(self):
+        # Taiwan Semiconductor, January 2025: 2.24 against 2.22, Yahoo says 0.68.
+        self.tk.get_earnings_dates = lambda limit=0: pd.DataFrame(
+            {"EPS Estimate": [2.22], "Reported EPS": [2.24], "Surprise(%)": [0.68]},
+            index=pd.to_datetime(["2025-01-16 05:00"]).tz_localize("America/New_York"))
+        self.assertEqual(0.68, pdm._estimates("TEST", [])["events"][0]["surprise_pct"])
+
+
 class TestNetDebtEachDay(_Base):
     def _sec(self, rows):
         def tag(value):

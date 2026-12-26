@@ -103,6 +103,34 @@ def _yft(symbol: str):
     return yf.Ticker(symbol)
 
 
+def _fx_on(frm: str, to: str, issues: list):
+    """day -> what one unit of `frm` was worth in `to` that day (the latest
+    when no day is given), from Yahoo's daily rates; None when unreadable."""
+    if frm == to:
+        return lambda day=None: 1.0
+    key = f"fx:{frm}{to}"
+    hit = _cache_get(key)
+    if hit is None:
+        try:
+            c = _yft(f"{frm}{to}=X").history(period="3y")["Close"].dropna()
+            hit = ([ts.strftime("%Y-%m-%d") for ts in c.index], [float(v) for v in c])
+        except Exception as exc:  # noqa: BLE001
+            issues.append(f"yfinance {frm}{to} rate: {exc}")
+            hit = ([], [])
+        _cache_set(key, hit, TTL["bench"] if hit[0] else 600)
+    days, rates = hit
+
+    def rate(day=None):
+        if not days:
+            return None
+        return rates[-1 if day is None else max(bisect.bisect_right(days, day) - 1, 0)]
+    return rate
+
+
+def _money(v, rate):
+    return v * rate if (_num(v) is not None and rate is not None) else None
+
+
 def _row(df, names):
     """First matching row (as a Series) from a statement DataFrame."""
     if df is None or getattr(df, "empty", True):
@@ -151,6 +179,8 @@ def _fundamentals(symbol: str, issues: list) -> dict:
         info = t.info or {}
     except Exception as exc:  # noqa: BLE001
         issues.append(f"yfinance info: {exc}")
+    out["price_ccy"] = info.get("currency") or "USD"
+    out["stmt_ccy"] = info.get("financialCurrency") or out["price_ccy"]
     for k_out, k_in in (
         ("company", "shortName"), ("sector", "sector"), ("industry", "industry"),
         ("market_cap", "marketCap"), ("enterprise_value", "enterpriseValue"),
@@ -317,8 +347,29 @@ def _fundamentals(symbol: str, issues: list) -> dict:
             out["rating_actions_30d"] = {"up": ups, "down": downs}
     except Exception as exc:  # noqa: BLE001
         issues.append(f"yfinance upgrades_downgrades: {exc}")
-    _cache_set(key, out, TTL["fund"])
+    _one_currency(out, info, issues)
+    # A failed read is asked again in ten minutes, not in an hour (v5.51).
+    _cache_set(key, out, TTL["fund"] if _num(out.get("market_cap")) and out["revenue_ttm"] is not None else 600)
     return out
+
+
+def _one_currency(out: dict, info: dict, issues: list) -> None:
+    """A foreign filer's statements are in its own currency and its market
+    value in the share's (v5.51): a market value of $1.8T over 4.9T Taiwan
+    dollars of revenue gave Taiwan Semiconductor an implied growth of next to
+    nothing, and Yahoo's own enterprise value adds the two (ASML: $28.6T).
+    Its money is put in the share's currency at today's rate and the
+    enterprise value rebuilt; without a rate both are left out."""
+    if out["stmt_ccy"] == out["price_ccy"]:
+        return
+    rate = _fx_on(out["stmt_ccy"], out["price_ccy"], issues)()
+    for k in ("revenue_ttm", "ocf_ttm", "fcf_ttm", "ni_ttm", "net_debt", "total_cash", "total_debt"):
+        out[k] = _money(out.get(k), rate)
+    mcap, ebitda = _num(out.get("market_cap")), _money(_num(info.get("ebitda")), rate)
+    ev = mcap + out["net_debt"] if (mcap and out["net_debt"] is not None) else None
+    out["enterprise_value"] = ev
+    out["ev_to_revenue"] = ev / out["revenue_ttm"] if (ev and out["revenue_ttm"]) else None
+    out["ev_to_ebitda"] = ev / ebitda if (ev and ebitda and ebitda > 0) else None
 
 
 def _estimates(symbol: str, issues: list) -> dict:
@@ -334,6 +385,13 @@ def _estimates(symbol: str, issues: list) -> dict:
             return fn()
         except Exception as exc:  # noqa: BLE001
             issues.append(f"yfinance {name}: {exc}")
+            return None
+
+    def _text(df, row, col):
+        try:
+            v = df.loc[row, col]
+            return v if isinstance(v, str) and v else None
+        except Exception:
             return None
 
     ee = _get("earnings_estimate", lambda: t.earnings_estimate)
@@ -356,6 +414,9 @@ def _estimates(symbol: str, issues: list) -> dict:
     out["consensus_eps_yr_ago"] = _cell(ee, "0q", "yearAgoEps")
     out["consensus_eps_growth"] = _cell(ee, "0q", "growth")
     out["consensus_revenue"] = _cell(re_, "0q", "avg")
+    # Each table names its own currency: Taiwan Semiconductor's revenue is in
+    # Taiwan dollars and its EPS in US dollars (v5.51).
+    out["eps_ccy"], out["revenue_ccy"] = _text(ee, "0q", "currency"), _text(re_, "0q", "currency")
     out["consensus_rev_q_growth"] = _cell(re_, "0q", "growth")
     out["consensus_rev_growth_fy0"] = _cell(re_, "0y", "growth")
     out["consensus_rev_growth_fy1"] = _cell(re_, "+1y", "growth")
@@ -414,10 +475,10 @@ def _estimates(symbol: str, issues: list) -> dict:
                 "date": d.isoformat(), "session": session,
                 "eps_estimate": _num(row.get("EPS Estimate")),
                 "eps_actual": _num(row.get("Reported EPS")),
+                # In percent already (v5.51): one under 1% was taken for a
+                # ratio, and Taiwan Semiconductor's 0.68% beat read 68%.
                 "surprise_pct": _num(row.get("Surprise(%)")),
             }
-            if rec["surprise_pct"] is not None and abs(rec["surprise_pct"]) < 1.0:
-                rec["surprise_pct"] = rec["surprise_pct"] * 100.0   # provider returns a ratio
             if d >= today and (next_ev is None or d < date.fromisoformat(next_ev["date"])):
                 next_ev = rec
             elif d < today and rec["eps_actual"] is not None:
@@ -750,15 +811,43 @@ def _net_debt_history(symbol: str, fund: dict, last_day: str):
         import fundamentals as _fnd
         sheets = _fnd.balance_sheets(_fnd.company_facts(symbol))
         now = _fnd.sheet_on(sheets, last_day)
-        if now and now["net_debt"] is not None:
+        if now and now["net_debt"] is not None and fund.get("stmt_ccy") == fund.get("price_ccy"):
             def net_debt(day):
                 on = _fnd.sheet_on(sheets, day)
                 return on["net_debt"] if on else None
             return net_debt, "from the SEC balance sheet dated on or before each day"
     except Exception:  # noqa: BLE001
         pass
-    held = _num(fund.get("net_debt")) or 0.0
+    held = _num(fund.get("net_debt"))
     return (lambda day: held), "held at Yahoo's latest value"
+
+
+def _ttm_steps(symbol: str, row, cols: list, name: str) -> list:
+    """[(day it was known from, twelve-month total)], oldest first (v5.51).
+    From the SEC filings, which go back years, when they agree with Yahoo's
+    newest quarters; Yahoo has five or six quarters, so on its own it gives
+    two or three totals: a "three-year" percentile was of the last six months."""
+    yahoo = []
+    for i in range(3, len(cols)):
+        vals = [_num(row.get(c)) for c in cols[i - 3:i + 1]] if row is not None else [None]
+        if all(v is not None for v in vals):
+            yahoo.append((cols[i].strftime("%Y-%m-%d"), sum(vals)))
+    apart = lambda a, b: abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
+    try:
+        import fundamentals as _fnd
+        sec = _fnd.ttm_series(_fnd.company_facts(symbol), name)
+        y, v = next((y, p["value"]) for d, y in reversed(yahoo) for p in reversed(sec)
+                    if apart(d, p["period_end"]) <= 10)
+        if y and abs(v / y - 1.0) <= 0.02:
+            newest = sec[-1]["period_end"]
+            return (sorted((p.get("first_filed") or p["filed"], p["value"]) for p in sec)
+                    + [(d, y) for d, y in yahoo if d > newest and apart(d, newest) > 10])
+    except Exception:  # noqa: BLE001
+        pass
+    return yahoo
+
+
+_HIST_MIN_DAYS = 250           # a percentile of its own history needs a year of it
 
 
 def _valuation_history(symbol: str, fund: dict, issues: list) -> dict:
@@ -770,7 +859,7 @@ def _valuation_history(symbol: str, fund: dict, issues: list) -> dict:
     if out is not None:
         return out
     out = {}
-    keep = TTL["shares"]
+    keep = 600                 # until it is complete: a failed read is no answer for a day (v5.51)
     t = _yft(symbol)
     try:
         h = t.history(period="3y", auto_adjust=False)   # split-adjusted, not for dividends
@@ -785,7 +874,7 @@ def _valuation_history(symbol: str, fund: dict, issues: list) -> dict:
         px_idx = h.index.tz_localize(None) if getattr(h.index, "tz", None) is not None else h.index
         days = [ts.strftime("%Y-%m-%d") for ts in px_idx]
         closes = [_num(v) for v in h["Close"]]
-        count, shares_basis, keep = _share_counts(symbol, t, days, closes, issues)
+        count, shares_basis, shares_keep = _share_counts(symbol, t, days, closes, issues)
         if count is None:
             _cache_set(key, out, keep)
             return out
@@ -796,38 +885,38 @@ def _valuation_history(symbol: str, fund: dict, issues: list) -> dict:
             _cache_set(key, out, keep)
             return out
         cols = sorted(qi.columns)                        # oldest → newest
-        rev_ttm_steps, ni_ttm_steps = [], []
-        for i in range(3, len(cols)):
-            window = cols[i - 3:i + 1]
-            rv = [_num(rev_row.get(c)) for c in window]
-            nv = [_num(ni_row.get(c)) for c in window] if ni_row is not None else [None]
-            rev_ttm_steps.append((cols[i], sum(v for v in rv if v is not None) if all(v is not None for v in rv) else None))
-            ni_ttm_steps.append((cols[i], sum(v for v in nv if v is not None) if all(v is not None for v in nv) else None))
+        rev_steps = _ttm_steps(symbol, rev_row, cols, "revenue")
+        ni_steps = _ttm_steps(symbol, ni_row, cols, "net_income")
+        fx = _fx_on(fund.get("stmt_ccy") or "USD", fund.get("price_ccy") or "USD", issues)
+
+        def on_day(steps, day):
+            i = bisect.bisect_right(steps, (day, math.inf))
+            return _money(steps[i - 1][1], fx(day)) if i else None
         net_debt, debt_basis = _net_debt_history(symbol, fund, days[-1])
+        # One entry a day, None where there is no multiple: the last one is
+        # today's, or there is no percentile of today's (v5.51).
         evs_series, pe_series = [], []
-        for key_ts, day, px in zip(px_idx, days, closes):
+        for day, px in zip(days, closes):
             n_sh = count(day)
-            if not n_sh or not px:
-                continue
-            mcap = px * n_sh
-            rev_ttm = next((v for c, v in reversed(rev_ttm_steps) if c <= key_ts and v), None)
-            nd = net_debt(day)
-            if rev_ttm and nd is not None:
-                evs_series.append((mcap + nd) / rev_ttm)
-            ni_ttm = next((v for c, v in reversed(ni_ttm_steps) if c <= key_ts and v and v > 0), None)
-            if ni_ttm:
-                pe_series.append(mcap / ni_ttm)
-        out["evs_series_n"] = len(evs_series)
-        if evs_series:
-            cur = evs_series[-1]
+            mcap = px * n_sh if (n_sh and px) else None
+            rev_ttm, ni_ttm, nd = on_day(rev_steps, day), on_day(ni_steps, day), net_debt(day)
+            evs_series.append((mcap + nd) / rev_ttm if (mcap and rev_ttm and nd is not None) else None)
+            pe_series.append(mcap / ni_ttm if (mcap and ni_ttm and ni_ttm > 0) else None)
+        evs = [v for v in evs_series if v is not None]
+        out["evs_series_n"] = len(evs)
+        cur = evs_series[-1]
+        if cur is not None:
             out["evs_current_trailing"] = round(cur, 2)
-            out["evs_hist_pctile"] = perfection.pct_rank(cur, evs_series, min_n=120)
+            out["evs_hist_pctile"] = perfection.pct_rank(cur, evs, min_n=_HIST_MIN_DAYS)
             for tag, n in (("30d", 30), ("90d", 90), ("180d", 180)):
                 if len(evs_series) > n and evs_series[-(n + 1)]:
                     out[f"evs_expansion_{tag}_pct"] = (cur / evs_series[-(n + 1)] - 1.0) * 100.0
-        if pe_series:
-            out["pe_hist_pctile"] = perfection.pct_rank(pe_series[-1], pe_series, min_n=120)
-        out["evs_hist_years"] = 3
+        pes = [v for v in pe_series if v is not None]
+        if pe_series[-1] is not None:
+            out["pe_hist_pctile"] = perfection.pct_rank(pe_series[-1], pes, min_n=_HIST_MIN_DAYS)
+        out["evs_hist_years"] = round((len(evs) or len(pes)) / 252.0, 1)
+        if out.get("evs_hist_pctile") is not None:
+            keep = shares_keep
         out["note"] = (f"trailing multiples rebuilt from daily split-adjusted price × {shares_basis} "
                        f"and quarterly filings; net debt {debt_basis}")
     except Exception as exc:  # noqa: BLE001
@@ -1064,6 +1153,12 @@ def build(symbol: str, assumptions: dict | None = None) -> dict:
     if ev_val is None and mcap is not None and _num(fund.get("net_debt")) is not None:
         ev_val = mcap + fund["net_debt"]
 
+    # The consensus, in the share's currency like everything beside it.
+    px_ccy = fund.get("price_ccy") or "USD"
+    in_px = lambda v, ccy: _money(v, _fx_on(ccy or px_ccy, px_ccy, issues)())
+    cons_eps = in_px(est.get("consensus_eps"), est.get("eps_ccy"))
+    cons_rev = in_px(est.get("consensus_revenue"), est.get("revenue_ccy"))
+
     required_accel = None
     if _num(est.get("consensus_rev_q_growth")) is not None and _num(fund.get("rev_yoy_pct")) is not None:
         required_accel = est["consensus_rev_q_growth"] * 100.0 - fund["rev_yoy_pct"]
@@ -1098,11 +1193,11 @@ def build(symbol: str, assumptions: dict | None = None) -> dict:
         **peers,
         "sources_valuation": [
             {"source": "yfinance info (forward multiples)", "asof": fund.get("asof")},
-            {"source": "rebuilt trailing series (price × get_shares_full ÷ quarterly filings)",
+            {"source": "rebuilt trailing series (price × share count ÷ twelve-month totals from the filings)",
              "asof": fund.get("asof"), "note": vh.get("note")},
             {"source": "watchlist board (sector peers)", "asof": _now_iso()}],
         # component 3
-        "consensus_eps": est.get("consensus_eps"), "consensus_revenue": est.get("consensus_revenue"),
+        "consensus_eps": cons_eps, "consensus_revenue": cons_rev,
         "consensus_eps_analysts": est.get("consensus_eps_analysts"),
         "eps_rev_pct_7d": est.get("eps_rev_pct_7d"), "eps_rev_pct_30d": est.get("eps_rev_pct_30d"),
         "eps_rev_pct_60d": est.get("eps_rev_pct_60d"), "eps_rev_pct_90d": est.get("eps_rev_pct_90d"),
@@ -1170,8 +1265,8 @@ def build(symbol: str, assumptions: dict | None = None) -> dict:
     if _WHISPER_OK:
         try:
             wc = _whisper.collect(symbol,
-                                  consensus_eps=est.get("consensus_eps"),
-                                  consensus_revenue=est.get("consensus_revenue"),
+                                  consensus_eps=cons_eps,
+                                  consensus_revenue=cons_rev,
                                   next_earnings=(next_ev or {}).get("date"))
             inputs["whisper"] = wc["model_input"]
             whisper_panel = wc["panel"]
@@ -1206,7 +1301,7 @@ def build(symbol: str, assumptions: dict | None = None) -> dict:
                 "implied_rev_cagr_pct": cur.get("implied_rev_cagr_pct"),
                 "consensus_rev_growth_pct": cur.get("consensus_rev_growth_pct"),
                 "gap_vs_consensus_pp": gap,
-                "read": (f"The price already underwrites ~{cur.get('implied_rev_cagr_pct')}%/yr revenue "
+                "read": (f"The price already underwrites {cur.get('implied_edge') or '~'}{cur.get('implied_rev_cagr_pct')}%/yr revenue "
                          f"growth — {abs(gap):.1f}pp {'ABOVE' if gap > 0 else 'below'} published consensus. "
                          + ("Beating consensus modestly may not satisfy the price." if gap > 0 else
                             "Published consensus is the effective bar.")),
@@ -1230,7 +1325,7 @@ def build(symbol: str, assumptions: dict | None = None) -> dict:
         "next_earnings": next_ev.get("date"),
         "session": next_ev.get("session") or "unknown",
         "days_to_earnings": days_to,
-        "consensus_eps_next": next_ev.get("eps_estimate") if next_ev else None,
+        "consensus_eps_next": in_px(next_ev.get("eps_estimate"), est.get("eps_ccy")) if next_ev else None,
         "as_of": _now_iso(),
     }
     payload["header"] = header
