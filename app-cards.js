@@ -7995,7 +7995,7 @@ function LevelRepriceCard({
   // front-weekly chain passed in props if the fetch fails or is empty.
   const [weekChains, setWeekChains] = useState(null); // {expirations:[{date,dte}], chains:{date:{calls,puts}}}
   const [expDate, setExpDate] = useState(null); // selected expiration ISO
-  const expISOprop = activeExpDate ? activeExpDate.toISOString().slice(0, 10) : undefined;
+  const expISOprop = activeExpDate ? isoDay(activeExpDate) : undefined;
   useEffect(() => {
     let alive = true;
     setWeekChains(null);
@@ -13405,7 +13405,7 @@ function PositionsCard({
       }
     } else if (onActiveTicker) {
       // Try chain match first (same expiration)
-      const expMatches = p.expiration === activeExpDate.toISOString().slice(0, 10);
+      const expMatches = p.expiration === isoDay(activeExpDate);
       const map = p.type === "call" ? callMap : putMap;
       const row = map[skey(p.strike)];
       if (expMatches && row) {
@@ -13711,7 +13711,7 @@ function AddPositionForm({
     // number of contracts (or shares of stock)
     strike: "",
     entryPremium: "",
-    expiration: activeExpDate.toISOString().slice(0, 10),
+    expiration: isoDay(activeExpDate),
     iv: ""
   });
   function setField(k, v) {
@@ -13729,7 +13729,7 @@ function AddPositionForm({
         qty: 1,
         strike: sugCall.toFixed(2),
         entryPremium: ((callAtSug.bid + callAtSug.ask) / 2 || callAtSug.last || 0).toFixed(2),
-        expiration: activeExpDate.toISOString().slice(0, 10),
+        expiration: isoDay(activeExpDate),
         iv: callAtSug.iv ? callAtSug.iv.toFixed(3) : ""
       }));
     } else {
@@ -13740,7 +13740,7 @@ function AddPositionForm({
         qty: 1,
         strike: sugPut.toFixed(2),
         entryPremium: ((putAtSug.bid + putAtSug.ask) / 2 || putAtSug.last || 0).toFixed(2),
-        expiration: activeExpDate.toISOString().slice(0, 10),
+        expiration: isoDay(activeExpDate),
         iv: putAtSug.iv ? putAtSug.iv.toFixed(3) : ""
       }));
     }

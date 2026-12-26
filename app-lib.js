@@ -317,6 +317,13 @@ function etTodayISO(now) {
   }
 }
 
+// The YYYY-MM-DD a date object shows on this computer. Not toISOString(): that
+// is the day in UTC, which is tomorrow for a Pacific afternoon and yesterday
+// for a New Zealand morning (v5.51).
+function isoDay(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 // Calendar days from today in New York to a YYYY-MM-DD: 0 on the day itself,
 // negative after it, null when there is no date (v5.51). Subtracting the
 // clock instead made tomorrow's earnings "in 2d" until 4pm.
@@ -1446,6 +1453,7 @@ function fmtUSDate(s) {
 Object.assign(window, {
   etNextFridayISO,
   etTodayISO,
+  isoDay,
   daysUntil,
   weeklyExpiryAfter,
   fridayIsHoliday,

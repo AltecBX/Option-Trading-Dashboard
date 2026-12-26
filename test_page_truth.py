@@ -791,11 +791,18 @@ class ThePageTellsTheTruth(unittest.TestCase):
     def test_the_expiry_is_the_same_day_on_a_pacific_computer(self):
         """4 PM there is midnight in UTC: Friday's option was read as
         Saturday's, and a position added by hand was saved that way."""
+        self.friday_in("America/Los_Angeles")
+
+    def test_the_expiry_is_the_same_day_in_new_zealand(self):
+        """And noon there is still the day before in UTC."""
+        self.friday_in("Pacific/Auckland")
+
+    def friday_in(self, zone):
         exp = "2027-01-08"
 
         def edit(d):
             d.update(expiration=exp, expirations=[exp])
-        page = self.open(now=1799074800000, timezone="America/Los_Angeles",
+        page = self.open(now=1799074800000, timezone=zone,
                          api={"/api/ticker?symbol=AAPL": self.payload(edit=edit)})
         page.wait(500)
         self.shows(page.text(".tab-panel[data-tab=trade]"), "Jan 8 (4d)")

@@ -2878,8 +2878,7 @@ function App() {
   );
 
   // Active expiration date object — drives FRONT_DTE and label rendering.
-  // Noon, so that it is the same day in UTC: 4 PM on a Pacific computer is
-  // midnight there, and Friday was read as Saturday (v5.51).
+  // Its day is isoDay(activeExpDate), never toISOString() (v5.51).
   const activeExpDate = useMemo(() => {
     if (expiration) {
       try { return new Date(expiration + "T12:00:00"); } catch { /* fall through */ }
@@ -2892,7 +2891,7 @@ function App() {
   const FRONT_DTE = useMemo(() => {
     // Calendar days in New York, as the server counts (v5.51): rounding the
     // clock up made Monday to Friday five days, and every yield too small.
-    return Math.max(1, daysUntil(activeExpDate.toISOString()));
+    return Math.max(1, daysUntil(isoDay(activeExpDate)));
   }, [activeExpDate]);
 
   // Probabilities — % of historical weeks where the high stayed below the call strike
@@ -2964,7 +2963,7 @@ function App() {
 
   // Build context once, run every strategy's build(ctx). Some return null
   // (e.g. jade lizard with no callsAbove) — filter those out.
-  const expFront = activeExpDate.toISOString().slice(0, 10);
+  const expFront = isoDay(activeExpDate);
   const expFrontLabel = activeExpDate.toLocaleDateString("en-US", {month: "short", day: "numeric"});
   // For calendar/diagonal: a back month roughly 30 days after front
   const _back = new Date(weeklyExpiryAfter(expFront, 4) + "T16:00:00");
