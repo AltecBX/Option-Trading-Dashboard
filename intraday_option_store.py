@@ -264,9 +264,23 @@ def session_benchmarks(contract_key: str, day: str | None = None) -> dict | None
     return None
 
 
+def _load_sessions(day: str) -> dict:
+    """The day's benchmarks already on file: a restart at midday carries on
+    from them, the morning's highs included (v5.51)."""
+    try:
+        data = json.loads((_tape_dir(day) / "session.json").read_text())
+        return {k: {**_bench_new(), **b} for k, b in data.items()}
+    except Exception:
+        return {}
+
+
 def _persist_sessions(day: str) -> None:
     try:
         with _LOCK:
+            # nothing held for that day (the app was restarted after the
+            # close): what is on file is the record (v5.51)
+            if not _SESSION or _STATS.get("day") != day:
+                return
             data = {k: {x: v for x, v in b.items() if not x.startswith("_")}
                     for k, b in _SESSION.items()}
         p = _tape_dir(day) / "session.json"
@@ -369,6 +383,7 @@ def _collector_loop() -> None:
                 if _STATS.get("day") != day:
                     _STATS.update({"day": day, "snapshots_today": 0})
                     _SESSION.clear()
+                    _SESSION.update(_load_sessions(day))
             tracked = _tracked(now)
             if not tracked:
                 with _LOCK:
@@ -460,7 +475,11 @@ def compact_retention() -> dict:
     done = []
     for day in to_compact:
         ddir = base / day
-        raws = list(ddir.glob("*.jsonl"))
+        # Up to v5.50 its own output was taken for a raw tape every evening
+        # and given one more ".events": put the name back.
+        for p in ddir.glob("*.events.events*.jsonl"):
+            p.replace(ddir / (p.name.split(".events")[0] + ".events.jsonl"))
+        raws = [p for p in ddir.glob("*.jsonl") if not p.name.endswith(".events.jsonl")]
         if not raws:
             continue
         sess_p = ddir / "session.json"
@@ -468,6 +487,8 @@ def compact_retention() -> dict:
             sess = json.loads(sess_p.read_text()) if sess_p.exists() else {}
         except Exception:
             sess = {}
+        if not sess:
+            continue        # no way to know which minutes to keep: keep all
         keep_windows: dict = {}
         for ckey, b in sess.items():
             wins = []
