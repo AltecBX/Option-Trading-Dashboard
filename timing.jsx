@@ -280,15 +280,7 @@ function TmFinalHour({ fh }) {
 
 function TmPortfolio({ apiFetch, positions }) {
   const [roll, setRoll] = React.useState(null);
-  const legs = React.useMemo(() => (positions || [])
-    .filter(p => (p.qty < 0 || p.contracts > 0) && (p.type === "call" || p.type === "put")
-      && p.status !== "closed")
-    .map(p => ({
-      symbol: p.ticker || p.symbol, strike: p.strike,
-      kind: p.type, expiry: p.expDate || p.expiration,
-      credit: p.entryPrice ?? p.entryPremium ?? 0,
-      contracts: Math.abs(p.contracts || p.qty || 1),
-    })), [positions]);
+  const { legs, left } = React.useMemo(() => window.JournalUtil.shortLegs(positions), [positions]);
   React.useEffect(() => {
     if (!legs.length) { setRoll(null); return; }
     let stop = false;
@@ -318,6 +310,11 @@ function TmPortfolio({ apiFetch, positions }) {
           <span className={`tm-budget${used >= 80 ? " tm-warn" : ""}`}
             title={`worst all-in outcome under a shared ±2% ${roll.sector_proxy} move vs your $${roll.risk_budget_usd} weekly budget`}>
             risk budget {used}%
+          </span>
+        )}
+        {left > 0 && (
+          <span className="muted" title="This table prices every leg as sold and uncovered. A position with a bought leg, or with no entry premium saved, would come out wrong, so it is left out.">
+            {left} position{left > 1 ? "s" : ""} not counted
           </span>
         )}
       </div>

@@ -198,6 +198,25 @@
     });
   }
 
+  // The open short options, for the timing card's shared-shock table, which
+  // prices every leg as sold and naked (v5.51). A spread's bought leg would be
+  // missing from its loss, and a sale with no price has no credit, so those
+  // positions are counted in `left` instead of being half counted in the table.
+  function shortLegs(positions) {
+    var legs = [], left = 0;
+    (Array.isArray(positions) ? positions : []).forEach(function (p) {
+      if (!p || p.bad || p.closed) return;
+      var held = positionLegs(p);
+      if (!held.some(function (l) { return isOption(l) && l.qty < 0; })) return;
+      if (!held.every(function (l) { return isOption(l) && l.qty < 0 && l.premium !== null && l.expiration; })) { left++; return; }
+      held.forEach(function (l) {
+        legs.push({ symbol: p.ticker, strike: l.strike, kind: l.type, expiry: l.expiration,
+                    credit: l.premium, contracts: -l.qty / 100 });
+      });
+    });
+    return { legs: legs, left: left };
+  }
+
   // What a closed position adds to the trade journal (v5.51). Contracts are
   // signed there, and position_id tells two identical lots apart, so sending
   // the same close twice is still one trade. null when there is nothing to
@@ -222,6 +241,7 @@
     readPosition: readPosition,
     readPositions: readPositions,
     positionLegs: positionLegs,
+    shortLegs: shortLegs,
     closedTrade: closedTrade,
   };
 

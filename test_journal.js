@@ -102,6 +102,18 @@ ok("what was saved in an unreadable entry is kept", readJunk[3].strike === "abc"
 ok("storage that is not a list is an empty list",
    ["{", "null", '{"a":1}', null, ""].every(r => J.readPositions(r).length === 0));
 
+// ── Short legs for the timing card's shock table (v5.51) ──
+const strangle = { ...builtPos, id: "s1", contracts: 3, legs: [{ type: "call", strike: 270, qty: -100, premium: 1.5 },
+  { type: "put", strike: 230, qty: -100, premium: 1.2 }] };
+const book = J.shortLegs([formPos, schwabPos, strangle, { ...formPos, closed: true, closedPremium: 1 }, builtPos,
+  { ...formPos, entryPremium: "" }, { ...formPos, qty: 200 }, { id: 1, ticker: "AAPL", type: "stock", qty: -100, entryPremium: 9 },
+  { ...formPos, strike: "abc" }].map(J.readPosition));
+ok("each open short is counted in contracts, at the credit it was sold for",
+   JSON.stringify(book.legs.map(l => [l.symbol, l.strike, l.kind, l.expiry, l.credit, l.contracts])) === JSON.stringify([
+     ["AAPL", 260, "call", "2027-01-08", 2.5, 2], ["AAPL", 260, "call", "2027-01-08", 2.5, 2],
+     ["AAPL", 270, "call", "2027-01-08", 1.5, 3], ["AAPL", 230, "put", "2027-01-08", 1.2, 3]]));
+ok("a spread and a sale without a price are left out and said, the rest is not short options", book.left === 2);
+
 // ── Closing a position (v5.51) ──
 const shut = (p, premium) => J.closedTrade(J.readPosition({ ...p, closed: true, closedPremium: premium, closedAt: "2026-12-24T15:00:00Z" }));
 ok("a closed position is one journal trade, in contracts, whatever screen saved it",

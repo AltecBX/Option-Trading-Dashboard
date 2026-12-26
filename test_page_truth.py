@@ -763,6 +763,25 @@ class ThePageTellsTheTruth(unittest.TestCase):
                 self.shows(page.text(".earn-badge"), badge)
         self.assertFalse(page.errors, page.errors[:2])
 
+    # ── 11. the timing card's shared shock ────────────────────────────────
+    def test_the_shock_table_counts_open_contracts(self):
+        """One short call went out as 100 contracts, so the weekly budget read
+        a hundred times too full, and a trade closed by hand stayed in it."""
+        lot = {"id": "a", "ticker": "AAPL", "type": "call", "qty": -100, "strike": 105, "entryPremium": 2.5,
+               "expiration": self.EXP, "closed": False, "entryDate": "2026-12-01"}
+        spread = {"id": "b", "ticker": "AAPL", "contracts": 1, "status": "open", "expDate": self.EXP, "legs": [
+            {"type": "call", "strike": 101, "qty": -100, "premium": 3}, {"type": "call", "strike": 110, "qty": 100, "premium": 1}]}
+        page = self.open(tab="friday", api={"POST /api/timing/portfolio": ans({
+            "legs": [{}], "total_credit_today": 250, "shock_table": {"-2": {"all_in": -99, "option_only": 1}},
+            "risk_budget_used_pct": 2, "risk_budget_usd": 5000, "sector_proxy": "SMH"})},
+            ls={POSITIONS: [lot, {**lot, "id": "c", "closed": True, "closedPremium": 1}, spread]})
+        page.wait(600)
+        sent = json.loads(page.calls("/api/timing/portfolio", "POST")[-1]["body"])["legs"]
+        self.assertEqual([{"symbol": "AAPL", "strike": 105, "kind": "call", "expiry": self.EXP, "credit": 2.5,
+                           "contracts": 1}], sent)
+        self.shows(page.text(".tm-port"), "risk budget 2%", "1 position not counted")
+        self.assertFalse(page.errors, page.errors[:2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
