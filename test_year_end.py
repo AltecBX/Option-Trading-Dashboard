@@ -66,6 +66,27 @@ class HolidayWeekExpiries(unittest.TestCase):
             self.assertEqual("2026-12-31", od.load_option_chain("AAPL", date(2027, 1, 1))[2])
 
 
+class MonthliesAndBacktests(unittest.TestCase):
+    def test_the_june_2027_monthly_is_a_thursday(self):
+        self.assertTrue(od._third_friday(date(2027, 6, 17)))
+        self.assertTrue(od._third_friday(date(2027, 1, 15)))
+        for d in (date(2027, 6, 18), date(2027, 1, 14), date(2027, 1, 8), date(2027, 1, 22)):
+            self.assertFalse(od._third_friday(d), d)
+
+    def test_the_weekly_backtest_keeps_holiday_weeks(self):
+        # Good Friday 2026-04-03: that week's options expired Thursday April 2.
+        idx = [d for d in pd.bdate_range("2026-01-02", "2026-05-29") if mc.is_session(d.date())]
+        px = [100.0 + (i % 5) for i in range(len(idx))]
+        hist = pd.DataFrame({"Close": px, "Open": px, "High": px, "Low": px}, index=pd.DatetimeIndex(idx))
+        with mock.patch.object(od.yf, "Ticker", return_value=mock.Mock(history=mock.Mock(return_value=hist))), \
+                mock.patch.object(od, "_greek_inputs", return_value=(0.04, 0.0)), \
+                mock.patch.object(od, "_schwab", return_value=None):
+            out = od.backtest_strategy("AAPL", "cash_secured_put", 26, 0.2)
+        weeks = {t["monday"]: t["friday"] for t in out["trades"]}
+        self.assertEqual("2026-04-02", weeks.get("2026-03-30"))
+        self.assertEqual("2026-04-10", weeks.get("2026-04-06"))
+
+
 class WhichWeekIsNext(unittest.TestCase):
     def at(self, *a):
         from zoneinfo import ZoneInfo

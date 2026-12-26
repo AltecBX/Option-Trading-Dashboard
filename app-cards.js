@@ -9046,8 +9046,8 @@ function PushSettingsCard({
     className: "card-head"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "kicker",
-    title: configured ? `${service} is set up. Roll flag alerts will fire to your phone with 12-hour dedupe per position.` : "Pushover env vars missing. Configure PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY via 'jerry env set' to enable phone alerts."
-  }, "Phone alerts \xB7 ", service, " \xB7 ", configured ? "configured" : "not configured"), /*#__PURE__*/React.createElement("div", {
+    title: configured ? `${service} is set up. Roll flag alerts will fire to your phone with 12-hour dedupe per position.` : "No push service is set up yet. Open Details for the two ways to do it."
+  }, "Phone alerts \xB7 ", configured ? `${service} · configured` : "not configured"), /*#__PURE__*/React.createElement("div", {
     className: "card-title"
   }, "Push notifications")), /*#__PURE__*/React.createElement("button", {
     className: "ps-collapse-btn",
@@ -9092,13 +9092,11 @@ function PushSettingsCard({
     className: "ps-help"
   }, "Roll flag alerts fire when an open short option position has DTE \u2264 7 and |delta| \u2265 0.40. Dedupe window is 12 hours per position so you get reminded once per day, not every poll.")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "ps-help"
-  }, "To enable phone alerts on roll-flag triggers, install the Pushover app, then set the two env vars from terminal."), /*#__PURE__*/React.createElement("pre", {
+  }, "Free way: install the ntfy app, subscribe to a long private topic name, then add that name on Railway (web \u2192 Variables) as:"), /*#__PURE__*/React.createElement("pre", {
     className: "ps-code"
-  }, `jerry env set PUSHOVER_APP_TOKEN <token-from-pushover-dashboard>
-jerry env set PUSHOVER_USER_KEY <user-key-from-pushover-account>
-jerry restart`), /*#__PURE__*/React.createElement("div", {
+  }, "NTFY_TOPIC = <your private topic name>"), /*#__PURE__*/React.createElement("div", {
     className: "ps-help"
-  }, "Pushover app is a one-time $5 purchase. Once configured, this card flips to show a \"Send test push\" button."))));
+  }, "Or Pushover (one-time $5 app): add PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY the same way. Once either is set, this card shows a \"Send test push\" button."))));
 }
 function BrokerImportCard({
   apiFetch,

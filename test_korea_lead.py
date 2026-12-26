@@ -15,6 +15,7 @@ touches a network.
 """
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
@@ -26,6 +27,23 @@ import korea_lead_engine as kle
 
 KST = ZoneInfo("Asia/Seoul")
 ET = ZoneInfo("America/New_York")
+
+
+# v5.51: these tests inject their own fetchers, so the offline flag has to be
+# off for them, and back as it was for the next file. They used to rely on
+# another test having cleared it, and left it cleared for everyone after.
+_NO_NET = None
+
+
+def setUpModule():
+    global _NO_NET
+    _NO_NET = os.environ.pop("JERRY_NO_NET", None)
+
+
+def tearDownModule():
+    os.environ.pop("JERRY_NO_NET", None)
+    if _NO_NET is not None:
+        os.environ["JERRY_NO_NET"] = _NO_NET
 
 
 # ── fixture builders ────────────────────────────────────────────────────────

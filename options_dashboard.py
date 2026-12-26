@@ -2765,6 +2765,7 @@ def backtest_strategy(symbol: str, strategy: str, weeks: int = 52,
     # "0.20 delta" strike is the same strike the app would actually pick.
     _bt_r, _bt_q = _greek_inputs(symbol)
     import math
+    import market_calendar as _mktcal
     out = {
         "ticker": symbol,
         "strategy": strategy,
@@ -2800,11 +2801,13 @@ def backtest_strategy(symbol: str, strategy: str, weeks: int = 52,
             if d.weekday() != 0:  # Monday
                 i += 1
                 continue
-            # Friday = same week. Skip if we don't have ~4 trading days ahead
-            # in the dataset.
+            # The week's expiry: Friday, or Thursday when that Friday is a
+            # holiday (v5.51: those weeks were left out). Skip the week if
+            # its bar isn't in the dataset.
             friday_idx = None
+            expiry = _mktcal.weekly_expiry(_mktcal.expiry_friday(d))
             for j in range(i + 1, min(i + 8, len(dates_idx))):
-                if dates_idx[j].weekday() == 4:
+                if dates_idx[j] == expiry:
                     friday_idx = j
                     break
             if friday_idx is None:
@@ -8492,7 +8495,10 @@ def _em_pivot_levels(bars: list, spot: float) -> dict:
 
 
 def _third_friday(d: date) -> bool:
-    return d.weekday() == 4 and 15 <= d.day <= 21
+    """Is `d` a monthly expiry: the third Friday, or the Thursday before a
+    holiday one (2027-06-17)?"""
+    import market_calendar as _mktcal
+    return _mktcal.is_weekly_expiry(d) and 15 <= _mktcal.expiry_friday(d).day <= 21
 
 
 # Last GOOD payload per (symbol, expiry-param). Overnight and during upstream

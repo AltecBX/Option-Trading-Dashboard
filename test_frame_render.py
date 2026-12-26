@@ -735,7 +735,7 @@ class TheFrameStaysOnScreen(unittest.TestCase):
                  quotes=None, tab_order=None, setup_board=None, live=None, uw=None,
                  buyers=None, report_card=None, hotlist=None, debt=None, daily_history=None,
                  share_history=None, swings=None, intraday=None, credit_risk=None,
-                 ewhispers=None):
+                 ewhispers=None, push=None):
         """Open the app with a production-sized news feed and measure the
         frame. Returns (geometry, page errors)."""
         from playwright.sync_api import sync_playwright
@@ -782,6 +782,7 @@ class TheFrameStaysOnScreen(unittest.TestCase):
         # v5.50: the Earnings Whispers card's weekly answer, and the URLs it
         # asked for (the calendar picture comes through the dashboard).
         self._ewhispers = ewhispers
+        self._push = push
         self.ewhispers_urls = []
         pw = sync_playwright().start()
         kw = {"executable_path": CHROMIUM} if Path(CHROMIUM).exists() else {}
@@ -817,6 +818,9 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
                 self.offsite.append(host)
                 r.abort()
+                return
+            if self._push is not None and "/api/push/status" in url:
+                r.fulfill(status=200, content_type="application/json", body=json.dumps(self._push))
                 return
             # THE POINT OF THIS FILE: a tape with real headlines in it.
             if "/api/finviz_news" in url:
@@ -3986,6 +3990,30 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             self.assertEqual(errs, [], f"the page threw: {errs[:2]}")
         finally:
             self._close(handles)
+
+    def test_the_push_card_says_whether_the_site_alarm_is_on(self):
+        # v5.51: the alarm was off from September to December and only the
+        # code knew. The Manage tab says it, and names the real push service.
+        for alarm, provider, says, cls in (
+                ({"state": "needs_setup"}, "ntfy", "half on", "ps-warn"),
+                ({"state": "on"}, "pushover", "every 10 minutes", ""),
+                ({"state": "problem", "message": "The certificate has expired."}, "ntfy", "certificate has expired", "ps-err")):
+            geo, errs, handles = self._measure(390, 844, tab="manage", push={
+                "configured": True, "provider": provider, "site_alarm": alarm})
+            page = handles[2]
+            try:
+                page.wait_for_selector(".push-settings-card .ps-alarm", timeout=20000)
+                self.assertIn(says, page.inner_text(".ps-alarm"))
+                if cls:
+                    self.assertIn(cls, page.get_attribute(".ps-alarm", "class"))
+                self.assertIn("ntfy" if provider == "ntfy" else "pushover",
+                              page.inner_text(".push-settings-card .kicker").lower())
+                over = page.evaluate("(() => { const e = document.querySelector('.push-settings-card');"
+                                     " return e.scrollWidth - e.clientWidth; })()")
+                self.assertLessEqual(over, 0, "it fits a phone")
+                self.assertEqual(errs, [], f"the page threw: {errs[:2]}")
+            finally:
+                self._close(handles)
 
     def test_the_earnings_calendar_from_stocktwits(self):
         # v5.50: X no longer shows an anonymous caller the pinned post, so

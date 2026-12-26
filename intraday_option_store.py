@@ -126,7 +126,8 @@ def _tracked(now: datetime) -> dict:
         hot = {s for s, ts in _INTEREST.items() if time.time() - ts < decay}
     for sym in hot:
         out.setdefault(sym, {"expiry": today, "tier": 1, "keys": set()})["tier"] = 1
-    if _JUICE_FN is not None and now.weekday() == 4:
+    import market_calendar as _mktcal
+    if _JUICE_FN is not None and _mktcal.is_weekly_expiry(now.date()):
         try:
             for r in (_JUICE_FN() or [])[:12]:
                 sym = str(r.get("symbol") or "").upper()

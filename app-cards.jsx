@@ -6333,8 +6333,8 @@ function PushSettingsCard({ apiFetch }) {
       <div className="card-head">
         <div>
           <div className="kicker"
-               title={configured ? `${service} is set up. Roll flag alerts will fire to your phone with 12-hour dedupe per position.` : "Pushover env vars missing. Configure PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY via 'jerry env set' to enable phone alerts."}>
-            Phone alerts · {service} · {configured ? "configured" : "not configured"}
+               title={configured ? `${service} is set up. Roll flag alerts will fire to your phone with 12-hour dedupe per position.` : "No push service is set up yet. Open Details for the two ways to do it."}>
+            Phone alerts · {configured ? `${service} · configured` : "not configured"}
           </div>
           <div className="card-title">Push notifications</div>
         </div>
@@ -6395,13 +6395,13 @@ function PushSettingsCard({ apiFetch }) {
           ) : (
             <>
               <div className="ps-help">
-                To enable phone alerts on roll-flag triggers, install the Pushover app, then set the two env vars from terminal.
+                Free way: install the ntfy app, subscribe to a long private topic name, then add that
+                name on Railway (web → Variables) as:
               </div>
-              <pre className="ps-code">{`jerry env set PUSHOVER_APP_TOKEN <token-from-pushover-dashboard>
-jerry env set PUSHOVER_USER_KEY <user-key-from-pushover-account>
-jerry restart`}</pre>
+              <pre className="ps-code">NTFY_TOPIC = &lt;your private topic name&gt;</pre>
               <div className="ps-help">
-                Pushover app is a one-time $5 purchase. Once configured, this card flips to show a "Send test push" button.
+                Or Pushover (one-time $5 app): add PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY the same
+                way. Once either is set, this card shows a "Send test push" button.
               </div>
             </>
           )}
