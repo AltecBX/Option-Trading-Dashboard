@@ -701,6 +701,16 @@ class TestKoreaToday(KoreaLeadCase):
             self.assertEqual(got["series"][name]["session_date"],
                              self.korea[kl.KOREA_SYMBOLS[name]][-1]["date"])
 
+    def test_the_session_is_the_stock_markets_not_the_currencys(self):
+        """The won trades on days Seoul is shut: on Saturday, Dec 26, 2026 the
+        panel named that Saturday as Korea's session."""
+        won = self.korea[kl.KOREA_SYMBOLS["usdkrw"]]
+        later = (datetime.fromisoformat(FIXTURE_END) + timedelta(days=1)).date().isoformat()
+        won.append(dict(won[-1], date=later))
+        got = kl.korea_today()
+        self.assertEqual(later, got["series"]["usdkrw"]["session_date"])
+        self.assertEqual(FIXTURE_END, got["as_of"])
+
     def test_usd_krw_is_marked_out_of_the_model_and_says_why(self):
         got = kl.korea_today()["series"]["usdkrw"]
         self.assertFalse(got["in_model"])
