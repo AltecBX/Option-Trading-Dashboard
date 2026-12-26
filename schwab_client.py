@@ -12,6 +12,7 @@ This module has no third-party dependencies — uses stdlib urllib only.
 """
 import base64
 import gzip
+import hashlib
 import json
 import os
 import sys
@@ -68,41 +69,74 @@ def _migrate_legacy_token():
 _migrate_legacy_token()
 
 
+# Which SCHWAB_TOKEN_JSON was last used (v5.51): a hash of its refresh token,
+# never the token itself.
+SEED_MARK_PATH = _STABLE_DIR / "schwab_token_seed.sha256"
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Whole file or nothing, readable by this user only."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text)
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
+    os.replace(tmp, path)
+
+
 def _seed_token_from_env() -> None:
     """Bootstrap the token from a SCHWAB_TOKEN_JSON env var. This is how you
     re-authenticate on a host where you can't drop a file onto the volume
     (e.g. Railway): run schwab_auth.py locally, paste the resulting
     schwab_token.json contents into the SCHWAB_TOKEN_JSON variable, redeploy.
-    We only overwrite the on-disk token when the env carries a DIFFERENT
-    refresh_token (a fresh re-auth) or there's no token on disk — so a normal
-    rotated access token on the volume isn't clobbered on every restart."""
+
+    Each value of the variable is used once (v5.51). It stays set after the
+    sign-in it carried is over, and every restart used to put that old token
+    back over the one from a reconnect in the app."""
     raw = os.environ.get("SCHWAB_TOKEN_JSON", "").strip()
     if not raw:
         return
     try:
         env_tok = json.loads(raw)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[schwab] SCHWAB_TOKEN_JSON parse failed: {exc}", file=sys.stderr)
+    except ValueError:
+        print("[schwab] SCHWAB_TOKEN_JSON is not valid JSON", file=sys.stderr)
         return
-    if not isinstance(env_tok, dict) or "refresh_token" not in env_tok:
+    if not isinstance(env_tok, dict) or not env_tok.get("refresh_token"):
         return
-    disk_tok = {}
-    if TOKEN_PATH.exists():
-        try:
-            disk_tok = json.loads(TOKEN_PATH.read_text())
-        except Exception:
-            disk_tok = {}
-    if disk_tok.get("refresh_token") == env_tok.get("refresh_token"):
-        return  # same token already on disk — leave the rotated copy alone
-    env_tok.setdefault("obtained_at", int(time.time()))
-    env_tok.setdefault("expires_in", 1800)
     try:
-        TOKEN_PATH.write_text(json.dumps(env_tok))
-        try:
-            os.chmod(TOKEN_PATH, 0o600)
-        except Exception:
-            pass
-        print("[schwab] seeded token from SCHWAB_TOKEN_JSON env", file=sys.stderr)
+        disk_tok = json.loads(TOKEN_PATH.read_text())
+    except (FileNotFoundError, ValueError):
+        disk_tok = None
+    except OSError as exc:
+        print(f"[schwab] saved token could not be read, left alone: {exc}", file=sys.stderr)
+        return
+    mark = hashlib.sha256(str(env_tok["refresh_token"]).encode("utf-8")).hexdigest()
+    try:
+        seen = SEED_MARK_PATH.read_text().strip()
+    except (OSError, ValueError):
+        seen = ""
+    keep = False
+    if isinstance(disk_tok, dict) and disk_tok.get("refresh_token"):
+        if seen:
+            keep = seen == mark
+        else:
+            # No record yet of what was used. The later of the two is the
+            # current sign-in: a token in use is re-stamped every 30 minutes.
+            try:
+                keep = (float(env_tok.get("obtained_at") or time.time())
+                        <= float(disk_tok.get("obtained_at") or 0))
+            except (TypeError, ValueError):
+                keep = False
+        keep = keep or disk_tok["refresh_token"] == env_tok["refresh_token"]
+    try:
+        if not keep:
+            env_tok.setdefault("obtained_at", int(time.time()))
+            env_tok.setdefault("expires_in", 1800)
+            _write_private(TOKEN_PATH, json.dumps(env_tok))
+            print("[schwab] seeded token from SCHWAB_TOKEN_JSON env", file=sys.stderr)
+        if seen != mark:
+            _write_private(SEED_MARK_PATH, mark)
     except Exception as exc:  # noqa: BLE001
         print(f"[schwab] env token seed failed: {exc}", file=sys.stderr)
 
@@ -187,6 +221,7 @@ class SchwabClient:
         self._inflight: dict = {}
         self._req_log: list = []  # epoch timestamps for rate accounting
         self._refresh_blocked_until = 0.0  # cooldown after a failed refresh
+        self._forced_at = 0.0  # last refresh made because of a 401
         self._auth_error: str | None = None  # last refresh failure (for status)
         # Whether the broker is actually ANSWERING, which is a separate
         # question from whether it is configured and signed in. See
@@ -259,17 +294,25 @@ class SchwabClient:
             return {"configured": False, "reason": "no_token_file"}
         access_age = int(time.time()) - self.token_data.get("obtained_at", 0)
         access_remaining = max(0, self.token_data.get("expires_in", 1800) - access_age)
-        # Refresh token expires 7 days from issue
-        refresh_age_days = access_age / 86400
-        refresh_remaining_days = max(0, 7 - refresh_age_days)
+        # The refresh token lasts 7 days from the SIGN-IN. obtained_at moves
+        # with every 30-minute access refresh, so counting from it always said
+        # 7 days (v5.51). None: signed in before the time was recorded.
+        try:
+            signed_in = float(self.token_data.get("refresh_obtained_at") or 0)
+        except (TypeError, ValueError):
+            signed_in = 0.0
+        refresh_remaining_days = (max(0.0, 7 - (time.time() - signed_in) / 86400)
+                                  if signed_in > 0 else None)
         with self._serving_lock:
             fails = self._consecutive_failures
             last_ok = self._last_ok_at
         return {
             "configured": True,
             "access_remaining_sec": access_remaining,
-            "refresh_remaining_days": round(refresh_remaining_days, 2),
-            "needs_refresh_soon": refresh_remaining_days < 1,
+            "refresh_remaining_days": (None if refresh_remaining_days is None
+                                       else round(refresh_remaining_days, 2)),
+            "needs_refresh_soon": (refresh_remaining_days is not None
+                                   and refresh_remaining_days < 1),
             "auth_error": self._auth_error,
             "needs_reauth": bool(self._auth_error),
             # Authorized is not the same as answering. `serving` is None
@@ -288,7 +331,7 @@ class SchwabClient:
         # Refresh proactively 60s before expiry
         return (time.time() - obtained) < (ttl - 60)
 
-    def _refresh_access_token(self) -> bool:
+    def _refresh_access_token(self, rejected: str | None = None) -> bool:
         """Use refresh_token to mint a fresh access_token. Returns True on
         success. On failure (e.g. refresh token expired), we log and the
         caller will route through yfinance fallback.
@@ -297,6 +340,11 @@ class SchwabClient:
         already while we were waiting for the lock. If so, return True
         without making a redundant network call (which Schwab can reject
         if the refresh token was rotated, breaking auth).
+
+        `rejected` is the access token Schwab just answered 401 to. That one
+        is replaced however fresh the clock says it is (v5.51), at most once
+        a minute: an endpoint that always says 401 must not turn every call
+        into a refresh.
         """
         with self._lock:
             if not self.token_data or "refresh_token" not in self.token_data:
@@ -304,7 +352,11 @@ class SchwabClient:
             # Re-check validity now that we hold the lock — another thread
             # may have refreshed between our caller's check and our acquire.
             if self._access_token_valid():
-                return True
+                if not rejected or self.token_data.get("access_token") != rejected:
+                    return True
+                if time.time() - self._forced_at < 60:
+                    return False
+                self._forced_at = time.time()
             # After a failure (e.g. expired refresh token) back off so we
             # don't hammer Schwab and flood the log on every single request.
             if time.time() < self._refresh_blocked_until:
@@ -406,7 +458,8 @@ class SchwabClient:
             return False, str(exc)
         if "access_token" not in data or "refresh_token" not in data:
             return False, "Schwab response missing tokens"
-        data["obtained_at"] = int(time.time())
+        # obtained_at moves with every refresh; the 7 days run from this one.
+        data["obtained_at"] = data["refresh_obtained_at"] = int(time.time())
         with self._lock:
             self.token_data = data
             self._refresh_blocked_until = 0.0
@@ -512,7 +565,7 @@ class SchwabClient:
             # local check (clock drift, manual revocation). Try one
             # forced refresh + retry.
             if e.code == 401:
-                if self._refresh_access_token():
+                if self._refresh_access_token(rejected=token):
                     new_token = self.token_data.get("access_token", "") if self.token_data else ""
                     req.headers["Authorization"] = f"Bearer {new_token}"
                     try:

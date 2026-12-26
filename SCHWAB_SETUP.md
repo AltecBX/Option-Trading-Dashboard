@@ -53,9 +53,11 @@ status line.
 ## Token lifecycle
 
 - Access token: 30 min, auto-refreshed by the server every ~25 min
-- Refresh token: 7 days, rolls forward each access-token refresh
-- If refresh token expires (server offline > 7 days), re-run
-  `python3 schwab_auth.py` to mint a new one
+- Refresh token: 7 days from the sign-in. Using it does not extend it.
+- Before it runs out, sign in again: in the app under Manage, or re-run
+  `python3 schwab_auth.py`
+- `SCHWAB_TOKEN_JSON` (Railway): each value is used once. A restart does not
+  put it back over a later sign-in made in the app
 
 ## What's covered
 

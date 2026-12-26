@@ -11,7 +11,7 @@ Run this ONCE on your Mac to mint a refresh token. The flow:
   5. Script exchanges the code for tokens and writes schwab_token.json.
 
 Re-run if:
-  • Refresh token expired (7 days unused)
+  • Refresh token expired (7 days after you signed in, used or not)
   • You changed your Schwab password
   • You revoked app access in the Schwab portal
 
@@ -132,9 +132,10 @@ def main():
         sys.exit(1)
 
     # Persist tokens. We add `obtained_at` (epoch seconds) so the server
-    # can compute when access_token expires (30 min from issue).
+    # can compute when access_token expires (30 min from issue), and
+    # `refresh_obtained_at`, which no refresh moves, for the 7-day sign-in.
     import time
-    data["obtained_at"] = int(time.time())
+    data["obtained_at"] = data["refresh_obtained_at"] = int(time.time())
     TOKEN_PATH.write_text(json.dumps(data, indent=2))
     # tighten file perms — token grants market data access
     try:
