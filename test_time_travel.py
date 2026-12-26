@@ -48,11 +48,10 @@ DEFAULT_DAYS = 400
 # clock never reaches the code under test — the run would spend two minutes
 # of browser time proving nothing. The normal suite runs it against the real
 # clock, and the dates it asserts about come from fixtures, not from today.
-SKIP_MODULES = {"test_schedules", "test_provider_latency", "test_hf_render",
-                # Browser renders: they start a real server and drive Chromium,
-                # so running them a second time under a shifted clock costs
-                # minutes and measures the same layout.
-                "test_frame_render", "test_page_truth", "test_stock_free_tabs"}
+# The other browser suites too: a second run costs minutes and measures the
+# same layout. ci_browser_tests.py runs this set, and fails if one is missing.
+BROWSER_MODULES = {"test_hf_render", "test_frame_render", "test_page_truth", "test_stock_free_tabs"}
+SKIP_MODULES = {"test_schedules", "test_provider_latency"} | BROWSER_MODULES
 
 
 def main() -> int:
