@@ -327,7 +327,8 @@ def session_profile(refresh: bool = False) -> list | None:
             if c is None or c <= 0 or ts is None:
                 continue
             try:
-                t = datetime.fromtimestamp(float(ts) / 1000.0)
+                # Eastern, like the bell below; the server runs on UTC (v5.51).
+                t = datetime.fromtimestamp(float(ts) / 1000.0, _now().tzinfo)
             except Exception:  # noqa: BLE001
                 continue
             mins = (t.hour - SESSION_OPEN.hour) * 60 + (t.minute - SESSION_OPEN.minute)
