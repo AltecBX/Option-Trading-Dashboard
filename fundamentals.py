@@ -310,8 +310,14 @@ def latest_filed(entry: dict, unit: str) -> list[dict]:
     split falls between two filings that share no period at all — the value
     keeps the basis it was filed on, and `basis_breaks` below reports where
     the series stops being comparable across time.
+
+    A proxy statement never counts (v5.51). Its pay table tags the year's net
+    income again, later than the annual report and in its own rounding or
+    units: Arista's says 3511 for 2025 where the 10-K says 3,511,400,000,
+    which made its fourth quarter a loss of 2.6 billion.
     """
-    rows = (entry or {}).get("units", {}).get(unit, [])
+    rows = [r for r in (entry or {}).get("units", {}).get(unit, [])
+            if "14" not in str(r.get("form") or "")]        # DEF 14A, PREC14A, DEF 14C
     factors = _basis_factors(rows) if unit in _SHARE_BASIS_UNITS else {}
     best: dict = {}
     first: dict = {}

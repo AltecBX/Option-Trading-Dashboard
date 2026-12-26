@@ -123,6 +123,19 @@ class TestLatestFiled(unittest.TestCase):
         self.assertEqual(F.latest_filed(e, "USD"), [])
 
 
+class TestProxyStatements(unittest.TestCase):
+    def test_a_proxys_pay_table_never_restates_the_year(self):
+        # v5.51: Arista's proxy of April 2026 (and Schwab's) gives the year's
+        # net income in millions with no scale; being the newest, it won.
+        rows = [fact("2025-01-01", "2025-03-31", 0.8e9), fact("2025-01-01", "2025-06-30", 1.7e9),
+                fact("2025-01-01", "2025-09-30", 2.6e9, filed="2025-11-05"),
+                fact("2025-01-01", "2025-12-31", 3.6e9, form="10-K", filed="2026-02-17"),
+                fact("2025-01-01", "2025-12-31", 3600.0, form="DEF 14A", filed="2026-04-16")]
+        f = facts(us_gaap={"NetIncomeLoss": concept("USD", rows)})
+        self.assertAlmostEqual(3.6e9, F.metric(f, "net_income")["value"])
+        self.assertAlmostEqual(1.0e9, F.quarterly(f, "net_income")[-1]["val"])
+
+
 class TestDiscreteQuarters(unittest.TestCase):
     def test_income_statement_quarters_pass_through(self):
         rows = F.latest_filed(concept("USD", [
