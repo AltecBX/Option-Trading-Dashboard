@@ -47,7 +47,7 @@ class TheIvHistory(unittest.TestCase):
         tk = mock.Mock(earnings_dates=None, options=[])
         tk.history.return_value = pd.DataFrame({"Close": 100 + np.sin(np.arange(45))})
         for p in (mock.patch.object(storage, "_IV_HISTORY_DIR", Path(tmp.name)),
-                  mock.patch.object(storage, "date", D), mock.patch.object(od, "date", D),
+                  mock.patch.object(storage, "_et_now", lambda: now), mock.patch.object(od, "date", D),
                   mock.patch.object(od, "_et_today", lambda: TODAY),
                   mock.patch.object(od.yf, "Ticker", return_value=tk)):
             p.start(); self.addCleanup(p.stop)
@@ -81,7 +81,9 @@ class TheIvHistory(unittest.TestCase):
         self.assertAlmostEqual(100 * 0.85 * (3 / 365) ** 0.5, out["expected_high"] - 100, delta=0.01)
 
     def test_the_rank_ranks_thirty_days_against_thirty_days(self):
-        rows = [{"date": (TODAY - timedelta(days=60 - i)).isoformat(), "iv": 0.20 + i / 100} for i in range(40)]
+        import market_calendar as mc
+        days = [d for d in (TODAY - timedelta(days=n) for n in range(80, 0, -1)) if mc.is_session(d)][:40]
+        rows = [{"date": d.isoformat(), "iv": 0.20 + i / 100} for i, d in enumerate(days)]
         import json
         storage._iv_history_path("X").write_text(json.dumps(rows))
         self.assertLess(self.scan({3: 0.85, 24: 0.33, 45: 0.31})["iv_rank"], 40)
