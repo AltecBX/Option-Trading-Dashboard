@@ -2964,7 +2964,7 @@ function App() {
   const expFront = activeExpDate.toISOString().slice(0, 10);
   const expFrontLabel = activeExpDate.toLocaleDateString("en-US", {month: "short", day: "numeric"});
   // For calendar/diagonal: a back month roughly 30 days after front
-  const _back = new Date(activeExpDate); _back.setDate(_back.getDate() + 28);
+  const _back = new Date(weeklyExpiryAfter(expFront, 4) + "T16:00:00");
   const expBackLabel = _back.toLocaleDateString("en-US", {month: "short", day: "numeric"});
   const stratCtx = {
     sugCall, sugPut, callMid, putMid, callAtSug, putAtSug,
@@ -8286,9 +8286,9 @@ function App() {
           // Build a candidate next expiration ~7 trading days out from the
           // active expiration. We don't have a chain for it, so we estimate
           // premiums via Black-Scholes using current ATM IV as proxy.
-          const nextExpDate = new Date(activeExpDate);
-          nextExpDate.setDate(nextExpDate.getDate() + 7);
-          const nextDte = Math.max(1, Math.round((nextExpDate - Date.now()) / 86400000));
+          const nextExp = weeklyExpiryAfter(expFront, 1);
+          const nextExpDate = new Date(nextExp + "T16:00:00");
+          const nextDte = Math.max(1, daysUntil(nextExp));
           const nextExpLabel = nextExpDate.toLocaleDateString("en-US", {weekday: "short", month: "short", day: "numeric"});
           const T = nextDte / 365.0;
 

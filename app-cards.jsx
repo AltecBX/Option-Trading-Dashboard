@@ -7732,11 +7732,6 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
       .map(l => ({ ...l, positionId: p.id, shares: -l.qty })));
   // "+$12", "−$12"
   const money = (v) => `${v < 0 ? "−" : "+"}$${Math.abs(v).toFixed(0)}`;
-  const addDays = (iso, n) => {
-    const d = new Date(iso + "T12:00:00");
-    d.setDate(d.getDate() + n);
-    return d.toISOString().slice(0, 10);
-  };
 
   // Fetch current quote for each short call + roll candidates.
   useEffect(() => {
@@ -7760,9 +7755,9 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
         // Current short call value
         await quote(sc.expiration, sc.strike);
         // Same strike +1wk, $5 higher +1wk, $10 higher +1wk
-        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) await quote(addDays(sc.expiration, 7), sk);
+        for (const sk of [sc.strike, sc.strike + 5, sc.strike + 10]) await quote(weeklyExpiryAfter(sc.expiration, 1), sk);
         // v1.16: 4-week roll-out at same strike for the P/L modeling card.
-        await quote(addDays(sc.expiration, 28), sc.strike);
+        await quote(weeklyExpiryAfter(sc.expiration, 4), sc.strike);
       }
       if (!cancelled) {
         setQuotes(next);
@@ -7827,16 +7822,11 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
           const currentPL = currentMid != null && entryCredit != null ? (entryCredit - currentMid) * sc.shares : null;
           const intrinsic = live > sc.strike ? Math.max(0, live - sc.strike) : 0;
           const extrinsic = currentMid != null ? Math.max(0, currentMid - intrinsic) : null;
-          const dte = (() => {
-            try {
-              const d = new Date(sc.expiration + "T16:00:00");
-              return Math.max(0, Math.ceil((d - new Date()) / 86400000));
-            } catch { return null; }
-          })();
+          const dte = Math.max(0, daysUntil(sc.expiration));
           const itm = live > sc.strike;
 
           // Roll choices
-          const nextWeek = addDays(sc.expiration, 7);
+          const nextWeek = weeklyExpiryAfter(sc.expiration, 1);
           const nextWeekLabel = (() => {
             try {
               const d = new Date(nextWeek + "T12:00:00");
@@ -7929,7 +7919,7 @@ function RollManagerCard({ ticker, positions, currentPrice, livePrice, apiFetch,
                   shows the dollar P/L outcome at expiration plus
                   any reasoning notes. */}
               {(() => {
-                const fourWeek = addDays(sc.expiration, 28);
+                const fourWeek = weeklyExpiryAfter(sc.expiration, 4);
                 const fourWeekLabel = (() => {
                   try {
                     const d = new Date(fourWeek + "T12:00:00");

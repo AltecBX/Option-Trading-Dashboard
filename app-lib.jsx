@@ -188,6 +188,15 @@ function etNextFridayISO(now) {
   }
 }
 
+// The weekly expiry `weeks` weeks after the week of a YYYY-MM-DD: the Friday,
+// or the Thursday before a holiday Friday (v5.51). Seven days after such a
+// Thursday is a Thursday with no options on it.
+function weeklyExpiryAfter(iso, weeks) {
+  const day = new Date(iso + "T00:00:00Z");
+  const f = new Date(day.getTime() + (5 - day.getUTCDay() + 7 * weeks) * 864e5);
+  return new Date(f.getTime() - (fridayIsHoliday(f) ? 864e5 : 0)).toISOString().slice(0, 10);
+}
+
 // Today, on New York's calendar — the other half of the day count, and the
 // same shape as etNextFridayISO so the two subtract cleanly.
 function etTodayISO(now) {
@@ -1006,4 +1015,4 @@ function fmtUSDate(s) {
   return `${+m[2]}-${+m[3]}-${m[1]}`;
 }
 
-Object.assign(window, { etNextFridayISO, etTodayISO, daysUntil, fridayIsHoliday, useState, useEffect, useMemo, useRef, skipWhenHidden, useStillOn, okJson, ACCENT_PRESETS, fmt$M, fmtPct, fmtVol, fmt$, CardErrorBoundary, TABS, TAB_KEY, TAB_GROUPS, RootErrorBoundary, fmtUSDate, sharedJson, sharedJsonAge, loadChunk, LazyTab, useBoundedList, FINVIZ, TVIEW, UWHALES, SWST, HELPER_LATEST, throttleHit, throttleWaiting, throttleClear, sectorSourceTip, PHONE_Q, PHONE_FRAME_Q, FOCUS_FRAME_Q, useMediaQuery, useIsPhone, useIsPhoneFrame, workspaceEl, workspaceScrollTop, scrollWorkspaceTo, DATA_STATUS, DataStatus, fmtStatusAt, SectionNav, PanelMethod, PanelVerdict });
+Object.assign(window, { etNextFridayISO, etTodayISO, daysUntil, weeklyExpiryAfter, fridayIsHoliday, useState, useEffect, useMemo, useRef, skipWhenHidden, useStillOn, okJson, ACCENT_PRESETS, fmt$M, fmtPct, fmtVol, fmt$, CardErrorBoundary, TABS, TAB_KEY, TAB_GROUPS, RootErrorBoundary, fmtUSDate, sharedJson, sharedJsonAge, loadChunk, LazyTab, useBoundedList, FINVIZ, TVIEW, UWHALES, SWST, HELPER_LATEST, throttleHit, throttleWaiting, throttleClear, sectorSourceTip, PHONE_Q, PHONE_FRAME_Q, FOCUS_FRAME_Q, useMediaQuery, useIsPhone, useIsPhoneFrame, workspaceEl, workspaceScrollTop, scrollWorkspaceTo, DATA_STATUS, DataStatus, fmtStatusAt, SectionNav, PanelMethod, PanelVerdict });

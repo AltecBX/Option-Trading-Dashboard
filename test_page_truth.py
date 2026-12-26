@@ -22,6 +22,7 @@ os.environ.setdefault("JERRY_NO_NET", "1")
 
 import test_frame_render as tfr  # noqa: E402  (modules, so their tests are not collected here)
 import test_pattern_levels as pattern_levels  # noqa: E402
+from market_calendar import expiry_friday, weekly_expiry  # noqa: E402
 
 SETTINGS = "weeklyOptionsTimer.settings.v1"
 POSITIONS = "weeklyOptionsTimer.positions.v1"
@@ -191,13 +192,15 @@ class ThePageTellsTheTruth(unittest.TestCase):
         self.assertFalse(page.errors, page.errors[:2])
 
     # ── 3. saved positions, whichever screen saved them ───────────────────
-    EXP = (date.today() + timedelta(days=20)).isoformat()
+    # A real weekly expiry, two to three weeks out.
+    EXP = weekly_expiry(expiry_friday(date.today() + timedelta(days=14))).isoformat()
 
-    def quotes(self, *rows):
-        """/api/option_quote answers: (days after EXP, strike, mid)."""
+    def quotes(self, *rows, start=EXP):
+        """/api/option_quote answers: (weeks after `start`, strike, mid)."""
         out = {"/api/option_quote": ans({"found": False})}
-        for days, strike, mid in rows:
-            exp = (date.fromisoformat(self.EXP) + timedelta(days=days)).isoformat()
+        for weeks, strike, mid in rows:
+            friday = expiry_friday(date.fromisoformat(start)) + timedelta(weeks=weeks)
+            exp = weekly_expiry(friday).isoformat()
             out[f"/api/option_quote?symbol=AAPL&exp={exp}&strike={strike}&type=call"] = ans(
                 {"found": True, "strike": strike, "exp": exp, "type": "call", "bid": mid, "ask": mid,
                  "mid": mid, "delta": 0.3})
@@ -218,7 +221,7 @@ class ThePageTellsTheTruth(unittest.TestCase):
         junk = [None, "x", {}, {"ticker": "AAPL", "status": "open"}, {**form, "id": "j1", "strike": "abc"},
                 {**built, "id": "j2", "legs": [None]}, {**built, "id": "j3", "legs": None}]
         page = self.open(api={
-            **self.quotes((0, 105, 1.5), (7, 105, 1.9), (28, 105, 3.1), (0, 101, 4.0)),
+            **self.quotes((0, 105, 1.5), (1, 105, 1.9), (4, 105, 3.1), (0, 101, 4.0)),
             "/api/broker/accounts": ans({"configured": True, "accounts": [{"hash": "h", "masked": "1"}]}),
             "/api/broker/positions": ans({"positions": [
                 {"ticker": "AAPL", "type": "call", "strike": 115.0, "expiration": self.EXP, "qty": -2,
@@ -893,6 +896,31 @@ class ThePageTellsTheTruth(unittest.TestCase):
             self.assertIn(legend["EMA 21"], drawn.values())
             self.assertEqual(3, len({legend[k] for k in ("EMA 21", "MA 50", "MA 200")}))
             self.assertEqual(legend["EMA 21"], buttons["EMA21"])
+        self.assertFalse(page.errors, page.errors[:2])
+
+    def test_a_roll_lands_on_a_real_expiry(self):
+        """Seven days after Thursday December 31 is a Thursday with no
+        options: every roll said "quote unavailable"."""
+        exp = "2026-12-31"
+
+        def new_year(d):
+            d.update(expiration=exp, expirations=[exp])
+        held = {"id": "f", "ticker": "AAPL", "type": "call", "qty": -100, "strike": 105, "entryPremium": 2.5,
+                "expiration": exp, "closed": False, "entryDate": "2026-12-01"}
+        page = self.open(now=1798473600000, ls={POSITIONS: [held]}, api={       # Monday December 28, 11:00 in New York
+            "/api/ticker?symbol=AAPL": self.payload(edit=new_year),
+            **self.quotes((0, 105, 1.5), (1, 105, 1.9), (4, 105, 3.1), start=exp)})
+        page.wait(800)
+        asked = {c["url"] for c in page.calls("/api/option_quote")}
+        self.assertTrue(any("exp=2027-01-08" in q for q in asked), asked)
+        self.assertFalse([q for q in asked if "exp=2027-01-07" in q or "exp=2027-01-28" in q])
+        self.shows(page.text(".roll-manager"), "2026-12-31 3d", "Same strike → Jan 8", "+$40 credit", "Jan 29", "+$160")
+        self.shows(page.text(".tab-panel[data-tab=trade]"), "Roll to Fri, Jan 8 (11d)")
+        with self.subTest("the server's calendar"):
+            fridays = [date(2026, 1, 2) + timedelta(weeks=w) for w in range(154)]
+            days = [weekly_expiry(f).isoformat() for f in fridays]
+            self.assertEqual(days[1:], page.p.evaluate("d => d.map(x => weeklyExpiryAfter(x, 1))", days[:-1]))
+            self.assertEqual(days[4:], page.p.evaluate("d => d.map(x => weeklyExpiryAfter(x, 4))", days[:-4]))
         self.assertFalse(page.errors, page.errors[:2])
 
 
