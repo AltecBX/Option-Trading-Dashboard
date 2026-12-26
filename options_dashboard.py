@@ -424,8 +424,17 @@ def _valuation_history(symbol: str) -> list:
     the income statement (diluted EPS, falling back to net income / diluted
     shares) and each fiscal year's average close. This is the honest way to
     get a '5-year average multiple' — no feed carries forward-P/E history.
-    Negative-EPS years are excluded (a P/E is meaningless there)."""
+    Negative-EPS years are excluded (a P/E is meaningless there).
+    No history either unless the earnings are known to be in the currency of
+    the price (v5.51): Taiwan Semiconductor's are in Taiwan dollars, and its
+    US price over them read as a P/E under 1."""
     tk = yf.Ticker(symbol)
+    try:
+        info = tk.info or {}
+    except Exception:
+        info = {}
+    if not info.get("financialCurrency") or info["financialCurrency"] != info.get("currency"):
+        return []
     try:
         inc = tk.income_stmt
     except Exception:
