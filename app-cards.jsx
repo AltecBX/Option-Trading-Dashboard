@@ -13344,7 +13344,10 @@ function ShortcutsSheet({ open, onClose }) {
   if (!open) return null;
   const rows = [
     ["⌘K  or  /", "Open the command palette (tickers, tabs, actions)"],
+    ["A – Z", "Start typing a ticker"],
     ["[  and  ]", "Previous / next tab"],
+    ["{  and  }", "Previous / next expiration"],
+    ["1 – 9", "Select the strategy of that rank"],
     ["F", "Focus — shrink the top frame to one strip of numbers; press again to restore it"],
     ["?", "This shortcuts sheet"],
     ["esc", "Close any dialog"],

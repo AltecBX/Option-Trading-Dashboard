@@ -1838,7 +1838,6 @@ function App() {
   // letter. Modifier keys (cmd/ctrl/alt) are passed through so shortcuts
   // still work, and we ignore the case where focus is already in a form
   // control or contenteditable.
-  const [showHelp, setShowHelp] = useState(false);
   const [showRef, setShowRef] = useState(false);
   useEffect(() => {
     const onKey = (e) => {
@@ -1847,43 +1846,16 @@ function App() {
       const tag = (t.tagName || "").toLowerCase();
       const inField = tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable;
 
-      // Action hot keys — work whether or not we're in a field, since they
-      // never conflict with letter input.
-      if (e.key === "?") {
-        if (inField) return;
-        e.preventDefault();
-        setShowHelp(s => !s);
-        return;
-      }
-      if (e.key === "Escape") {
-        if (showHelp) { e.preventDefault(); setShowHelp(false); return; }
-        // Otherwise fall through (input components handle their own Esc).
-      }
-      if (e.key === "/" && !inField) {
-        e.preventDefault();
-        if (tickerInputRef.current) {
-          tickerInputRef.current.focus();
-          tickerInputRef.current.select();
-        }
-        return;
-      }
-      if (e.key === "[" && !inField) {
-        e.preventDefault();
-        // Previous expiration in the list (closer-dated)
-        const exps = (window.__LIVE && window.__LIVE.expirations) || [];
-        if (!exps.length) return;
-        const cur = expiration || (window.__LIVE && window.__LIVE.expiration);
-        const idx = exps.indexOf(cur);
-        if (idx > 0) setExpiration(exps[idx - 1]);
-        return;
-      }
-      if (e.key === "]" && !inField) {
+      // The palette, the help sheet, the tabs and the focus frame have their
+      // keys further down; this listener answered the same ones, so "]"
+      // changed the expiration as well as the tab (v5.51: Shift with the
+      // bracket, and only that, moves the expiration).
+      if ((e.key === "{" || e.key === "}") && !inField) {
         e.preventDefault();
         const exps = (window.__LIVE && window.__LIVE.expirations) || [];
-        if (!exps.length) return;
-        const cur = expiration || (window.__LIVE && window.__LIVE.expiration);
-        const idx = exps.indexOf(cur);
-        if (idx >= 0 && idx < exps.length - 1) setExpiration(exps[idx + 1]);
+        const i = exps.indexOf(expiration || (window.__LIVE && window.__LIVE.expiration));
+        const next = i < 0 ? null : exps[i + (e.key === "}" ? 1 : -1)];
+        if (next) setExpiration(next);
         return;
       }
       if (/^[1-9]$/.test(e.key) && !inField) {
@@ -1901,6 +1873,7 @@ function App() {
       // Type-to-resume — only fires for plain letter keystrokes outside a field.
       if (e.key.length !== 1) return;
       if (!/^[a-zA-Z]$/.test(e.key)) return;
+      if (/f/i.test(e.key) && window.matchMedia(FOCUS_FRAME_Q).matches) return;   // F is the focus frame there
       if (inField) return;
       e.preventDefault();
       setTickerInput(e.key.toUpperCase());
@@ -1915,7 +1888,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [expiration, showHelp]);
+  }, [expiration]);
 
   // Persist settings whenever any tracked field changes. Expiration is
   // intentionally excluded because it is per-ticker and a stale date for a
@@ -2151,7 +2124,8 @@ function App() {
         e.preventDefault(); setPalOpen(o => !o); setHelpOpen(false); return;
       }
       if (typing) return;
-      if (e.key === "/") { e.preventDefault(); setPalOpen(true); setHelpOpen(false); }
+      if (e.key === "Escape") setHelpOpen(false);
+      else if (e.key === "/") { e.preventDefault(); setPalOpen(true); setHelpOpen(false); }
       else if (e.key === "?") { e.preventDefault(); setHelpOpen(o => !o); setPalOpen(false); }
       else if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey && !e.altKey
                && window.matchMedia(FOCUS_FRAME_Q).matches) {
@@ -3630,7 +3604,7 @@ function App() {
                 <line x1="12" y1="5" x2="12" y2="21" />
               </svg>
             </button>
-            <button className="sb-icon-btn sb-help-btn" onClick={() => setShowHelp(true)}
+            <button className="sb-icon-btn sb-help-btn" onClick={() => setHelpOpen(true)}
                     title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
               {/* Cmd-K icon — command glyph + K */}
               <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none"
@@ -4332,27 +4306,6 @@ function App() {
                 onImportCsv={wlImportCsv}
                 onSwitchTicker={(t) => { setTicker(t); setTickerInput(t); setShowWatchlistManager(false); }}
               />
-            </div>
-          </div>
-        )}
-        {showHelp && (
-          <div className="hk-overlay" onClick={() => setShowHelp(false)}>
-            <div className="hk-card" onClick={e => e.stopPropagation()}>
-              <div className="hk-head">
-                <div className="hk-title">Keyboard shortcuts</div>
-                <button className="hk-close" onClick={() => setShowHelp(false)}>×</button>
-              </div>
-              <div className="hk-grid">
-                <div className="hk-row"><kbd>/</kbd><span>Focus ticker search</span></div>
-                <div className="hk-row"><kbd>a</kbd>–<kbd>z</kbd><span>Start typing to search a new ticker</span></div>
-                <div className="hk-row"><kbd>[</kbd> / <kbd>]</kbd><span>Previous / next expiration</span></div>
-                <div className="hk-row"><kbd>1</kbd>–<kbd>9</kbd><span>Select strategy by rank (top 9)</span></div>
-                <div className="hk-row"><kbd>?</kbd><span>Show / hide this help</span></div>
-                <div className="hk-row"><kbd>Esc</kbd><span>Close help / exit search dropdown</span></div>
-              </div>
-              <div className="hk-foot">
-                Hot keys ignore inputs, so you can type freely in any text field.
-              </div>
             </div>
           </div>
         )}

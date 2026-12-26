@@ -2296,7 +2296,6 @@ function App() {
   // letter. Modifier keys (cmd/ctrl/alt) are passed through so shortcuts
   // still work, and we ignore the case where focus is already in a form
   // control or contenteditable.
-  const [showHelp, setShowHelp] = useState(false);
   const [showRef, setShowRef] = useState(false);
   useEffect(() => {
     const onKey = e => {
@@ -2305,47 +2304,16 @@ function App() {
       const tag = (t.tagName || "").toLowerCase();
       const inField = tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable;
 
-      // Action hot keys — work whether or not we're in a field, since they
-      // never conflict with letter input.
-      if (e.key === "?") {
-        if (inField) return;
-        e.preventDefault();
-        setShowHelp(s => !s);
-        return;
-      }
-      if (e.key === "Escape") {
-        if (showHelp) {
-          e.preventDefault();
-          setShowHelp(false);
-          return;
-        }
-        // Otherwise fall through (input components handle their own Esc).
-      }
-      if (e.key === "/" && !inField) {
-        e.preventDefault();
-        if (tickerInputRef.current) {
-          tickerInputRef.current.focus();
-          tickerInputRef.current.select();
-        }
-        return;
-      }
-      if (e.key === "[" && !inField) {
-        e.preventDefault();
-        // Previous expiration in the list (closer-dated)
-        const exps = window.__LIVE && window.__LIVE.expirations || [];
-        if (!exps.length) return;
-        const cur = expiration || window.__LIVE && window.__LIVE.expiration;
-        const idx = exps.indexOf(cur);
-        if (idx > 0) setExpiration(exps[idx - 1]);
-        return;
-      }
-      if (e.key === "]" && !inField) {
+      // The palette, the help sheet, the tabs and the focus frame have their
+      // keys further down; this listener answered the same ones, so "]"
+      // changed the expiration as well as the tab (v5.51: Shift with the
+      // bracket, and only that, moves the expiration).
+      if ((e.key === "{" || e.key === "}") && !inField) {
         e.preventDefault();
         const exps = window.__LIVE && window.__LIVE.expirations || [];
-        if (!exps.length) return;
-        const cur = expiration || window.__LIVE && window.__LIVE.expiration;
-        const idx = exps.indexOf(cur);
-        if (idx >= 0 && idx < exps.length - 1) setExpiration(exps[idx + 1]);
+        const i = exps.indexOf(expiration || window.__LIVE && window.__LIVE.expiration);
+        const next = i < 0 ? null : exps[i + (e.key === "}" ? 1 : -1)];
+        if (next) setExpiration(next);
         return;
       }
       if (/^[1-9]$/.test(e.key) && !inField) {
@@ -2363,6 +2331,7 @@ function App() {
       // Type-to-resume — only fires for plain letter keystrokes outside a field.
       if (e.key.length !== 1) return;
       if (!/^[a-zA-Z]$/.test(e.key)) return;
+      if (/f/i.test(e.key) && window.matchMedia(FOCUS_FRAME_Q).matches) return; // F is the focus frame there
       if (inField) return;
       e.preventDefault();
       setTickerInput(e.key.toUpperCase());
@@ -2377,7 +2346,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [expiration, showHelp]);
+  }, [expiration]);
 
   // Persist settings whenever any tracked field changes. Expiration is
   // intentionally excluded because it is per-ticker and a stale date for a
@@ -2654,7 +2623,7 @@ function App() {
         return;
       }
       if (typing) return;
-      if (e.key === "/") {
+      if (e.key === "Escape") setHelpOpen(false);else if (e.key === "/") {
         e.preventDefault();
         setPalOpen(true);
         setHelpOpen(false);
@@ -4541,7 +4510,7 @@ function App() {
     y2: "21"
   }))), /*#__PURE__*/React.createElement("button", {
     className: "sb-icon-btn sb-help-btn",
-    onClick: () => setShowHelp(true),
+    onClick: () => setHelpOpen(true),
     title: "Keyboard shortcuts (?)",
     "aria-label": "Keyboard shortcuts"
   }, /*#__PURE__*/React.createElement("svg", {
@@ -5402,36 +5371,7 @@ function App() {
       setTickerInput(t);
       setShowWatchlistManager(false);
     }
-  }))), showHelp && /*#__PURE__*/React.createElement("div", {
-    className: "hk-overlay",
-    onClick: () => setShowHelp(false)
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "hk-card",
-    onClick: e => e.stopPropagation()
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "hk-head"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "hk-title"
-  }, "Keyboard shortcuts"), /*#__PURE__*/React.createElement("button", {
-    className: "hk-close",
-    onClick: () => setShowHelp(false)
-  }, "\xD7")), /*#__PURE__*/React.createElement("div", {
-    className: "hk-grid"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "hk-row"
-  }, /*#__PURE__*/React.createElement("kbd", null, "/"), /*#__PURE__*/React.createElement("span", null, "Focus ticker search")), /*#__PURE__*/React.createElement("div", {
-    className: "hk-row"
-  }, /*#__PURE__*/React.createElement("kbd", null, "a"), "\u2013", /*#__PURE__*/React.createElement("kbd", null, "z"), /*#__PURE__*/React.createElement("span", null, "Start typing to search a new ticker")), /*#__PURE__*/React.createElement("div", {
-    className: "hk-row"
-  }, /*#__PURE__*/React.createElement("kbd", null, "["), " / ", /*#__PURE__*/React.createElement("kbd", null, "]"), /*#__PURE__*/React.createElement("span", null, "Previous / next expiration")), /*#__PURE__*/React.createElement("div", {
-    className: "hk-row"
-  }, /*#__PURE__*/React.createElement("kbd", null, "1"), "\u2013", /*#__PURE__*/React.createElement("kbd", null, "9"), /*#__PURE__*/React.createElement("span", null, "Select strategy by rank (top 9)")), /*#__PURE__*/React.createElement("div", {
-    className: "hk-row"
-  }, /*#__PURE__*/React.createElement("kbd", null, "?"), /*#__PURE__*/React.createElement("span", null, "Show / hide this help")), /*#__PURE__*/React.createElement("div", {
-    className: "hk-row"
-  }, /*#__PURE__*/React.createElement("kbd", null, "Esc"), /*#__PURE__*/React.createElement("span", null, "Close help / exit search dropdown"))), /*#__PURE__*/React.createElement("div", {
-    className: "hk-foot"
-  }, "Hot keys ignore inputs, so you can type freely in any text field."))), !dataPending && (() => /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }))), !dataPending && (() => /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: `load-bar ${loading ? "loading" : ""}`
   }, /*#__PURE__*/React.createElement("div", {
     className: "load-bar-fill"

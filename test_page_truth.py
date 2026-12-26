@@ -782,6 +782,57 @@ class ThePageTellsTheTruth(unittest.TestCase):
         self.shows(page.text(".tm-port"), "risk budget 2%", "1 position not counted")
         self.assertFalse(page.errors, page.errors[:2])
 
+    # ── 9. one key, one thing ─────────────────────────────────────────────
+    def test_a_key_does_one_thing(self):
+        """Two listeners answered the same keys: "]" went to the next tab and
+        moved the option expiration, "f" typed an F into the ticker box, and
+        "?" opened two help sheets, one on top of the other."""
+        def two(d):
+            d["expirations"].append((date.fromisoformat(d["expiration"]) + timedelta(days=7)).isoformat())
+
+        answer = self.payload(edit=two)
+        dates = answer["body"]["expirations"]
+        page = self.open(api={"/api/ticker?symbol=AAPL": answer})
+        page.p.evaluate("document.activeElement && document.activeElement.blur()")
+
+        def state():
+            return page.p.evaluate("""() => [localStorage.getItem('jerry_active_tab_v1'),
+                [...document.querySelectorAll('.sidebar select')].map(s => s.value).find(v => v.startsWith('20')),
+                document.querySelector('.sidebar input').value]""")
+
+        def key(k):
+            page.p.keyboard.press(k)
+            page.wait(300)
+            return state()
+
+        tab, first, _ = state()
+        self.assertEqual(dates[0], first)
+        with self.subTest("]"):
+            after = key("]")
+            self.assertNotEqual(tab, after[0])
+            self.assertEqual(first, after[1])
+            self.assertEqual([tab, first, "AAPL"], key("["))
+        with self.subTest("Shift+]"):
+            self.assertEqual([tab, dates[1], "AAPL"], key("}"))
+            self.assertEqual([tab, first, "AAPL"], key("{"))
+        with self.subTest("f"):
+            self.assertEqual("AAPL", key("f")[2])
+            key("f")
+        with self.subTest("?"):
+            key("?")
+            self.assertEqual(1, page.p.locator(".cp-help").count())
+            self.assertEqual(0, page.p.locator(".hk-overlay").count())
+            self.shows(page.text(".cp-help"), "Previous / next expiration", "Start typing a ticker")
+            key("Escape")
+            self.assertEqual(0, page.p.locator(".cp-help").count())
+        with self.subTest("/"):
+            key("/")
+            self.assertTrue(page.p.evaluate("!!document.activeElement.closest('.cp-modal')"))
+            key("Escape")
+        with self.subTest("a letter"):
+            self.assertEqual("N", key("n")[2])
+        self.assertFalse(page.errors, page.errors[:2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
