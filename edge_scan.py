@@ -501,7 +501,7 @@ def _stage1_candidates(cfg: dict, today: str | None = None) -> list:
             continue
         if avol and avol < float(sn.get("min_avg_volume", 1e6)):
             continue
-        tkr = r.get("ticker")
+        tkr = r.get("symbol")       # the board's key; "ticker" skipped every row (v5.51)
         if not tkr:
             continue
         rank = float(r.get("rvol_rank") or 0)

@@ -22,7 +22,7 @@ import setup_board as SB
 
 def board_row(sym, rvol_rank=50, last=100.0, mcap=5e10, avol=5e6,
               days_to_earnings=None):
-    return {"ticker": sym, "rvol_rank": rvol_rank, "rvol": 24.0, "last": last,
+    return {"symbol": sym, "rvol_rank": rvol_rank, "rvol": 24.0, "last": last,
             "market_cap": mcap, "avg_volume": avol,
             "days_to_earnings": days_to_earnings}
 

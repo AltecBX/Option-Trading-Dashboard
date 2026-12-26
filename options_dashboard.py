@@ -5902,7 +5902,7 @@ def _edge_next_earnings(symbol: str) -> dict:
     try:
         if _WLTABLE_AVAILABLE and _wltable is not None:
             for r in ((_wltable.get_board() or {}).get("rows") or []):
-                if (r.get("ticker") or "").upper() == symbol.upper():
+                if (r.get("symbol") or "").upper() == symbol.upper():
                     if r.get("next_earnings"):
                         return {"next": r["next_earnings"]}
                     break
@@ -6595,7 +6595,7 @@ def _gap_sector_etf(symbol: str) -> str | None:
     try:
         if _WLTABLE_AVAILABLE and _wltable is not None:
             for r in (_wltable.get_board() or {}).get("rows", []):
-                if (r.get("ticker") or "").upper() == symbol.upper():
+                if (r.get("symbol") or "").upper() == symbol.upper():
                     sec = r.get("sector")
                     if sec and _recovery is not None:
                         return _recovery._SECTOR_ETF.get(sec)

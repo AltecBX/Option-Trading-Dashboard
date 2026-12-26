@@ -611,7 +611,7 @@ def _stage1(cfg: dict) -> tuple[list, dict]:
     board_rows = {}
     if _BOARD_FN:
         try:
-            board_rows = {(r.get("ticker") or "").upper(): r
+            board_rows = {(r.get("symbol") or "").upper(): r
                           for r in ((_BOARD_FN() or {}).get("rows") or [])}
         except Exception:
             board_rows = {}
