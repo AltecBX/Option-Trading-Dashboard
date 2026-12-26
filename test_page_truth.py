@@ -898,6 +898,37 @@ class ThePageTellsTheTruth(unittest.TestCase):
             self.assertEqual(legend["EMA 21"], buttons["EMA21"])
         self.assertFalse(page.errors, page.errors[:2])
 
+    # ── the server's own words when something failed ──────────────────────
+    def test_a_broker_that_did_not_answer_is_said(self):
+        """The card said "Initializing…" for good when the account list
+        failed, with nothing to press."""
+        down = "Schwab did not answer when asked for your account list."
+        accounts = {"configured": True, "accounts": [{"hash": "h1", "masked": "****1"}, {"hash": "h2", "masked": "****2"}]}
+        held = {"ticker": "NVDA", "type": "call", "strike": 200.0, "expiration": self.EXP, "qty": -1, "contracts": 1,
+                "schwab_id": "n"}
+        page = self.open(tab="manage", api={
+            "/api/broker/accounts": ans({"error": down}, 502),
+            "/api/broker/positions?account_hash=h1": ans({"configured": True, "positions": [held]}),
+            "/api/broker/positions?account_hash=h2": ans({"error": "Schwab did not answer for this account."}, 502)})
+        page.click('.broker-import-card >> text="Details"')
+        card = page.text(".broker-import-card")
+        self.shows(card, down, "Refresh")
+        self.hides(card, "Initializing", "Loading accounts")
+        page.api("/api/broker/accounts", ans(accounts))
+        page.click('.broker-import-card button:text("Refresh")', wait=500)
+        page.p.select_option(".bi-account-select", "h1")
+        page.wait(400)
+        with self.subTest("a position without an entry price"):
+            self.shows(page.text(".broker-import-card"), "NVDA")
+            self.hides(page.text(".broker-import-card"), "$0.00", "NaN")
+        page.p.select_option(".bi-account-select", "h2")
+        page.wait(400)
+        with self.subTest("the other account's positions"):
+            card = page.text(".broker-import-card")
+            self.shows(card, "Schwab did not answer for this account.")
+            self.hides(card, "NVDA")
+        self.assertFalse(page.errors, page.errors[:2])
+
     def test_a_roll_lands_on_a_real_expiry(self):
         """Seven days after Thursday December 31 is a Thursday with no
         options: every roll said "quote unavailable"."""
@@ -921,6 +952,66 @@ class ThePageTellsTheTruth(unittest.TestCase):
             days = [weekly_expiry(f).isoformat() for f in fridays]
             self.assertEqual(days[1:], page.p.evaluate("d => d.map(x => weeklyExpiryAfter(x, 1))", days[:-1]))
             self.assertEqual(days[4:], page.p.evaluate("d => d.map(x => weeklyExpiryAfter(x, 4))", days[:-4]))
+        self.assertFalse(page.errors, page.errors[:2])
+
+    UW = {"/api/uw/health": ans({"configured": True, "connected": True})}
+
+    def test_flow_that_failed_is_not_a_quiet_tape(self):
+        """A failed trades call read "No trades returned", and a failed score
+        took the card away."""
+        down = "Unusual Whales did not answer, so today's options flow is unavailable."
+        score = {"symbol": "AAPL", "overall": 61, "bullish": 60, "bearish": 20, "quality": 50, "cc_risk": 40,
+                 "verdict": "Flow neutral", "verdict_class": "verdict-wait", "reason": "r", "data_available": True,
+                 "session": "2026-12-24", "stats": {"alert_count": 3, "total_call_premium": 1e6, "total_put_premium": 1e5,
+                                                    "call_above_strike_premium": 1e5, "call_sweeps": 1, "put_sweeps": 0}}
+        trade = {"ts": None, "side": "call", "strike": 110.0, "expiry": self.EXP, "size": None, "premium": 5e4, "iv": None,
+                 "side_label": "n/a", "sentiment": "n/a", "is_sweep": False, "ask_side_pct": None}
+        page = self.open(tab="flow", api={**self.UW,        # Saturday December 26
+                                          "/api/uw/flow_score": ans({"error": down}, 502),
+                                          "/api/uw/flow_trades": ans({"symbol": "AAPL", "error": down}, 502)},
+                         now=1798300800000)
+        page.wait(500)
+        self.shows(page.text(".flow-score-card"), "The flow of AAPL did not load", down)
+        page.api("/api/uw/flow_score", ans(score))
+        page.symbol("NVDA")
+        page.wait(400)
+        self.shows(page.text(".flow-score-card"), "3 alerts on 12-24-2026")
+        page.press(".flow-trades-toggle", wait=400)
+        card = page.text(".flow-score-card")
+        self.shows(card, "The trades did not load", down)
+        self.hides(card, "No trades returned", "No unusual trades")
+        page.api("/api/uw/flow_trades", ans({"symbol": "NVDA", "data": [trade]}))
+        page.wait(4100)     # past the page's own four-second cache
+        page.press(".flow-trades-list button", "Try again", wait=400)
+        self.shows(page.text(".flow-trade-row"), "CALL $110.00", "n/a")
+        self.hides(page.text(".flow-trades-list"), "did not load")
+        self.assertFalse(page.errors, page.errors[:2])
+
+    def test_the_market_scan_keeps_a_row_whose_flow_is_unavailable(self):
+        """Such rows went missing without a word, and so did failed ones."""
+        def cand(sym):
+            return {"symbol": sym, "total_premium": 2e6, "alert_count": 4}
+
+        def scored(verdict, **kw):
+            fs = {"overall": 72, "bullish": 80, "bearish": 10, "verdict": verdict, "data_available": True, **kw}
+            return ans({"flow_score": fs, "last_price": 50.0, "change_pct": 1.0, "total_premium_today": 4e6})
+        page = self.open(tab="scanners", api={**self.UW,
+            "/api/uw/market_scan_candidates": ans({"candidates": [cand(s) for s in ("GOOD", "DOWN", "FAIL", "NOIS")]}),
+            "/api/uw/market_scan_score?symbol=GOOD": scored("Sell now"),
+            "/api/uw/market_scan_score?symbol=DOWN": scored("Flow unavailable", overall=None, bullish=0, bearish=0,
+                                                            data_available=False, reason="Unusual Whales did not answer."),
+            "/api/uw/market_scan_score?symbol=FAIL": ans({"error": "it broke"}, 500),
+            "/api/uw/market_scan_score?symbol=NOIS": scored("Noisy flow")})
+        page.press("button", "Scan market", wait=900)
+        rows = {r.split()[0]: " ".join(r.split()) for r in page.p.locator(".market-scan-row").all_inner_texts()}
+        self.assertEqual({"GOOD", "DOWN", "FAIL"}, set(rows))
+        self.shows(rows["GOOD"], "GOOD 72 BULL Sell now")
+        self.shows(rows["DOWN"], "DOWN N/A N/A Flow unavailable", "$50.00")
+        self.shows(rows["FAIL"], "FAIL N/A N/A Flow unavailable")
+        self.assertEqual(2, page.p.locator('.market-scan-row [title="it broke"], '
+                                           '.market-scan-row .richness-verdict[title="Unusual Whales did not answer."]')
+                         .evaluate_all("es => new Set(es.map(e => e.title)).size"))
+        self.shows(page.text(".market-scan-table"), "1 ticker hidden as noisy flow")
         self.assertFalse(page.errors, page.errors[:2])
 
 

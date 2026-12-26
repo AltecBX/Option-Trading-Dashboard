@@ -1090,8 +1090,7 @@ function App() {
       // Stage 1 — candidates
       const exclude = filteredWatchlistSymbols.join(",");
       const candR = await apiFetch(`/api/uw/market_scan_candidates?limit=50&exclude=${encodeURIComponent(exclude)}`);
-      if (!candR.ok) throw new Error(`Candidates fetch failed: HTTP ${candR.status}`);
-      const candJ = await candR.json();
+      const candJ = await okJson(candR);
       const cands = candJ.candidates || [];
       if (!cands.length) {
         setMarketScanError("No market-wide flow alerts returned. Markets may be closed or quiet.");
@@ -1105,15 +1104,9 @@ function App() {
       for (let i = 0; i < cands.length; i++) {
         const c = cands[i];
         try {
-          const r = await apiFetch(`/api/uw/market_scan_score?symbol=${encodeURIComponent(c.symbol)}`);
-          if (r.ok) {
-            const j = await r.json();
-            rows.push({...c, ...j});
-          } else {
-            rows.push({...c, error: `HTTP ${r.status}`});
-          }
+          rows.push({...c, ...await okJson(await apiFetch(`/api/uw/market_scan_score?symbol=${encodeURIComponent(c.symbol)}`))});
         } catch (e) {
-          rows.push({...c, error: String(e)});
+          rows.push({...c, error: e.message});
         }
         setMarketScanProgress({done: i + 1, total: cands.length});
         setMarketScanRows([...rows]);
@@ -6323,24 +6316,18 @@ function App() {
             </div>
           )}
           {marketScanRows.length > 0 && (() => {
-            // Filter out: errors, missing flow data, and "Noisy flow" verdicts
-            // (low-conviction flow that doesn't deserve attention).
-            const usable = marketScanRows.filter(r =>
-              !r.error
-              && r.flow_score?.data_available
-              && !/noisy/i.test(r.flow_score?.verdict || "")
-            );
-            const hiddenCount = marketScanRows.filter(r =>
-              !r.error
-              && r.flow_score?.data_available
-              && /noisy/i.test(r.flow_score?.verdict || "")
-            ).length;
+            // Hide "Noisy flow" verdicts (low-conviction flow that doesn't
+            // deserve attention) and say how many. A ticker whose flow could
+            // not be read stays, its flow N/A (v5.51: it just went missing).
+            const flowOf = (r) => (!r.error && r.flow_score?.data_available ? r.flow_score : null);
+            const usable = marketScanRows.filter(r => !/noisy/i.test(flowOf(r)?.verdict || ""));
+            const hiddenCount = marketScanRows.length - usable.length;
             // Derive direction from sub-scores: bullish if bullish dominates,
             // bearish if bearish dominates, neutral otherwise. Threshold of
             // 10 points avoids flipping on weak signals.
             const dirOf = (r) => {
-              const fs = r.flow_score;
-              if (!fs) return "neutral";
+              const fs = flowOf(r);
+              if (!fs) return null;
               const b = fs.bullish ?? 0;
               const x = fs.bearish ?? 0;
               if (b - x >= 10) return "bullish";
@@ -6363,7 +6350,7 @@ function App() {
               };
               switch (marketScanSort.key) {
                 case "symbol": av = a.symbol; bv = b.symbol; break;
-                case "flow_score": av = a.flow_score?.overall; bv = b.flow_score?.overall; break;
+                case "flow_score": av = flowOf(a)?.overall; bv = flowOf(b)?.overall; break;
                 case "direction":
                   // Order: bearish < neutral < bullish
                   const ord = {bearish: 0, neutral: 1, bullish: 2};
@@ -6444,7 +6431,9 @@ function App() {
                   <SortHeader label="Earnings" k="days_to_earnings" tip="Days to next earnings. Red = within 7 days. Yellow = within 14 days." />
                 </div>
                 {sortable.map(r => {
-                  const overall = r.flow_score?.overall ?? null;
+                  const flow = flowOf(r);
+                  const noFlow = flow ? "" : r.error || r.flow_score?.reason || "The flow of this ticker could not be read.";
+                  const overall = flow?.overall ?? null;
                   const cls = overall == null ? "fair"
                     : overall >= 70 ? "rich"
                     : overall >= 60 ? "moderate"
@@ -6458,7 +6447,7 @@ function App() {
                   const dirCls = direction === "bullish" ? "dir-bull"
                     : direction === "bearish" ? "dir-bear" : "dir-neutral";
                   const dirLabel = direction === "bullish" ? "BULL"
-                    : direction === "bearish" ? "BEAR" : "—";
+                    : direction === "bearish" ? "BEAR" : flow ? "—" : "N/A";
                   const netPrem = r.net_premium_today;
                   const netCls = netPrem == null ? ""
                     : netPrem > 0 ? "up" : netPrem < 0 ? "down" : "";
@@ -6468,9 +6457,9 @@ function App() {
                   const volTip = (r.call_volume_today != null || r.put_volume_today != null)
                     ? `Calls: ${fmtVol(r.call_volume_today)} · Puts: ${fmtVol(r.put_volume_today)}${r.put_call_ratio != null ? ` · P/C: ${r.put_call_ratio.toFixed(2)}` : ""}`
                     : "Total options volume today";
-                  const scoreTip = r.iv_rank != null
+                  const scoreTip = noFlow || (r.iv_rank != null
                     ? `Score ${overall ?? "—"} · IV rank ${Number(r.iv_rank).toFixed(0)}%`
-                    : `Score ${overall ?? "—"}`;
+                    : `Score ${overall ?? "—"}`);
                   const netTip = (r.call_premium_today != null && r.put_premium_today != null)
                     ? `Calls: ${fmt$M(r.call_premium_today)} · Puts: ${fmt$M(r.put_premium_today)} · Net: ${fmt$M(netPrem)}`
                     : "Net premium = call − put";
@@ -6515,14 +6504,14 @@ function App() {
                          onClick={() => { setTicker(r.symbol); setTickerInput(r.symbol); }}>
                       <span className="ticker-cell">{r.symbol}</span>
                       <span className={`richness-score ${cls}`} title={scoreTip}>
-                        {overall != null ? overall : "—"}
+                        {overall != null ? overall : "N/A"}
                       </span>
                       <span className={`scan-dir-pill ${dirCls}`}
-                            title={`Bullish ${r.flow_score?.bullish ?? 0} · Bearish ${r.flow_score?.bearish ?? 0}`}>
+                            title={noFlow || `Bullish ${flow.bullish ?? 0} · Bearish ${flow.bearish ?? 0}`}>
                         {dirLabel}
                       </span>
-                      <span className={`richness-verdict ${r.flow_score?.verdict_class || ""}`}>
-                        {r.flow_score?.verdict || "—"}
+                      <span className={`richness-verdict ${flow?.verdict_class || ""}`} title={noFlow || undefined}>
+                        {flow ? flow.verdict || "—" : (!r.error && r.flow_score?.verdict) || "Flow unavailable"}
                       </span>
                       <span className="num-strong" title={totalTip}>{fmt$M(r.total_premium_today)}</span>
                       <span title={unusTip}>{fmt$M(r.total_premium)}</span>

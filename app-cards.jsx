@@ -6457,9 +6457,7 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
     setLoadingAccounts(true);
     setError(null);
     try {
-      const r = await apiFetch("/api/broker/accounts");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      const j = await okJson(await apiFetch("/api/broker/accounts"));
       setAccountsState(j);
       // Auto-select the first account when only one exists.
       if (j.accounts && j.accounts.length === 1) {
@@ -6472,20 +6470,21 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
     }
   };
 
+  const still = useStillOn(selectedHash);
   const fetchPositions = async (hash) => {
     if (!apiFetch || !hash) return;
     setLoadingPositions(true);
     setError(null);
     try {
-      const r = await apiFetch(`/api/broker/positions?account_hash=${encodeURIComponent(hash)}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
+      const j = await okJson(await apiFetch(`/api/broker/positions?account_hash=${encodeURIComponent(hash)}`));
+      if (!still()) return;
+      if (j.configured === false) throw new Error(j.reason || "Schwab is not signed in");
       setBrokerPositions(Array.isArray(j.positions) ? j.positions : []);
       setLastFetched(new Date());
     } catch (e) {
-      setError(String(e.message || e));
+      if (still()) setError(String(e.message || e));
     } finally {
-      setLoadingPositions(false);
+      if (still()) setLoadingPositions(false);
     }
   };
 
@@ -6495,6 +6494,7 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
   }, []);
 
   useEffect(() => {
+    setBrokerPositions([]); setLastFetched(null);   // the last account's, if any
     if (selectedHash) fetchPositions(selectedHash);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedHash]);
@@ -6581,9 +6581,16 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
       </div>
       {!collapsed && (
         <div className="bi-body">
-          {accountsState === null && (
-            <div className="muted" style={{fontSize: 12, padding: "8px 0"}}>
-              {loadingAccounts ? "Loading accounts…" : "Initializing…"}
+          {accountsState === null && !error && (
+            <div className="muted" style={{fontSize: 12, padding: "8px 0"}}>Loading accounts…</div>
+          )}
+          {accountsState === null && error && (
+            <div className="bi-help">
+              <div className="bi-error" role="alert">{error}</div>
+              <button className="bi-refresh-btn" style={{marginTop: 8}} disabled={loadingAccounts}
+                      onClick={fetchAccounts} title="Ask Schwab for the account list again.">
+                Refresh
+              </button>
             </div>
           )}
           {accountsState && !configured && (
@@ -6672,7 +6679,7 @@ function BrokerImportCard({ apiFetch, positions, setPositions }) {
                         <span>{bp.strike != null ? "$" + bp.strike.toFixed(2) : "—"}</span>
                         <span>{bp.expiration || "—"}</span>
                         <span className={bp.qty < 0 ? "down" : "up"}>{bp.qty}</span>
-                        <span>${(bp.entryPrice || 0).toFixed(2)}</span>
+                        <span>{bp.entryPrice != null ? "$" + bp.entryPrice.toFixed(2) : "—"}</span>
                         <span>
                           {tracked ? (
                             <span className="bi-status-tracked">tracked</span>
@@ -8029,7 +8036,20 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
   const [showFlow, setShowFlow] = useState(false);
   const [flowTrades, setFlowTrades] = useState(null);
   const [flowTradesLoading, setFlowTradesLoading] = useState(false);
+  const [flowTradesError, setFlowTradesError] = useState(null);
   const still = useStillOn(ticker);
+  const loadFlowTrades = async () => {
+    setFlowTradesLoading(true);
+    setFlowTradesError(null);
+    try {
+      const j = await okJson(await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`));
+      if (still()) setFlowTrades(j.data || []);
+    } catch (e) {
+      if (still()) setFlowTradesError(e.message);   // not an empty list (v5.51)
+    } finally {
+      if (still()) setFlowTradesLoading(false);
+    }
+  };
 
   // Market-hours check — same logic the rest of the app uses informally.
   // 9:30am-4:00pm ET, Mon-Fri.
@@ -8060,9 +8080,7 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
         setLoading(true);
         const url = `/api/uw/flow_score?symbol=${encodeURIComponent(ticker)}`
                   + (scorePriceRef.current ? `&price=${scorePriceRef.current}` : "");
-        const r = await apiFetch(url);
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const j = await r.json();
+        const j = await okJson(await apiFetch(url));
         if (cancelled) return;
         if (j.error) {
           setError(j.error);
@@ -8071,7 +8089,7 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
           setError(null);
         }
       } catch (e) {
-        if (!cancelled) setError(String(e));
+        if (!cancelled) setError(e.message);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -8090,6 +8108,7 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
     setScore(null);
     setFlowTrades(null);
     setFlowTradesLoading(false);
+    setFlowTradesError(null);
     setShowFlow(false);
     setError(null);
   }, [ticker]);
@@ -8124,7 +8143,22 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
       </div>
     );
   }
+  if (!score && error) {
+    return (
+      <div className="card flow-score-card">
+        <div className="card-head">
+          <div>
+            <div className="kicker">Unusual Whales · real-time options flow</div>
+            <div className="card-title">Flow Score · {ticker}</div>
+          </div>
+        </div>
+        <CardNote kind="error">The flow of {ticker} did not load: {error}</CardNote>
+      </div>
+    );
+  }
   if (!score) return null;
+  // Before the open, "today's" flow is the last session's: name the day.
+  const flowDay = score.session && score.session !== etTodayISO() ? `on ${fmtUSDate(score.session)}` : "today";
   if (!score.data_available) {
     return (
       <div className="card flow-score-card">
@@ -8169,10 +8203,11 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
           <div className="kicker">Unusual Whales · real-time options flow</div>
           <div className="card-title">Flow Score · {ticker}</div>
         </div>
-        <div className="kicker" title={`${score.stats.alert_count} unusual flow alerts in today's session`}>
-          {score.stats.alert_count} alerts today
+        <div className="kicker" title={`${score.stats.alert_count} unusual flow alerts in the session shown`}>
+          {score.stats.alert_count} alerts {flowDay}
         </div>
       </div>
+      {error && <CardNote kind="error">The last refresh failed, so this is an earlier read: {error}</CardNote>}
 
       {/* Verdict block — overrides the standard CC verdict when flow signal is strong */}
       <div className={`flow-verdict ${score.verdict_class}`}>
@@ -8190,11 +8225,11 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
           <div className="flow-overall-cap">OVERALL</div>
         </div>
         <div className="flow-overall-stats">
-          <div className="flow-stat-row" title="Total call premium traded today across all unusual flow alerts">
+          <div className="flow-stat-row" title={`Total call premium traded ${flowDay} across all unusual flow alerts`}>
             <span className="flow-stat-lbl">Call premium</span>
             <span className="flow-stat-val up">{fmt$M(score.stats.total_call_premium)}</span>
           </div>
-          <div className="flow-stat-row" title="Total put premium traded today across all unusual flow alerts">
+          <div className="flow-stat-row" title={`Total put premium traded ${flowDay} across all unusual flow alerts`}>
             <span className="flow-stat-lbl">Put premium</span>
             <span className="flow-stat-val down">{fmt$M(score.stats.total_put_premium)}</span>
           </div>
@@ -8229,24 +8264,11 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
       {/* Trade-by-trade flow feed — collapsible to keep card compact. */}
       <div className="flow-trades-section">
         <button className="flow-trades-toggle"
-                onClick={async () => {
-                  const next = !showFlow;
-                  setShowFlow(next);
-                  if (next && !flowTrades) {
-                    try {
-                      setFlowTradesLoading(true);
-                      const r = await apiFetch(`/api/uw/flow_trades?symbol=${encodeURIComponent(ticker)}&limit=50`);
-                      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-                      const j = await r.json();
-                      if (still()) setFlowTrades(j.data || []);
-                    } catch (_) {
-                      if (still()) setFlowTrades([]);
-                    } finally {
-                      if (still()) setFlowTradesLoading(false);
-                    }
-                  }
+                onClick={() => {
+                  if (!showFlow && !flowTrades) loadFlowTrades();
+                  setShowFlow(!showFlow);
                 }}
-                title="Show or hide the trade-by-trade flow list. Each row is one unusual options trade detected by Unusual Whales today.">
+                title="Show or hide the trade-by-trade flow list. Each row is one unusual options trade detected by Unusual Whales in the session shown.">
           {showFlow ? "▾" : "▸"} {showFlow ? "Hide" : "Show"} flow trades ({score.stats.alert_count})
         </button>
         {showFlow && (
@@ -8255,11 +8277,14 @@ function FlowScoreCard({ ticker, currentPrice, apiFetch, uwHealth }) {
               <div className="muted" style={{padding: "10px 0"}}>Loading trades.</div>
             )}
             {flowTrades && flowTrades.length === 0 && !flowTradesLoading && (
-              <div className="muted" style={{padding: "10px 0"}}>No trades returned.</div>
+              <div className="muted" style={{padding: "10px 0"}}>No unusual trades {flowDay}.</div>
+            )}
+            {flowTradesError && !flowTradesLoading && (
+              <CardNote kind="error" onRetry={loadFlowTrades}>The trades did not load: {flowTradesError}</CardNote>
             )}
             {flowTrades && flowTrades.length > 0 && (
               <>
-                <div className="flow-trades-head" title="Each row is one unusual options trade today. Sort is most-recent-first (UW default).">
+                <div className="flow-trades-head" title={`Each row is one unusual options trade ${flowDay}. Sort is most-recent-first (UW default).`}>
                   <span title="Time of execution">Time</span>
                   <span title="Call or put">Side</span>
                   <span title="Strike price">Strike</span>
