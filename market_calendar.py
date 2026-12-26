@@ -31,7 +31,7 @@ __all__ = [
     "easter", "holidays", "is_holiday", "is_early_close", "is_session",
     "close_time", "session_span", "session_seconds", "is_open",
     "next_session", "previous_session", "describe",
-    "weekly_expiry", "is_weekly_expiry", "expiry_friday",
+    "weekly_expiry", "is_weekly_expiry", "expiry_friday", "week_finished",
 ]
 
 SESSION_OPEN = dtime(9, 30)
@@ -258,3 +258,16 @@ def expiry_friday(d: date) -> date:
 
 def is_weekly_expiry(d: date) -> bool:
     return is_session(d) and weekly_expiry(expiry_friday(d)) == d
+
+
+def week_finished(last_bar: date, today: date) -> bool:
+    """Is the week whose newest daily bar is `last_bar` over? `today` is the
+    Eastern date.
+
+    "The newest bar is before today" is not the test (v5.51): on a Thursday
+    before the open that is Wednesday's bar, and three days entered the
+    weekly statistics as a week. The week's last session must be behind us
+    and its bar here. After a few days a bar that never came is a closure
+    this calendar does not know, and the week counts without it."""
+    last = weekly_expiry(expiry_friday(last_bar))
+    return last < today and (last_bar >= last or (today - last).days > 3)

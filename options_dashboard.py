@@ -924,17 +924,15 @@ def load_weekly_data(symbol: str, num_weeks: int, friday_baseline: bool) -> pd.D
 
     workdays = df[(df["day"] >= 0) & (df["day"] <= 4)]
     rows = []
-    today_date = datetime.today().date()
+    import market_calendar as _mktcal
+    today_date = _et_today()
     names = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri"}
     for mon, grp in workdays.groupby("week_start"):
         if grp.empty:
             continue
-        # Skip in progress weeks. A week counts as complete only when its
-        # last traded day is strictly before today. This handles holiday
-        # shortened weeks (Good Friday, Thanksgiving Friday, etc.) too,
-        # since the gate only requires the most recent traded day to be
-        # in the past, not specifically Friday.
-        if grp.index[-1].date() >= today_date:
+        # Skip the week in progress: a week counts once its last session,
+        # Friday or the Thursday before a holiday Friday, is behind us (v5.51).
+        if not _mktcal.week_finished(grp.index[-1].date(), today_date):
             continue
         # Use the first and last available trading day of the week as the
         # weekly anchors. In a normal week these are Mon and Fri. On a
@@ -1010,6 +1008,38 @@ def load_weekly_data(symbol: str, num_weeks: int, friday_baseline: bool) -> pd.D
     return out.head(num_weeks)
 
 
+def _week_from_bars(bars: list, friday_baseline: bool, price=None, day_open=None) -> dict | None:
+    """This week's open, the prior week's close and the price, from daily
+    bars. The week opens on its first bar: Tuesday after a Monday holiday
+    (v5.51: from Wednesday the page measured from that day's own open).
+    `price` and `day_open` are the live quote's; without a price the last
+    daily close stands in."""
+    today = _et_today()
+    monday = today - timedelta(days=today.weekday())
+    week_open = prior_close = last_close = None
+    for b in bars:
+        try:
+            bd = date.fromisoformat(str(b["date"])[:10])
+        except Exception:
+            continue
+        if bd < monday:
+            prior_close = b.get("close") or prior_close
+        elif week_open is None:
+            week_open = b.get("open")
+        last_close = b.get("close") or last_close
+    price = price or last_close
+    if price is None:
+        return None
+    week_open = week_open or day_open or price
+    baseline = prior_close if friday_baseline and prior_close is not None else week_open
+    return {
+        "monday_open": float(week_open),
+        "current_price": float(price),
+        "baseline_price": float(baseline),
+        "week_start": monday.strftime("%Y-%m-%d"),
+    }
+
+
 def load_current_week(symbol: str, friday_baseline: bool) -> dict | None:
     # Try Schwab first. We need monday_open, current_price, and prior
     # week's close; Schwab gives us live current price + history bars.
@@ -1019,34 +1049,9 @@ def load_current_week(symbol: str, friday_baseline: bool) -> dict | None:
             quote = sc.get_quote(symbol)
             bars = sc.get_price_history(symbol, days=30)
             if quote and bars and quote.get("last") is not None:
-                today = datetime.today().date()
-                monday = today - timedelta(days=today.weekday())
-                # Find Monday's open and prior week's last close in bars
-                monday_open = None
-                prior_close = None
-                for b in bars:
-                    try:
-                        bd = datetime.fromisoformat(b["date"]).date()
-                    except Exception:
-                        continue
-                    if bd == monday and monday_open is None:
-                        monday_open = b.get("open")
-                    elif bd < monday:
-                        prior_close = b.get("close")  # keeps last one before monday
-                # Fallbacks if bars don't cover this Monday yet
-                if monday_open is None:
-                    # Use today's open from the quote
-                    monday_open = quote.get("open") or quote.get("close_prev") or quote["last"]
-                current_price = float(quote["last"])
-                baseline = (prior_close if friday_baseline and prior_close is not None
-                            else monday_open)
                 _LAST_SOURCE["source"] = "schwab"
-                return {
-                    "monday_open": float(monday_open),
-                    "current_price": current_price,
-                    "baseline_price": float(baseline),
-                    "week_start": monday.strftime("%Y-%m-%d"),
-                }
+                return _week_from_bars(bars, friday_baseline, price=quote["last"],
+                                       day_open=quote.get("open") or quote.get("close_prev"))
         except Exception as exc:  # noqa: BLE001
             print(f"[schwab] load_current_week fallback: {exc}", file=sys.stderr)
     # Fallback: yfinance
@@ -1056,7 +1061,7 @@ def load_current_week(symbol: str, friday_baseline: bool) -> dict | None:
     if recent.empty:
         return None
     recent.index = pd.to_datetime(recent.index).tz_localize(None)
-    today = datetime.today().date()
+    today = _et_today()
     monday = today - timedelta(days=today.weekday())
     mon_open_series = recent[recent.index.date == monday]["Open"]
     if not mon_open_series.empty:
@@ -1087,8 +1092,8 @@ def _append_today_bar(df, symbol: str):
     expose the prior session's close until well after the bell, so charts can
     sit a day behind even though the live quote is current. When today's bar
     is missing, synthesize it from the live Schwab quote (open/high/low +
-    current last as close) so indicators and the rendered candle include the
-    in-progress session. No-op on weekends/holidays, when today is already
+    the last regular-session trade as close) so indicators and the rendered
+    candle include the in-progress session. No-op on weekends/holidays, when today is already
     present, or when the quote didn't actually trade today."""
     if _ET is None or df is None or df.empty:
         return df
@@ -1121,6 +1126,15 @@ def _append_today_bar(df, symbol: str):
     except Exception:
         return df
     last = q.get("last")
+    if q.get("session") == "extended":
+        # After the bell the day closed at its last regular trade, not at the
+        # after-hours print (v5.51: an earnings-night drop was drawn as the
+        # day's low and close). Before the open the regular block is still
+        # yesterday's, and there is no bar to draw.
+        last = q.get("regular_last")
+        rt = q.get("regular_trade_ms")
+        if rt and datetime.fromtimestamp(rt / 1000, _ET).date() != today:
+            return df
     if last is None or float(last) <= 0:
         return df
     last = float(last)
@@ -4029,6 +4043,10 @@ def build_payload(
         has_earnings, earnings_date = f_earn.result()
         earnings_history = f_earnhist.result()
         info = f_info.result()
+    if current is None:
+        # No live price: the last daily close (v5.51; it was the close of the
+        # OLDEST week shown).
+        current = _week_from_bars(daily, friday_baseline)
     name = info.get("shortName") or info.get("longName") or ticker
     sector = info.get("sector") or ""
     # Dividend yield (v1.33). Computed from the dollar dividend rate over
@@ -4070,7 +4088,7 @@ def build_payload(
 
     rows = weekly.to_dict("records")
 
-    cur_price = current["current_price"] if current else float(rows[-1]["friday_close"])
+    cur_price = current["current_price"] if current else float(rows[0]["friday_close"])
     atm = round_strike(cur_price)
 
     # Vol Rank — percentile rank of current realized vol within the past
@@ -4176,7 +4194,7 @@ def build_payload(
         "daily": daily,
         "current": {
             "current": cur_price,
-            "baseline": current["baseline_price"] if current else float(rows[-1]["friday_close"]),
+            "baseline": current["baseline_price"] if current else float(rows[0]["friday_close"]),
             "monday_open": current["monday_open"] if current else cur_price,
             "name": name,
             "sector": sector,
