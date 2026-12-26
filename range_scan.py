@@ -99,7 +99,7 @@ def _symbol_row(sub: "pd.DataFrame", sym: str, weeks: int,
 
     complete, current_grp, prev_last_close = [], None, None
     for ws, grp in sub.groupby("week_start"):
-        if _mktcal.weekly_expiry(ws.date() + timedelta(days=4)) < today:
+        if _mktcal.week_finished(grp.index[-1].date(), today):
             complete.append((ws, grp, prev_last_close))
         else:
             current_grp = (grp, prev_last_close)
