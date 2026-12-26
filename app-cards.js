@@ -13959,7 +13959,8 @@ function MarketEarningsCard({
   }, "Implied move"), /*#__PURE__*/React.createElement("span", {
     className: "mc-stat-v accent"
   }, extra ? extra.implied_move_pct == null ? "—" : `±${extra.implied_move_pct}%` : "…")), /*#__PURE__*/React.createElement("div", {
-    className: "mc-stat"
+    className: "mc-stat",
+    title: "Average move on the recent reports (up to 8), up or down: from the close before each one to the close after it."
   }, /*#__PURE__*/React.createElement("span", {
     className: "mc-stat-k"
   }, "Avg post-ER"), /*#__PURE__*/React.createElement("span", {
@@ -18754,7 +18755,7 @@ function ExpectedMoveCard({
     className: `emx-chip ${prevDelta > 0 ? "warn" : "up"}`
   }, prevDelta > 0 ? "+" : "", prevDelta, " pts since ", fmtUSDate(cmp.prev.date))), cmp.post_earnings_avg_pct != null && /*#__PURE__*/React.createElement("div", {
     className: "emx-cmp-row",
-    title: `Average absolute move the stock ACTUALLY made the day after its recent earnings reports. Earnings in ${cmp.days_to_earnings} day${cmp.days_to_earnings === 1 ? "" : "s"} (${fmtUSDate(cmp.next_earnings)}). If the EM is far below this, the market may be underpricing the event.`
+    title: `Average move the stock ACTUALLY made on its recent earnings reports (up to 8), up or down: from the close before each report to the close after it. Earnings in ${cmp.days_to_earnings} day${cmp.days_to_earnings === 1 ? "" : "s"} (${fmtUSDate(cmp.next_earnings)}). If the EM is far below this, the market may be underpricing the event.`
   }, /*#__PURE__*/React.createElement("span", {
     className: "emx-cmp-lbl"
   }, "Avg post-earnings move"), /*#__PURE__*/React.createElement("b", null, "\xB1", Number(cmp.post_earnings_avg_pct).toFixed(2), "%"), /*#__PURE__*/React.createElement("span", {
@@ -21994,7 +21995,7 @@ function FridayCard({
     className: "fri-pill"
   }, /*#__PURE__*/React.createElement("span", {
     className: "fri-pill-k"
-  }, zeroDte ? "Today" : "Sessions out"), /*#__PURE__*/React.createElement("span", {
+  }, zeroDte ? "Today" : "Days out"), /*#__PURE__*/React.createElement("span", {
     className: "fri-pill-v"
   }, zeroDte ? left || "0DTE" : String(daysOut))), /*#__PURE__*/React.createElement("div", {
     className: `fri-pill ${zeroDte ? "on" : ""}`

@@ -372,7 +372,7 @@ ok("on a phone the day-of-week grid and the chain legend fit a small screen",
    && /\.oc-legend \{ flex-wrap: wrap;/.test(css));
 
 ok("the Friday head card says which Friday and whether today is the day",
-   /function FridayCard/.test(cards) && /const zeroDte = isFriday && !afterClose;/.test(cards)
+   /function FridayCard/.test(cards) && /const zeroDte = daysOut === 0 && et\.mins < CLOSE;/.test(cards)
    && /FridayCard: _memo\(FridayCard\)/.test(cards));
 
 // ── v5.29: the Live Scanner ────────────────────────────────────────────────

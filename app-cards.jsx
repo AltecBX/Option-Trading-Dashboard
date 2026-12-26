@@ -17019,7 +17019,7 @@ function FridayCard({ onOpenTab }) {
           <span className="fri-pill-v">{expDay.slice(0, 3)} {fridayLabel(fridayISO)}</span>
         </div>
         <div className="fri-pill">
-          <span className="fri-pill-k">{zeroDte ? "Today" : "Sessions out"}</span>
+          <span className="fri-pill-k">{zeroDte ? "Today" : "Days out"}</span>
           <span className="fri-pill-v">{zeroDte ? (left || "0DTE") : String(daysOut)}</span>
         </div>
         <div className={`fri-pill ${zeroDte ? "on" : ""}`}>

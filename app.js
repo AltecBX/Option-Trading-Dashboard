@@ -6285,14 +6285,14 @@ function App() {
       className: "chart-stat-sub"
     }, "avg high-low range")), /*#__PURE__*/React.createElement("div", {
       className: "chart-stat",
-      title: ivRankInfo?.iv_rank != null ? `IV Rank from ${ivRankInfo.iv_rank_days} days of local history. Current ATM IV30 is at the ${ivRankInfo.iv_rank.toFixed(0)}% mark of its observed range. Above 70 = rich premium territory, below 30 = cheap. IV Pct ${ivRankInfo.iv_pct != null ? ivRankInfo.iv_pct.toFixed(0) + "%" : "n/a"} of days had lower IV.` : ivRankInfo?.iv_rank_days > 0 ? `Building IV history. ${ivRankInfo.iv_rank_days} of 20 days collected before rank can be computed.` : "Loading IV history…"
+      title: ivRankInfo?.iv_rank != null ? `IV Rank from ${ivRankInfo.iv_rank_days} days of local history. Current ATM IV30 is at the ${ivRankInfo.iv_rank.toFixed(0)}% mark of its observed range. Above 70 = rich premium territory, below 30 = cheap. IV Pct ${ivRankInfo.iv_pct != null ? ivRankInfo.iv_pct.toFixed(0) + "%" : "n/a"} of days had lower IV.` : ivRankInfo?.iv_rank_days >= 20 ? `No 30-day IV reading right now, so nothing to rank against ${ivRankInfo.iv_rank_days} days of history.` : ivRankInfo?.iv_rank_days > 0 ? `Building IV history. ${ivRankInfo.iv_rank_days} of 20 days collected before rank can be computed.` : "Loading IV history…"
     }, /*#__PURE__*/React.createElement("div", {
       className: "chart-stat-lbl"
     }, "IV RANK"), /*#__PURE__*/React.createElement("div", {
       className: `chart-stat-val ${ivRankInfo?.iv_rank == null ? "" : ivRankInfo.iv_rank >= 70 ? "up" : ivRankInfo.iv_rank <= 30 ? "down" : ""}`
     }, ivRankInfo?.iv_rank == null ? "—" : ivRankInfo.iv_rank.toFixed(0)), /*#__PURE__*/React.createElement("div", {
       className: "chart-stat-sub"
-    }, ivRankInfo?.iv_rank == null ? ivRankInfo?.iv_rank_days > 0 ? `${ivRankInfo.iv_rank_days}/20 days` : "building…" : ivRankInfo.iv_rank >= 70 ? "premium rich" : ivRankInfo.iv_rank <= 30 ? "premium cheap" : "neutral")));
+    }, ivRankInfo?.iv_rank == null ? ivRankInfo?.iv_rank_days >= 20 ? "no reading" : ivRankInfo?.iv_rank_days > 0 ? `${ivRankInfo.iv_rank_days}/20 days` : "building…" : ivRankInfo.iv_rank >= 70 ? "premium rich" : ivRankInfo.iv_rank <= 30 ? "premium cheap" : "neutral")));
   })(), /*#__PURE__*/React.createElement(CardErrorBoundary, {
     label: "Expected move"
   }, /*#__PURE__*/React.createElement(ExpectedMoveCard, {
@@ -9213,7 +9213,7 @@ function App() {
       const ivRk = snap.iv_rank;
       const ivRkDays = snap.iv_rank_days || 0;
       const ivRkClass = ivRk == null ? "" : ivRk >= 70 ? "rich" : ivRk <= 30 ? "cheap" : "";
-      const ivRkTip = ivRk == null ? ivRkDays > 0 ? `Building IV history. ${ivRkDays} of 20 days collected before rank can be computed.` : "No IV history yet. Rank is computed from local snapshots, growing as you scan." : `IV Rank from ${ivRkDays} days of local history. Current ATM IV30 is at the ${ivRk.toFixed(0)} percent mark of its observed range. IV Pct ${snap.iv_pct != null ? snap.iv_pct.toFixed(0) + "%" : "n/a"} of days had lower IV. Above 70 = rich, below 30 = cheap.`;
+      const ivRkTip = ivRk == null ? ivRkDays >= 20 ? `No 30-day IV reading right now, so nothing to rank against ${ivRkDays} days of history.` : ivRkDays > 0 ? `Building IV history. ${ivRkDays} of 20 days collected before rank can be computed.` : "No IV history yet. Rank is computed from local snapshots, one a day while the market is open." : `IV Rank from ${ivRkDays} days of local history. Current ATM IV30 is at the ${ivRk.toFixed(0)} percent mark of its observed range. IV Pct ${snap.iv_pct != null ? snap.iv_pct.toFixed(0) + "%" : "n/a"} of days had lower IV. Above 70 = rich, below 30 = cheap.`;
       const earnD = snap.earnings_in_days;
       const earnClass = earnD == null ? "" : earnD <= 7 ? "earn-urgent" : earnD <= 14 ? "earn-close" : "";
       const scoreClass = !best ? "" : best.score >= 60 ? "score-hi" : best.score >= 45 ? "score-mid" : "score-lo";
@@ -9233,8 +9233,9 @@ function App() {
       }, "$", (getLivePrice(sym) ?? snap.price).toFixed(2)), /*#__PURE__*/React.createElement("td", {
         className: `scan-num ${chg >= 0 ? "up" : "down"}`
       }, chg >= 0 ? "+" : "", chg.toFixed(2), "%"), /*#__PURE__*/React.createElement("td", {
-        className: "scan-num"
-      }, snap.iv30_avg != null ? `${(snap.iv30_avg * 100).toFixed(0)}%` : "—"), /*#__PURE__*/React.createElement("td", {
+        className: "scan-num",
+        title: snap.iv30_basis === "nearest expiry" ? "No 30-day reading right now: this is the nearest expiry's IV." : undefined
+      }, snap.iv30_avg != null ? `${(snap.iv30_avg * 100).toFixed(0)}%${snap.iv30_basis === "nearest expiry" ? "*" : ""}` : "—"), /*#__PURE__*/React.createElement("td", {
         className: "scan-num"
       }, snap.hv20 != null ? `${(snap.hv20 * 100).toFixed(0)}%` : "—"), /*#__PURE__*/React.createElement("td", {
         className: `scan-num ${richClass}`
@@ -9465,9 +9466,9 @@ function App() {
     className: "card-head"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "kicker"
-  }, "Past earnings \xB7 ", ticker, " \xB7 synthetic IV (HV20 proxy)"), /*#__PURE__*/React.createElement("div", {
+  }, "Past earnings \xB7 ", ticker, " \xB7 close before to close after"), /*#__PURE__*/React.createElement("div", {
     className: "card-title"
-  }, "Earnings IV crush ladder")), /*#__PURE__*/React.createElement("button", {
+  }, "Earnings move ladder")), /*#__PURE__*/React.createElement("button", {
     className: "research-run-btn",
     disabled: earningsLoading,
     onClick: async () => {
@@ -9486,7 +9487,7 @@ function App() {
     }
   }, earningsLoading ? "Loading…" : earningsLadder ? "Refresh" : "Run analysis")), !earningsLadder && !earningsError && !earningsLoading && /*#__PURE__*/React.createElement("div", {
     className: "research-empty"
-  }, "Click ", /*#__PURE__*/React.createElement("b", null, "Run analysis"), " to compute implied vs realized moves for the past 8 earnings reports on ", ticker, "."), earningsError && /*#__PURE__*/React.createElement("div", {
+  }, "Click ", /*#__PURE__*/React.createElement("b", null, "Run analysis"), " to see how far the past 8 earnings reports moved ", ticker, ", next to its usual 5-day move."), earningsError && /*#__PURE__*/React.createElement("div", {
     className: "research-error"
   }, "Error: ", earningsError), earningsLadder && earningsLadder.events && earningsLadder.events.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "ladder-summary"
@@ -9494,69 +9495,58 @@ function App() {
     className: "ladder-stat"
   }, /*#__PURE__*/React.createElement("div", {
     className: "ladder-stat-lbl"
-  }, "Sellers won"), /*#__PURE__*/React.createElement("div", {
+  }, "Avg report move"), /*#__PURE__*/React.createElement("div", {
     className: "ladder-stat-val"
-  }, earningsLadder.summary.sellers_pct, "% ", /*#__PURE__*/React.createElement("span", {
+  }, "\xB1", earningsLadder.summary.avg_realized, "%")), /*#__PURE__*/React.createElement("div", {
+    className: "ladder-stat"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "ladder-stat-lbl"
+  }, "Avg usual 5-day move"), /*#__PURE__*/React.createElement("div", {
+    className: "ladder-stat-val"
+  }, "\xB1", earningsLadder.summary.avg_usual, "%")), /*#__PURE__*/React.createElement("div", {
+    className: "ladder-stat"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "ladder-stat-lbl"
+  }, "Within the usual move"), /*#__PURE__*/React.createElement("div", {
+    className: "ladder-stat-val"
+  }, earningsLadder.summary.inside_usual, " ", /*#__PURE__*/React.createElement("span", {
     className: "ladder-stat-sub"
-  }, "of ", earningsLadder.summary.n))), /*#__PURE__*/React.createElement("div", {
-    className: "ladder-stat"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "ladder-stat-lbl"
-  }, "Avg implied move"), /*#__PURE__*/React.createElement("div", {
-    className: "ladder-stat-val"
-  }, earningsLadder.summary.avg_implied, "%")), /*#__PURE__*/React.createElement("div", {
-    className: "ladder-stat"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "ladder-stat-lbl"
-  }, "Avg realized move"), /*#__PURE__*/React.createElement("div", {
-    className: "ladder-stat-val"
-  }, earningsLadder.summary.avg_realized, "%")), /*#__PURE__*/React.createElement("div", {
-    className: "ladder-stat"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "ladder-stat-lbl"
-  }, "Avg edge (impl \u2212 real)"), /*#__PURE__*/React.createElement("div", {
-    className: `ladder-stat-val ${earningsLadder.summary.avg_edge >= 0 ? "up" : "down"}`
-  }, earningsLadder.summary.avg_edge >= 0 ? "+" : "", earningsLadder.summary.avg_edge, "%"))), /*#__PURE__*/React.createElement("table", {
+  }, "of ", earningsLadder.summary.n)))), /*#__PURE__*/React.createElement("table", {
     className: "ladder-table"
   }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
     title: "The earnings report date this row measures."
   }, "Date"), /*#__PURE__*/React.createElement("th", {
     className: "num",
-    title: "The stock price going into that report."
+    title: "The last close before the report."
   }, "Spot"), /*#__PURE__*/React.createElement("th", {
     className: "num",
-    title: "The implied-volatility estimate used to derive the implied move for this event. A PROXY rebuilt from price action \u2014 historical option IV is not available from free sources \u2014 so read it as an estimate, not a quote."
-  }, "IV proxy"), /*#__PURE__*/React.createElement("th", {
+    title: "How much the stock had been moving over the 20 trading days before the report, as a yearly rate."
+  }, "20-day vol"), /*#__PURE__*/React.createElement("th", {
     className: "num",
-    title: "The \xB1 percentage move the options market was pricing for this report. This is what a premium seller was being paid to cover."
-  }, "Implied move"), /*#__PURE__*/React.createElement("th", {
+    title: "The \xB1 move the stock would usually make in 5 days at that volatility. Worked out from its price only, not from what its options cost."
+  }, "Usual 5-day move"), /*#__PURE__*/React.createElement("th", {
     className: "num",
-    title: "How far the stock ACTUALLY moved on the report \u2014 compare against the implied move to its left."
-  }, "Realized move"), /*#__PURE__*/React.createElement("th", {
-    className: "num",
-    title: "Implied move minus realized move. Positive = options overpriced the event and premium SELLERS kept the difference; negative = the move exceeded what was priced, favouring buyers."
-  }, "Edge"), /*#__PURE__*/React.createElement("th", {
-    title: "Who came out ahead on this event \u2014 the option seller or the option buyer."
-  }, "Winner"))), /*#__PURE__*/React.createElement("tbody", null, earningsLadder.events.map(e => /*#__PURE__*/React.createElement("tr", {
+    title: "How far the stock moved on the report: from the close before it to the close after it, up or down. A report before the open counts to that day's close, one after the close to the next day's."
+  }, "Report move"), /*#__PURE__*/React.createElement("th", {
+    title: "Whether the report moved the stock more than its usual 5-day move."
+  }, "Size"))), /*#__PURE__*/React.createElement("tbody", null, earningsLadder.events.map(e => /*#__PURE__*/React.createElement("tr", {
     key: e.date,
-    className: e.winner === "sellers" ? "ladder-row-sell" : "ladder-row-buy"
+    className: e.inside_usual ? "ladder-row-sell" : "ladder-row-buy"
   }, /*#__PURE__*/React.createElement("td", null, fmtUSDate(e.date)), /*#__PURE__*/React.createElement("td", {
     className: "num"
   }, "$", e.spot), /*#__PURE__*/React.createElement("td", {
     className: "num"
-  }, e.iv_proxy_pct, "%"), /*#__PURE__*/React.createElement("td", {
+  }, e.hv20_pct, "%"), /*#__PURE__*/React.createElement("td", {
     className: "num"
-  }, e.implied_move_pct, "%"), /*#__PURE__*/React.createElement("td", {
+  }, "\xB1", e.usual_move_pct, "%"), /*#__PURE__*/React.createElement("td", {
     className: "num"
-  }, e.realized_move_pct, "%"), /*#__PURE__*/React.createElement("td", {
-    className: `num ${e.edge_pct >= 0 ? "up" : "down"}`
-  }, e.edge_pct >= 0 ? "+" : "", e.edge_pct, "%"), /*#__PURE__*/React.createElement("td", {
+  }, "\xB1", e.realized_move_pct, "%"), /*#__PURE__*/React.createElement("td", {
     className: "ladder-winner"
   }, /*#__PURE__*/React.createElement("span", {
-    className: `ladder-pill ladder-pill-${e.winner}`
-  }, e.winner === "sellers" ? "SELLERS" : "BUYERS")))))), /*#__PURE__*/React.createElement("div", {
+    className: `ladder-pill ladder-pill-${e.inside_usual ? "sellers" : "buyers"}`
+  }, e.inside_usual ? "USUAL" : "BIGGER")))))), /*#__PURE__*/React.createElement("div", {
     className: "research-disclaimer"
-  }, "Synthetic IV uses HV20 as a proxy. Real IV typically runs 10-25% higher than HV (vol risk premium), so this analysis is conservatively biased \u2014 i.e. real-world sellers' edge is usually larger than shown here.")), earningsLadder && earningsLadder.events && earningsLadder.events.length === 0 && /*#__PURE__*/React.createElement("div", {
+  }, "Past option prices are not in this table, so it cannot say whether option sellers or buyers came out ahead. Options cost more before a report than on a usual week: compare the average report move with what they price now.")), earningsLadder && earningsLadder.events && earningsLadder.events.length === 0 && /*#__PURE__*/React.createElement("div", {
     className: "research-empty"
   }, "No past earnings events found in price history range."))), /*#__PURE__*/React.createElement(CardErrorBoundary, {
     label: "Backtest"

@@ -2742,8 +2742,17 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             self.assertIn("expire", card["title"].lower(),
                           f"the head card does not say when the weeklies expire: {card['title']!r}")
             self.assertEqual(3, len(card["pills"]), f"expected three facts, got {card['pills']}")
-            self.assertTrue(any(p.startswith("Expiry") and "Fri" in p for p in card["pills"]),
-                            f"no Friday date on the card: {card['pills']}")
+            # Friday, or Thursday when that Friday is a market holiday (v5.51).
+            import market_calendar as mc
+            import money_map
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("America/New_York"))
+            day = now.date()
+            exp = money_map.next_friday(day)
+            if exp == day and now.hour >= 16:
+                exp = money_map.next_friday(day + timedelta(days=1))
+            self.assertTrue(mc.is_weekly_expiry(exp))
+            self.assertIn(f"Expiry{exp:%a %b} {exp.day}", card["pills"], "the real weekly expiry")
             self.assertTrue(any(p.startswith("0DTE") for p in card["pills"]),
                             f"the card does not say whether today is 0DTE: {card['pills']}")
             titles = page.evaluate(
