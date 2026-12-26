@@ -8002,8 +8002,8 @@ function App() {
         {(() => {
           if (!calls.length && !puts.length) return null;
           // Per-strike GEX in dollars-per-1%-move terms.
-          // Convention used here (SqueezeMetrics-style): assume dealers
-          // are SHORT calls and LONG puts (customers buy calls, sell puts).
+          // Convention used here, the standard one gex_engine.py also uses:
+          // dealers are LONG calls and SHORT puts (customers sell calls, buy puts).
           //   GEX(K)_call = +gamma * call_OI * 100 * spot * spot * 0.01
           //   GEX(K)_put  = -gamma * put_OI  * 100 * spot * spot * 0.01
           //   Total = sum of both
@@ -8034,16 +8034,14 @@ function App() {
           // Gamma flip — strike where cumulative GEX from low strikes
           // crosses zero. Below flip, dealers are net negative gamma
           // (vol-amplifying); above flip they're net positive (dampening).
-          let cum = 0, flipStrike = null;
-          for (let i = 0; i < gex.length; i++) {
-            cum += gex[i].value;
-            if (flipStrike == null && cum >= 0 && totalGex !== 0) {
-              flipStrike = gex[i].strike;
-              break;
-            }
+          // It has to have been negative first (v5.51): a chain whose lowest
+          // strikes have no open interest starts at zero, which is no crossing.
+          let cum = 0, beenNegative = false, flipStrike = null;
+          for (const g of gex) {
+            cum += g.value;
+            if (cum < 0) beenNegative = true;
+            else if (cum > 0 && beenNegative) { flipStrike = g.strike; break; }
           }
-          // If totalGex is positive but starts already positive, flip is below the chain.
-          // If totalGex is negative, no flip in chain.
 
           // Top contributing strikes by abs magnitude.
           const topStrikes = [...gex].filter(g => g.value !== 0)
@@ -8141,7 +8139,7 @@ function App() {
                 </div>
               </div>
               <div className="gex-disclaimer">
-                Convention: dealers short calls, long puts (typical). GEX values are estimates.
+                Convention: dealers long calls, short puts (typical). GEX values are estimates.
               </div>
             </div>
           );

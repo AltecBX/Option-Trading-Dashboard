@@ -491,6 +491,42 @@ class ThePageTellsTheTruth(unittest.TestCase):
             self.hides(at_once + after, "611")
         self.assertFalse(page.errors, page.errors[:2])
 
+    # ── 4. the gamma flip and the strike labels ───────────────────────────
+    def payload(self, ticker="AAPL", edit=None):
+        """The harness's /api/ticker answer, changed by `edit`."""
+        out = json.loads(tfr._default_payload(ticker))
+        if edit:
+            edit(out)
+        return ans(out)
+
+    def test_the_gamma_flip_is_where_the_sum_turns_positive(self):
+        """It was the first strike of the chain whenever that strike had no
+        open interest: zero counted as "not negative"."""
+        def puts_below_calls_above(d):
+            for side in ("calls", "puts"):
+                for q in d["chain"][side]:
+                    k = q["strike"]
+                    q["openInterest"] = 0 if k < 91 else 1000 if (side == "calls") == (k >= 98) else 10
+
+        def calls_only(d):
+            for q in d["chain"]["puts"]:
+                q["openInterest"] = 0
+
+        # Puts at 91 to 97 pull the sum down, seven strikes of calls from 98
+        # bring it back to nothing at 104, and 105 is where it is positive.
+        strikes = [{"strike": k, "net_gex": 1e6, "total_oi": 10, "call_oi": 5, "put_oi": 5}
+                   for k in (127.5, 130, 132.5)]
+        page = self.open(api={"/api/ticker?symbol=AAPL": self.payload(edit=puts_below_calls_above),
+                              "/api/ticker?symbol=TSLA": self.payload("TSLA", calls_only),
+                              "/api/gex": ans({"ok": True, "spot": 130, "strikes": strikes, "summary": {},
+                                               "profile": {}})})
+        self.shows(page.text(".gex-grid"), "Gamma flip $105.00 Spot $100.00 is below flip")
+        self.shows(page.text(".gex-disclaimer"), "dealers long calls, short puts")
+        page.symbol("TSLA")
+        self.shows(page.text(".gex-grid"), "Gamma flip No flip in this chain")
+        page.tab("gex")
+        self.assertEqual("132.50 130 127.50", page.text(".gx-strike"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

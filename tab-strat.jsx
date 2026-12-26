@@ -887,7 +887,7 @@ function GexBars({ strikes, spot, flip, mode }) {
                title={isSpot ? `Closest listed strike to the last price of $${stNum(spot, 2)}.` : undefined}>
             <div className="gx-strike" role="cell"
                  title={spot ? `${stNum(((r.strike / spot) - 1) * 100, 1)}% from the last price of $${stNum(spot, 2)}.` : ""}>
-              {stNum(r.strike, r.strike >= 100 ? 0 : 2)}
+              {stNum(r.strike, r.strike >= 100 && Number.isInteger(r.strike) ? 0 : 2)}
             </div>
             <div className="gx-track" role="cell"
                  title={mode === "oi"
