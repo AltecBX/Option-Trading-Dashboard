@@ -970,9 +970,13 @@ def discover(symbol: str) -> dict:
                 sim = 0.85 if cur == bc["label"] else 0.35
         ft = p["first_touch"]
         dirn = p["claim"]["dir"]
-        up_amt = ft["target_pct"] if dirn == "up" else ft["stop_pct"]
-        dn_amt = ft["stop_pct"] if dirn == "up" else ft["target_pct"]
-        invalidation = last_close * (1 + (p["mae_avg"] if dirn == "up" else -p["mfe_avg"]) / 100.0 * 1.25)
+        # The target is on the claimed side and the stop on the other; the
+        # setup is invalid past 1.25x the usual move AGAINST it. mfe_avg and
+        # mae_avg are the average high and low, so for a fall that is mfe_avg,
+        # above the price (v5.51: a fall had all three on the wrong side).
+        way = 1 if dirn == "up" else -1
+        against = p["mae_avg"] if dirn == "up" else p["mfe_avg"]
+        invalidation = last_close * (1 + against / 100.0 * 1.25)
         active.append({
             "id": p["id"], "sentence": p["sentence"], "label": p["label"],
             "kind": p["kind"], "window": p["window"],
@@ -983,9 +987,9 @@ def discover(symbol: str) -> dict:
                          "p25_pct": p["move"]["p25"] if dirn == "up" else -p["move"]["p25"],
                          "p75_pct": p["move"]["p75"] if dirn == "up" else -p["move"]["p75"]},
             "levels": {
-                "target_px": round(last_close * (1 + (up_amt if dirn == "up" else -up_amt) / 100.0), 2),
+                "target_px": round(last_close * (1 + way * ft["target_pct"] / 100.0), 2),
                 "target_prob": ft["p_target_first"],
-                "stop_px": round(last_close * (1 - (dn_amt if dirn == "up" else -dn_amt) / 100.0), 2),
+                "stop_px": round(last_close * (1 - way * ft["stop_pct"] / 100.0), 2),
                 "stop_prob": ft["p_stop_first"],
                 "invalidation_px": round(invalidation, 2),
             },

@@ -20,7 +20,8 @@ from datetime import date, timedelta
 
 os.environ.setdefault("JERRY_NO_NET", "1")
 
-import test_frame_render as tfr  # noqa: E402  (a module, so its tests are not collected here)
+import test_frame_render as tfr  # noqa: E402  (modules, so their tests are not collected here)
+import test_pattern_levels as pattern_levels  # noqa: E402
 
 _H = tfr.TheFrameStaysOnScreen
 SETTINGS = "weeklyOptionsTimer.settings.v1"
@@ -231,6 +232,26 @@ class ThePageTellsTheTruth(unittest.TestCase):
         page.tab("trade")
         page.wait(1500)
         self.shows(page.text(".roll-manager"), "2x $115.00 call", "2x $105.00 call")
+        self.assertFalse(page.errors, page.errors[:2])
+
+    # ── 2. a pattern that expects a fall ──────────────────────────────────
+    def test_a_bearish_pattern_is_invalid_above_the_price(self):
+        """The card always said "invalid <", and gave the average rise as the
+        good excursion of a pattern that expects a fall."""
+        found = pattern_levels.discover(0.055)
+        found["symbol"] = "AAPL"
+        fall = next(a for a in found["current_setup"]["top3"] if a["expected"]["dir"] == "down")
+        pat = next(p for p in found["patterns"] if p["id"] == fall["id"])
+        page = self.open(tab="patterns", api={"/api/patterns": ans(found),
+                                              "/api/patterns/watches": ans({"watches": []})})
+        page.wait(500)
+        rows = page.p.locator(".pd-cs-row").all_inner_texts()
+        row = " ".join(next(r for r in rows if fall["sentence"][:60] in r).split())
+        self.shows(row, "invalid > $%.2f" % fall["levels"]["invalidation_px"])
+        self.hides(row, "invalid <")
+        page.click(f'.pd-head:has-text("{fall["sentence"][:60]}")')
+        body = page.text(".pd-row.open .pd-stats")
+        self.shows(body, f"avg MFE {pat['mae_avg']}%", f"avg MAE {pat['mfe_avg']}%")
         self.assertFalse(page.errors, page.errors[:2])
 
 

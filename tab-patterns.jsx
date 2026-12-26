@@ -84,6 +84,7 @@ function PDRow({ p, sym, onBacktest, onOptBacktest, onWatch, watching, apiFetch 
   const M = p.move || {};
   const FT = p.first_touch;
   const label = p.label || (p.confidence >= 70 ? "reliable" : "unstable");
+  const falls = (p.claim || {}).dir === "down";
   return (
     <div className={`pd-row ${open ? "open" : ""}`}>
       <button className="pd-head" onClick={() => setOpen(!open)}
@@ -121,8 +122,10 @@ function PDRow({ p, sym, onBacktest, onOptBacktest, onWatch, watching, apiFetch 
             <div title="Best and worst outcomes across occurrences."><span>max / min</span><b>{M.max}% / {M.min}%</b></div>
             <div title="Net expected value per trade after estimated bid/ask spread and slippage on both sides — a 70% hit rate with negative net EV is untradeable."><span>EV (net)</span><b className={p.ev_net_pct >= 0 ? "up" : "down"}>{p.ev_net_pct}%</b></div>
             <div title="Median trading days until the claimed move was reached."><span>days to move</span><b>{p.days_to_move_median == null ? "—" : p.days_to_move_median}</b></div>
-            <div title="Average maximum favorable excursion inside the window (daily highs; intraday order approximate)."><span>avg MFE</span><b className="up">{p.mfe_avg}%</b></div>
-            <div title="Average maximum adverse excursion inside the window (daily lows; approximate)."><span>avg MAE</span><b className="down">{p.mae_avg}%</b></div>
+            {/* The server sends the average high (mfe_avg) and low (mae_avg).
+                For a pattern that expects a fall the low is the good one (v5.51). */}
+            <div title={`Average maximum favorable excursion inside the window (daily ${falls ? "lows" : "highs"}; intraday order approximate).`}><span>avg MFE</span><b className="up">{falls ? p.mae_avg : p.mfe_avg}%</b></div>
+            <div title={`Average maximum adverse excursion inside the window (daily ${falls ? "highs" : "lows"}; approximate).`}><span>avg MAE</span><b className="down">{falls ? p.mfe_avg : p.mae_avg}%</b></div>
           </div>
           {FT && (
             <div className="pd-ft" title={`FIRST-TOUCH race: which level got hit first after the signal — the ${FT.target_pct}% target or the ${FT.stop_pct}% stop. 'Ambiguous' = both inside the same daily bar (order unknowable from daily data) and is counted AGAINST the pattern. Median ${FT.median_days_to_target ?? "—"} days to target / ${FT.median_days_to_stop ?? "—"} days to stop.`}>
@@ -195,7 +198,7 @@ function PDCurrentSetup({ cs, lastClose, earnDays }) {
               <span title="Most likely move (median of all historical occurrences), with the 25th–75th percentile band."><em>expected</em><b>{a.expected.median_pct > 0 ? "+" : ""}{a.expected.median_pct}% ({a.expected.p25_pct}…{a.expected.p75_pct}%)</b></span>
               <span title={`Probability the target level is touched before the stop level (first-touch race, ambiguous bars counted against).`}><em>target {fmt$(a.levels.target_px)}</em><b className="up">{a.levels.target_prob}%</b></span>
               <span title="Probability the stop level is touched first."><em>stop {fmt$(a.levels.stop_px)}</em><b className="down">{a.levels.stop_prob}%</b></span>
-              <span title="Below this price the move would be worse than ~75% of all historical occurrences — the pattern is statistically invalidated."><em>invalid &lt;</em><b>{fmt$(a.levels.invalidation_px)}</b></span>
+              <span title={`${a.expected.dir === "down" ? "Above" : "Below"} this price the move against the pattern is 1.25 times the average of its past occurrences: treat the pattern as invalid.`}><em>invalid {a.expected.dir === "down" ? ">" : "<"}</em><b>{fmt$(a.levels.invalidation_px)}</b></span>
               <span title="Median trading days the move historically needed."><em>typical</em><b>{a.typical_days == null ? "—" : a.typical_days + "d"}</b></span>
             </div>
           </div>
