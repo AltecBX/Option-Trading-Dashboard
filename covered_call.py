@@ -53,7 +53,6 @@ import math
 from datetime import date, timedelta
 
 import market_calendar as mc
-
 import bt_options as bto
 import chain_store
 import metrics as mx

@@ -1162,7 +1162,7 @@ def _append_today_bar(df, symbol: str):
         df.loc[pd.Timestamp(today), ["Open", "High", "Low", "Close", "Volume"]] = [
             op, hi, lo, last, float(vol) if vol is not None else 0.0,
         ]
-        df.sort_index(inplace=True)
+        df = df.sort_index()
     except Exception as exc:  # noqa: BLE001
         print(f"[schwab] _append_today_bar append failed: {exc}", file=sys.stderr)
     return df

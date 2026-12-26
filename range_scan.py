@@ -94,7 +94,7 @@ def _symbol_row(sub: "pd.DataFrame", sym: str, weeks: int,
         pass
     sub = sub.copy()
     sub.index = idx
-    sub["week_start"] = sub.index - pd.to_timedelta(sub.index.weekday, unit="D")
+    sub["week_start"] = sub.index - pd.to_timedelta(sub.index.day_of_week, unit="D")
     today = _et_today()
 
     complete, current_grp, prev_last_close = [], None, None
