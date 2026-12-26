@@ -16,6 +16,7 @@ Everything runs against a temporary data directory with injected providers;
 no network, no real filings.
 """
 
+import copy
 import json
 import os
 import shutil
@@ -550,6 +551,23 @@ class TestQualityBlock(ValuationBase):
         self.assertEqual(len(q["components"]), len(S.engine.QUALITY_INPUTS))
         for c in q["components"]:
             self.assertTrue(c["score"] is not None or c["reason"])
+
+    def test_debt_that_cannot_be_told_is_not_zero_debt(self):
+        # Deere, Caterpillar, T-Mobile: long-term debt no longer tagged in
+        # the standard fields. Return on capital read it as no debt at all.
+        f = copy.deepcopy(self._facts())
+        gaap = f["facts"]["us-gaap"]
+        end = max(r["end"] for r in gaap["Revenues"]["units"]["USD"])
+        gaap["OperatingIncomeLoss"] = copy.deepcopy(gaap["Revenues"])
+        for tag, day, val in (("Assets", end, 9e9), ("StockholdersEquity", end, 2e9),
+                              ("CashAndCashEquivalentsAtCarryingValue", end, 1e9),
+                              ("LongTermDebtNoncurrent", "2022-05-01", 3e10)):
+            gaap[tag] = {"units": {"USD": [{"end": day, "val": val, "filed": day, "form": "10-Q"}]}}
+        by = {c["key"]: c for c in S.quality_block(
+            self.SYM, f, S.engine.business_type("3571"), None)["components"]}
+        for key in ("roic", "leverage"):
+            self.assertIsNone(by[key]["score"], key)
+            self.assertIn("not tagged", by[key]["reason"], key)
 
     def test_a_bank_is_refused_the_measures_that_do_not_describe_it(self):
         btype = S.engine.business_type("6021")

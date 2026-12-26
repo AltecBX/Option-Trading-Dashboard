@@ -691,15 +691,11 @@ INSTANT_CONCEPTS = {
                "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
     "cash": ["CashAndCashEquivalentsAtCarryingValue",
              "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
-    "short_investments": ["ShortTermInvestments", "MarketableSecuritiesCurrent",
-                          "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+    # When it was last tagged, not how much is owed: that takes several
+    # concepts read off one balance sheet (`balance_sheets`, v5.51).
     "long_term_debt": ["LongTermDebtNoncurrent", "LongTermDebt",
                        "LongTermDebtAndCapitalLeaseObligations",
                        "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"],
-    "short_term_debt": ["LongTermDebtCurrent", "DebtCurrent",
-                        "ShortTermBorrowings", "OtherShortTermBorrowings",
-                        "NotesPayableCurrent",
-                        "LongTermDebtAndCapitalLeaseObligationsCurrent"],
     "assets": ["Assets"],
 
     # ── Phase 4 ────────────────────────────────────────────────────────
@@ -795,9 +791,7 @@ INSTANT_RATIO_BASIS = {
 INSTANT_BASIS = {
     "equity": "Shareholders' equity at the latest reported balance-sheet date",
     "cash": "Cash and cash equivalents at the latest reported balance-sheet date",
-    "short_investments": "Short-term investments at the latest balance-sheet date",
     "long_term_debt": "Long-term borrowings at the latest balance-sheet date",
-    "short_term_debt": "Short-term and current borrowings at the latest balance-sheet date",
     "assets": "Total assets at the latest reported balance-sheet date",
     "goodwill": "Goodwill carried at the latest reported balance-sheet date",
     "intangible_assets": "Intangible assets other than goodwill, at the "
@@ -842,15 +836,14 @@ INSTANT_BASIS = {
 # filers measured. Interactive Brokers' book value came out 73% too high,
 # American Tower's 65%, Simon Property Group's 21%: in each case the public
 # company owns a slice of a partnership and the rest was being credited to
-# its shareholders. The same applies to total versus component borrowings
-# (Goldman Sachs' short-term borrowings read 28 times too small), to total
-# versus finite-lived intangibles, and to cash with and without restricted
-# balances. For these, the list order is a statement about scope and
+# its shareholders. The same applies to total versus component borrowings,
+# to total versus finite-lived intangibles, and to cash with and without
+# restricted balances. For these, the list order is a statement about scope and
 # outranks coverage; recency still comes first, so a filer that stops
 # tagging its preferred concept still falls back cleanly.
 STRICT_INSTANT_PRIORITY = frozenset({
     "equity", "preferred_equity", "loans", "cash",
-    "long_term_debt", "short_term_debt", "intangible_assets",
+    "long_term_debt", "intangible_assets",
     "insurance_reserves", "investments", "future_policy_benefits",
     "policyholder_liabilities",
 })
@@ -1453,86 +1446,224 @@ def preferred_equity(facts: dict, as_of: str | None = None) -> dict:
             "source": "SEC EDGAR Company Facts (XBRL)", "reason": ""}
 
 
-def net_debt(facts: dict, as_of: str | None = None) -> dict:
-    """Borrowings minus cash and short-term investments.
-
-    Requires at least one debt figure; a company that reports no borrowings
-    at all is reported as N/A rather than as zero net debt, because "we could
-    not find the debt" and "there is no debt" are different statements.
-    """
-    lt = instant(facts, "long_term_debt", as_of)
-    st = instant(facts, "short_term_debt", as_of)
-    cash = instant(facts, "cash", as_of)
-    inv = instant(facts, "short_investments", as_of)
-    debt_parts = [x["value"] for x in (lt, st) if x.get("value") is not None]
-    if not debt_parts:
-        return _na("No borrowings are tagged in this company's filings, so "
-                   "net debt cannot be told apart from a company that simply "
-                   "has none.")
-    liquid = sum(x["value"] for x in (cash, inv) if x.get("value") is not None)
-    return {"value": sum(debt_parts) - liquid,
-            "debt": sum(debt_parts), "liquid": liquid,
-            "as_of": (lt.get("as_of") or st.get("as_of")),
-            "components": {"long_term_debt": lt, "short_term_debt": st,
-                           "cash": cash, "short_investments": inv},
-            "basis": "Long-term plus short-term borrowings, less cash and "
-                     "short-term investments, at the latest balance-sheet date",
-            "source": "SEC EDGAR Company Facts (XBRL)", "reason": ""}
-
-
-# ── Balance-sheet history (v5.49) ───────────────────────────────────────────
+# ── The debt on each balance sheet (v5.51) ───────────────────────────────────
 #
-# A past day gets the balance sheet the company had then. The credit
-# monitor's default point and the valuation history's net debt used to hold
-# the latest one for every day, so a company that tripled its borrowings
-# last quarter looked just as levered a year ago. Each metric is read
-# through instant_pick, the concept every other reader uses, and a day takes
-# the last value dated on or before it: never a later one, and not one so
-# old that a missed filing is papered over.
+# No one concept is "the debt", and filers move between them: Oracle's
+# `LongTermDebt` ends at zero in 2022 and its $125 billion is under
+# `LongTermNotesAndLoans`. Taking each metric's own latest value made one
+# balance sheet out of several: Oracle came out with net cash. So each
+# balance sheet is read by itself, from the facts dated on that very day,
+# and one whose borrowings can't be told is refused, never filled in from an
+# older one. The rules below were measured on 132 filers.
+
+_LT_NONCURRENT = ("LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations")
+# Totals by name, current maturities included. Beside a current-maturities
+# line on the same sheets it is the noncurrent line under the wrong name
+# (Tesla, Adobe, KLA, Qualcomm, and Chevron's second one).
+_LT_TOTAL = ("LongTermDebt",
+             "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities")
+# Every borrowing at Oracle, GameStop, Plug and Cloudflare; only the
+# convertible notes at DraftKings and Super Micro, which have bank loans too.
+_LT_NOTES = ("LongTermNotesAndLoans", "LongTermNotesPayable",
+             "ConvertibleLongTermNotesPayable", "ConvertibleDebtNoncurrent")
+_ST_MATURITIES = ("LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent")
+_ST_NOTES = ("NotesPayableCurrent", "ConvertibleNotesPayableCurrent",
+             "ConvertibleDebtCurrent")
+_ST_PAPER = ("CommercialPaper", "OtherShortTermBorrowings")
+# Not read as the debt, only as proof that there is some.
+_DEBT_EVIDENCE = ("DebtInstrumentCarryingAmount", "DebtLongtermAndShorttermCombinedAmount",
+                  "NotesPayable", "LoansPayable", "NotesAndLoansPayable",
+                  "ConvertibleNotesPayable", "ConvertibleDebt", "SeniorNotes",
+                  "SecuredDebt", "UnsecuredDebt", "LineOfCredit",
+                  "LongTermLineOfCredit", "LongTermLoansPayable")
+_CASH = ("CashAndCashEquivalentsAtCarryingValue",
+         "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents", "Cash")
+# One line, one part of it, or the same line twice: the largest is the line.
+_INVESTMENTS = ("ShortTermInvestments", "MarketableSecuritiesCurrent",
+                "OtherShortTermInvestments", "DebtSecuritiesCurrent",
+                "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+                "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent")
+_SHEET_TAGS = (_LT_NONCURRENT + _LT_TOTAL + _LT_NOTES + _ST_MATURITIES + _ST_NOTES
+               + _ST_PAPER + ("DebtCurrent", "ShortTermBorrowings")
+               + _DEBT_EVIDENCE + _CASH + _INVESTMENTS)
+
+
+def _borrowings_hold_maturities(series: dict, ends: list) -> bool:
+    """Whether this filer's `ShortTermBorrowings` is all its short-term debt,
+    current maturities included (IBM, Johnson & Johnson, Applied Materials),
+    or the borrowings beside them, as the name says (Walmart, Honeywell).
+    A total is never smaller than its part."""
+    pairs = [(series["ShortTermBorrowings"][e]["val"], series[t][e]["val"])
+             for e in ends for t in _ST_MATURITIES
+             if e in series["ShortTermBorrowings"] and e in series[t]
+             and series[t][e]["val"] > 0]
+    if not pairs:
+        return False
+    whole, part = pairs[-1]
+    if abs(whole - part) <= 0.005 * max(whole, part):
+        return True                                  # one line, tagged twice
+    return len(pairs) >= 4 and all(w >= p * 0.995 for w, p in pairs)
+
+
+def _sheet_debt(series: dict, ends: list, i: int) -> dict:
+    """The borrowings on balance sheet `ends[i]`:
+    {long, short, long_tag, short_tag}, or {reason, unknown}: `unknown` when
+    there are borrowings and how much can't be told, rather than none tagged."""
+    end = ends[i]
+    on = {t: series[t][end]["val"] for t in _SHEET_TAGS if end in series[t]}
+    near = [e for e in ends[max(0, i - 1):i + 2] if e != end]
+
+    def footnote(tag):
+        """In the annual report's debt note only, not a balance-sheet line:
+        on this sheet, on neither one beside it, and on an earlier one."""
+        return not any(e in series[tag] for e in near) \
+            and any(e in series[tag] for e in ends[:max(0, i - 1)])
+
+    def first(tags):
+        return next((t for t in tags if t in on), None)
+
+    # Short-term: the total if there is one, else maturities + borrowings.
+    short_tags = [t for t in ("DebtCurrent", "ShortTermBorrowings") + _ST_MATURITIES + _ST_PAPER
+                  if t in on]
+    lines = [t for t in short_tags if not footnote(t)]
+    use = lines or [t for t in short_tags if t not in _ST_PAPER]   # McDonald's: inside the long-term line
+    due = next((t for t in _ST_MATURITIES if t in use), None)
+    if "DebtCurrent" in use:
+        parts = ["DebtCurrent"]
+    elif "ShortTermBorrowings" in use:
+        parts = ["ShortTermBorrowings"]
+        if due and not _borrowings_hold_maturities(series, ends[max(0, i - 11):i + 1]):
+            parts.append(due)
+    else:
+        parts = ([due] if due else []) + [t for t in _ST_PAPER if t in use]
+    if not parts:
+        notes = [t for t in _ST_NOTES if t in on]
+        parts = [max(notes, key=on.get)] if notes else []
+    short = sum(on[t] for t in parts)
+
+    tag = first(_LT_NONCURRENT) or first(_LT_TOTAL)
+    if tag:
+        long = on[tag]
+        if tag in _LT_TOTAL and parts and not lines:
+            # Equinix: a total, with its maturities only in the yearly note.
+            due_in = sum(on[t] for t in parts if t not in _ST_PAPER + ("ShortTermBorrowings",))
+            long = max(0.0, long - due_in)
+        return {"long": long, "short": short, "long_tag": tag, "short_tag": " + ".join(parts)}
+
+    evidence = {t: on[t] for t in _DEBT_EVIDENCE if on.get(t)}
+    notes = [t for t in _LT_NOTES if t in on]
+    if notes:
+        tag = max(notes, key=on.get)
+        whole = on[tag] + short
+        other = {t: v for t, v in evidence.items()
+                 if abs(v - whole) > 0.1 * whole and abs(v - on[tag]) > 0.1 * on[tag]}
+        if tag == "LongTermNotesAndLoans":
+            other = {t: v for t, v in other.items() if v > whole}
+        if not other:
+            return {"long": on[tag], "short": short, "long_tag": tag,
+                    "short_tag": " + ".join(parts)}
+        return {"unknown": True,
+                "reason": f"Only part of the borrowings on the {end} balance sheet is "
+                          f"tagged in a field that says what it is ({tag}); "
+                          f"{next(iter(other))} shows there is more."}
+
+    # No long-term borrowings on this sheet. None, or tagged another way?
+    dead = [series[t][max(past)]["val"] for t in _LT_NONCURRENT + _LT_TOTAL + _LT_NOTES
+            if (past := [e for e in series[t] if e < end])]
+    if any(dead) or any(v > max(short, 0.0) * 1.1 for v in evidence.values()):
+        return {"unknown": True,
+                "reason": f"This company's long-term borrowings are not tagged in the "
+                          f"standard fields on its {end} balance sheet, so its debt "
+                          f"can't be told from the filings."}
+    if not parts and not dead:
+        return {"reason": "No borrowings are tagged in this company's filings, so "
+                          "net debt cannot be told apart from a company that simply "
+                          "has none."}
+    return {"long": 0.0, "short": short, "long_tag": None, "short_tag": " + ".join(parts)}
+
+
+def balance_sheets(facts: dict | None) -> list[dict]:
+    """Every balance sheet on file, oldest first: {end, filed, form, long,
+    short, debt, cash, investments, net_debt, unknown, reason, tags}. `debt`
+    is None when the borrowings on it can't be told, `net_debt` when either
+    they or the cash can't, and `reason` says why."""
+    gaap = ((facts or {}).get("facts") or {}).get("us-gaap") or {}
+    series = {t: {r["end"]: r for r in instant_series(gaap[t])} if t in gaap else {}
+              for t in _SHEET_TAGS}
+    dates = {r["end"]: r for t in ("LiabilitiesAndStockholdersEquity", "Assets")
+             for r in instant_series(gaap.get(t) or {})}
+    if not dates:
+        dates = {e: r for t in _SHEET_TAGS for e, r in series[t].items()}
+    ends = sorted(dates)
+    out = []
+    for i, end in enumerate(ends):
+        d = _sheet_debt(series, ends, i)
+        cash_tag = next((t for t in _CASH if end in series[t]), None)
+        cash = series[cash_tag][end]["val"] if cash_tag else None
+        inv_tag = max((t for t in _INVESTMENTS if end in series[t]),
+                      key=lambda t: series[t][end]["val"], default=None)
+        inv = series[inv_tag][end]["val"] if inv_tag else 0.0
+        debt = d["long"] + d["short"] if "long" in d else None
+        reason = d.get("reason") or (
+            "" if cash_tag else f"No cash is tagged on the {end} balance sheet.")
+        out.append({"end": end, "filed": dates[end].get("filed"),
+                    "form": dates[end].get("form"),
+                    "long": d.get("long"), "short": d.get("short"), "debt": debt,
+                    "cash": cash, "investments": inv,
+                    "net_debt": debt - cash - inv if debt is not None and cash_tag else None,
+                    "unknown": bool(d.get("unknown") or (debt is not None and not cash_tag)),
+                    "reason": reason,
+                    "tags": {"long_term_debt": d.get("long_tag"),
+                             "short_term_debt": d.get("short_tag"),
+                             "cash": cash_tag, "short_investments": inv_tag}})
+    return out
+
 
 HISTORY_MAX_AGE_DAYS = 200     # the reach of a filed share count (share_history)
-_STALE_REACH_DAYS = 730
-
-
-def balance_history(facts: dict, names) -> dict:
-    """{name: dated series, oldest first} for balance-sheet metrics; [] for
-    one this company does not tag."""
-    out = {}
-    for name in names:
-        best = instant_pick(facts, name) if facts else None
-        out[name] = best[1] if best else []
-    return out
 
 
 def _days(a: str, b: str) -> int:
     return (date.fromisoformat(b[:10]) - date.fromisoformat(a[:10])).days
 
 
-def balance_on(history: dict, day: str,
-               max_age_days: int = HISTORY_MAX_AGE_DAYS) -> dict:
-    """{name: row or None}: each metric's last value dated on or before
-    `day`; None before the first, or when that one is over max_age_days old."""
-    out = {}
-    for name, rows in history.items():
-        i = bisect.bisect_right(rows, day[:10], key=lambda r: r["end"])
-        r = rows[i - 1] if i else None
-        out[name] = r if r is not None and _days(r["end"], day) <= max_age_days else None
-    return out
+def sheet_on(sheets: list[dict], day: str,
+             max_age_days: int | None = HISTORY_MAX_AGE_DAYS) -> dict | None:
+    """The balance sheet a company had on `day`: the last one dated on or
+    before it, or None when that is over max_age_days old, so a missed filing
+    is a gap and not a guess."""
+    i = bisect.bisect_right(sheets, day[:10], key=lambda r: r["end"])
+    if not i or (max_age_days is not None and _days(sheets[i - 1]["end"], day) > max_age_days):
+        return None
+    return sheets[i - 1]
 
 
-def stale_metrics(history: dict, day: str,
-                  max_age_days: int = HISTORY_MAX_AGE_DAYS) -> list[str]:
-    """Metrics reported in the two years before `day` whose last value is
-    now too old to stand for it: a concept the filer stopped tagging (Plug
-    Power's borrowings stop in 2024 while its balance sheets go on). A
-    history built on one would hold a stale figure, or none, for recent days.
-    One not reported for two years is absent, not stale."""
-    out = []
-    for name, rows in history.items():
-        past = [r for r in rows if r["end"] <= day[:10]]
-        if past and max_age_days < _days(past[-1]["end"], day) <= _STALE_REACH_DAYS:
-            out.append(name)
-    return out
+def net_debt(facts: dict, as_of: str | None = None) -> dict:
+    """Borrowings minus cash and short-term investments, all from the latest
+    balance sheet (v5.51).
+
+    A company that reports no borrowings at all is reported as N/A rather
+    than as zero net debt, because "we could not find the debt" and "there is
+    no debt" are different statements. `debt_unknown` says it is the first.
+    """
+    s = sheet_on(balance_sheets(facts), as_of or "9999-12-31", None)
+    if s is None:
+        return _na("This company does not report a balance sheet to the SEC "
+                   "in a machine-readable form.")
+    if s["net_debt"] is None:
+        return {**_na(s["reason"]), "as_of": s["end"], "debt_unknown": s["unknown"]}
+    def part(name, value):
+        return {"value": value, "concept": s["tags"][name], "as_of": s["end"],
+                "filed": s["filed"], "unit": "USD"}
+    return {"value": s["net_debt"], "debt": s["debt"],
+            "liquid": s["cash"] + s["investments"], "as_of": s["end"],
+            "components": {"long_term_debt": part("long_term_debt", s["long"]),
+                           "short_term_debt": part("short_term_debt", s["short"]),
+                           "cash": part("cash", s["cash"]),
+                           "short_investments": part("short_investments", s["investments"])},
+            "basis": "Long-term plus short-term borrowings, less cash and "
+                     "short-term investments, at the latest balance-sheet date",
+            "source": "SEC EDGAR Company Facts (XBRL)", "reason": ""}
+
 
 # ── SEC company metadata (SIC industry, fiscal year, exchange) ──────────────
 #

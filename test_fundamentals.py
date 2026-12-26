@@ -534,43 +534,149 @@ class TestNetDebt(unittest.TestCase):
         self.assertIn("cannot be told apart", nd["reason"])
 
 
-class TestBalanceHistory(unittest.TestCase):
+QUARTERS = ["2024-12-31", "2025-03-31", "2025-06-30", "2025-09-30",
+            "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
+
+
+def sheets(cash=10.0, **tags):
+    """Eight quarterly balance sheets. A number is on every one of them, a
+    dict only on the dates it names."""
+    tags = {"Assets": 1000.0, "CashAndCashEquivalentsAtCarryingValue": cash, **tags}
+    return facts(us_gaap={t: concept("USD", [
+        instant_fact(q, float(v[q] if isinstance(v, dict) else v), filed=q)
+        for q in QUARTERS if not isinstance(v, dict) or q in v])
+        for t, v in tags.items() if v is not None})
+
+
+class TestDebtOnOneBalanceSheet(unittest.TestCase):
+    """v5.51: net debt is read off one balance sheet at a time. It used to
+    add up each concept's own latest value, whatever its date: Oracle, with
+    $135 billion of debt, came out with $25 billion of net cash."""
+
+    LAST = QUARTERS[-1]
+    OLD = QUARTERS[1]
+
+    def test_a_filer_that_moved_its_debt_to_another_concept(self):
+        # Oracle: LongTermDebt ends at zero in 2022.
+        nd = F.net_debt(sheets(cash=34.0, LongTermDebt={self.OLD: 0.0},
+                               LongTermNotesAndLoans=125.0, NotesPayableCurrent=10.0))
+        self.assertAlmostEqual(101.0, nd["value"])
+        self.assertEqual("LongTermNotesAndLoans", nd["components"]["long_term_debt"]["concept"])
+
+    def test_securities_the_filer_no_longer_reports_are_not_cash(self):
+        # NVIDIA: MarketableSecuritiesCurrent 49.1 in October 2025, then
+        # DebtSecuritiesCurrent. Coca-Cola's last were in 2020.
+        moved = F.net_debt(sheets(LongTermDebtNoncurrent=30.0, DebtSecuritiesCurrent=24.0,
+                                  MarketableSecuritiesCurrent={self.OLD: 49.0}))
+        self.assertAlmostEqual(30.0 - 10.0 - 24.0, moved["value"])
+        gone = F.net_debt(sheets(LongTermDebtNoncurrent=30.0, ShortTermInvestments={self.OLD: 5.0}))
+        self.assertAlmostEqual(20.0, gone["value"])
+
+    def test_short_term_borrowings_beside_current_maturities(self):
+        # Walmart: 3.2 of maturities and 12.3 of commercial paper.
+        paper = {q: v for q, v in zip(QUARTERS, (1, 4, 6, 8, 2, 7, 9, 12.3))}
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent=42.0, LongTermDebtCurrent=3.2,
+                               ShortTermBorrowings=paper))
+        self.assertAlmostEqual(42.0 + 3.2 + 12.3, nd["debt"])
+        # Apple: the paper under its own name.
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent=68.0, LongTermDebtCurrent=10.0,
+                               CommercialPaper=2.0))
+        self.assertAlmostEqual(80.0, nd["debt"])
+
+    def test_short_term_borrowings_that_hold_the_maturities(self):
+        # IBM: 7.013 is all its short-term debt, 7.009 the maturities in it.
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent=57.0, ShortTermBorrowings=7.013,
+                               LongTermDebtAndCapitalLeaseObligationsCurrent=7.009))
+        self.assertAlmostEqual(64.013, nd["debt"])
+
+    def test_the_total_outranks_the_part(self):
+        # Cisco: 2.0 of maturities inside 10.4 of short-term debt.
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent=19.4, LongTermDebtCurrent=2.0, DebtCurrent=10.4))
+        self.assertAlmostEqual(29.8, nd["debt"])
+
+    def test_a_total_that_includes_maturities_is_not_added_to_them(self):
+        # Boeing: 45.6 is its whole long-term debt, 4.6 of it due this year.
+        nd = F.net_debt(sheets(LongTermDebt=45.6, LongTermDebtAndCapitalLeaseObligations=41.4,
+                               DebtCurrent=4.6))
+        self.assertAlmostEqual(46.0, nd["debt"])
+        # Equinix: the maturities are only in the year-end note.
+        year_ends = {QUARTERS[0]: 1.2, QUARTERS[4]: 1.3}
+        f = sheets(LongTermDebt=22.8, LongTermDebtCurrent=year_ends)
+        self.assertAlmostEqual(22.8, F.net_debt(f)["debt"])
+        at_year_end = F.sheet_on(F.balance_sheets(f), QUARTERS[4])
+        self.assertAlmostEqual(22.8, at_year_end["debt"])
+        self.assertAlmostEqual(1.3, at_year_end["short"])
+
+    def test_long_term_debt_used_as_the_noncurrent_line(self):
+        # Tesla: 7.96 and, beside it on every balance sheet, 1.31 current.
+        nd = F.net_debt(sheets(LongTermDebt=7.96, DebtCurrent=1.31))
+        self.assertAlmostEqual(9.27, nd["debt"])
+
+    def test_a_year_end_note_does_not_replace_the_balance_sheet_line(self):
+        # Chevron: 0.98 on the balance sheet, 10.9 in the note before 9.9 was
+        # reclassified as long-term.
+        f = sheets(LongTermDebtNoncurrent=39.8, ShortTermBorrowings=0.98,
+                   DebtCurrent={QUARTERS[0]: 12.7, QUARTERS[4]: 10.9},
+                   LongTermDebtCurrent={QUARTERS[0]: 4.0, QUARTERS[4]: 2.3})
+        self.assertAlmostEqual(0.98, F.sheet_on(F.balance_sheets(f), QUARTERS[4])["short"])
+
+    def test_borrowings_that_cannot_be_told_are_na_not_old(self):
+        for why, tags in {
+            "Deere: long-term debt last tagged in 2022": dict(
+                LongTermDebtNoncurrent={self.OLD: 32.0}, DebtCurrent=15.0),
+            "CoreWeave: last tagged two quarters ago": dict(
+                LongTermDebtNoncurrent={q: 17.0 for q in QUARTERS[:-2]}),
+            "DraftKings: the convertibles are not all of it": dict(
+                ConvertibleLongTermNotesPayable=0.9, DebtInstrumentCarryingAmount=2.2),
+            "Super Micro: 4.7 of convertibles, 4.0 of loans": dict(
+                ConvertibleLongTermNotesPayable=4.7, DebtLongtermAndShorttermCombinedAmount=4.0),
+            "a term loan, and nothing else": dict(LoansPayable=3.0),
+        }.items():
+            nd = F.net_debt(sheets(**tags))
+            self.assertIsNone(nd["value"], why)
+            self.assertTrue(nd["debt_unknown"], why)
+            self.assertIn(self.LAST, nd["reason"])
+
+    def test_convertible_notes_that_are_all_the_debt(self):
+        # Plug Power, Datadog, Cloudflare.
+        nd = F.net_debt(sheets(ConvertibleLongTermNotesPayable=0.47, LongTermDebt={self.OLD: 0.004}))
+        self.assertAlmostEqual(0.47, nd["debt"])
+
+    def test_debt_last_reported_as_zero_is_none(self):
+        # Palantir: repaid in 2021, reported as zero, and none since.
+        nd = F.net_debt(sheets(LongTermDebtNoncurrent={self.OLD: 0.0}))
+        self.assertAlmostEqual(-10.0, nd["value"])
+
+    def test_cash_is_from_the_same_sheet_or_it_is_na(self):
+        # SLB's CashAndCashEquivalents ends in 2015; `Cash` goes on.
+        nd = F.net_debt(sheets(cash={self.OLD: 3.2}, Cash=2.6, LongTermDebtNoncurrent=11.0))
+        self.assertAlmostEqual(8.4, nd["value"])
+        nd = F.net_debt(sheets(cash={self.OLD: 3.2}, LongTermDebtNoncurrent=11.0))
+        self.assertIsNone(nd["value"])
+        self.assertTrue(nd["debt_unknown"])
+
+
+class TestBalanceSheetOfTheDay(unittest.TestCase):
     """v5.49: a past day gets the balance sheet the company had then."""
 
-    def _f(self):
-        return facts(us_gaap={
-            "LongTermDebtNoncurrent": concept("USD", [instant_fact("2025-06-30", 100.0),
-                                                      instant_fact("2025-09-30", 140.0),
-                                                      instant_fact("2025-12-31", 150.0)]),
-            "LongTermDebtCurrent": concept("USD", [instant_fact("2025-06-30", 10.0),
-                                                   instant_fact("2025-12-31", 30.0)]),
-            "CashAndCashEquivalentsAtCarryingValue": concept("USD", [instant_fact("2025-12-31", 60.0)])})
+    def setUp(self):
+        self.rows = F.balance_sheets(sheets(
+            LongTermDebtNoncurrent={q: 100.0 + i for i, q in enumerate(QUARTERS)},
+            ShortTermBorrowings={QUARTERS[0]: 5.0, QUARTERS[1]: 5.0}))
 
-    def test_each_metric_through_the_concept_every_reader_uses(self):
-        h = F.balance_history(self._f(), ("long_term_debt", "short_term_debt", "short_investments"))
-        self.assertEqual([r["end"] for r in h["long_term_debt"]], ["2025-06-30", "2025-09-30", "2025-12-31"])
-        self.assertEqual(h["short_investments"], [], "not tagged: an empty series, not an error")
+    def test_a_day_takes_the_last_one_dated_on_or_before_it(self):
+        self.assertEqual(102.0, F.sheet_on(self.rows, "2025-08-15")["long"])
+        self.assertEqual(103.0, F.sheet_on(self.rows, "2025-09-30")["long"], "on its own day")
+        self.assertIsNone(F.sheet_on(self.rows, "2024-12-30"), "nothing before the first")
 
-    def test_a_day_takes_the_last_value_dated_on_or_before_it(self):
-        h = F.balance_history(self._f(), ("long_term_debt", "short_term_debt"))
-        on = F.balance_on(h, "2025-11-15")
-        self.assertEqual(140.0, on["long_term_debt"]["val"])
-        self.assertEqual(10.0, on["short_term_debt"]["val"], "the last one reported, from June")
-        self.assertEqual(150.0, F.balance_on(h, "2025-12-31")["long_term_debt"]["val"], "on its own day")
-        self.assertIsNone(F.balance_on(h, "2025-06-29")["long_term_debt"], "nothing before the first")
+    def test_borrowings_repaid_since_are_gone(self):
+        self.assertEqual(5.0, F.sheet_on(self.rows, "2025-06-29")["short"])
+        self.assertEqual(0.0, F.sheet_on(self.rows, "2025-07-01")["short"])
 
-    def test_a_value_too_old_stands_for_nothing(self):
-        h = F.balance_history(self._f(), ("long_term_debt",))
-        self.assertIsNotNone(F.balance_on(h, "2026-07-19")["long_term_debt"])
-        self.assertIsNone(F.balance_on(h, "2026-07-20")["long_term_debt"],
+    def test_a_sheet_too_old_stands_for_nothing(self):
+        self.assertIsNotNone(F.sheet_on(self.rows, "2027-04-18"))
+        self.assertIsNone(F.sheet_on(self.rows, "2027-04-19"),
                           f"over {F.HISTORY_MAX_AGE_DAYS} days old: a missed filing is a gap, not a guess")
-
-    def test_a_concept_the_filer_stopped_tagging_is_stale(self):
-        # Plug Power: its debt tags stop in 2024 while its balance sheets go on.
-        h = F.balance_history(self._f(), ("long_term_debt", "short_term_debt", "cash"))
-        self.assertEqual([], F.stale_metrics(h, "2026-03-31"))
-        self.assertEqual(["long_term_debt", "short_term_debt", "cash"], F.stale_metrics(h, "2026-09-30"))
-        self.assertEqual([], F.stale_metrics(h, "2028-06-30"), "nothing reported for two years: absent, not stale")
 
 
 class TestPointInTimeSeries(unittest.TestCase):
@@ -967,7 +1073,7 @@ class TestStrictInstantPriority(unittest.TestCase):
             **_instants("ShortTermBorrowings", [100.0] * 4),
             **_instants("OtherShortTermBorrowings", [3.0] * 4),
         })
-        self.assertEqual(F.instant(f, "short_term_debt")["value"], 100.0)
+        self.assertEqual(F.balance_sheets(f)[-1]["short"], 100.0)
 
     def test_synonym_metrics_still_break_ties_on_coverage(self):
         f = facts(us_gaap={

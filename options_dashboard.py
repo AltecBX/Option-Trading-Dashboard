@@ -4338,35 +4338,31 @@ def _credit_shares(symbol: str, bars: list, yahoo_shares):
 def _credit_debt(symbol: str, bars: list, short, long, total):
     """Each day's default point (v5.49): from the balance sheet the company
     filed with the SEC dated on or before that day, not the latest one held
-    for every day. When the SEC history is not current (a filer that stopped
-    tagging its borrowings in the standard fields: Plug Power, Ford) or
-    cannot be read, Yahoo's latest balance sheet stands for every day, and
+    for every day. When the borrowings on its latest one can't be told (a
+    filer that stopped tagging them in the standard fields: Ford, Deere) or
+    it cannot be read, Yahoo's latest balance sheet stands for every day, and
     the card says so.
     -> (point(day) or a number or None, inputs, note or None)"""
     import credit_risk as _cr
     import fundamentals as _fnd
-    names = ("short_term_debt", "long_term_debt")
     last_day = str(bars[-1]["date"])[:10] if bars else date.today().isoformat()
     try:
-        hist = _fnd.balance_history(_fnd.company_facts(symbol) or {}, names)
+        sheets = _fnd.balance_sheets(_fnd.company_facts(symbol))
     except Exception:  # noqa: BLE001
-        hist = {n: [] for n in names}
-    now = _fnd.balance_on(hist, last_day)
-    stale = _fnd.stale_metrics(hist, last_day)
-    if any(now.values()) and not stale:
+        sheets = []
+    now = _fnd.sheet_on(sheets, last_day)
+    if now and now["debt"] is not None:
         def point(day):
-            on = _fnd.balance_on(hist, day)
-            if not any(on.values()):
+            on = _fnd.sheet_on(sheets, day)
+            if not on or on["debt"] is None:
                 return None
-            return _cr.default_point(*(on[n]["val"] if on[n] else None for n in names), None)
-        sheet = max((r for r in now.values() if r), key=lambda r: r["end"])
+            return _cr.default_point(on["short"], on["long"], None)
         return point, {
             "default_point": point(last_day),
             "default_point_basis": "short + ½·long-term debt (KMV)",
             "default_point_source": "sec",
-            "default_point_as_of": sheet["end"], "default_point_form": sheet.get("form"),
-            "debt_short": now["short_term_debt"]["val"] if now["short_term_debt"] else None,
-            "debt_long": now["long_term_debt"]["val"] if now["long_term_debt"] else None,
+            "default_point_as_of": now["end"], "default_point_form": now["form"],
+            "debt_short": now["short"], "debt_long": now["long"],
         }, None
     dp = _cr.default_point(short, long, total)
     inputs = {"default_point": dp,
@@ -4376,8 +4372,8 @@ def _credit_debt(symbol: str, bars: list, short, long, total):
               "debt_short": short, "debt_long": long}
     if dp is None:
         return None, inputs, None
-    why = ("its SEC filings stopped tagging its borrowings in the standard fields"
-           if stale or any(hist.values()) else "its SEC balance sheets couldn't be read")
+    why = ("its latest SEC balance sheet doesn't tag all its borrowings in the standard fields"
+           if now else "its SEC balance sheets couldn't be read")
     return dp, inputs, (f"The default point uses Yahoo's latest balance sheet for every day: {why}, "
                         "so a past day is measured against today's debt.")
 

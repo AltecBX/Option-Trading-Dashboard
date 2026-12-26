@@ -1473,10 +1473,12 @@ def quality_block(symbol: str, facts: dict, btype: dict,
     # 1. Return on invested capital
     comps.append(engine.quality_component(
         "roic",
+        # Borrowings nobody can put a number on are not zero (v5.51).
+        None if nd.get("debt_unknown") else
         engine.roic(op.get("value"), tax_rate, equity.get("value"),
                     nd.get("value")),
         peer_vals("roic_pct"),
-        reason=(op.get("reason") or equity.get("reason")
+        reason=(op.get("reason") or equity.get("reason") or nd.get("reason")
                 or "Operating profit and shareholders' equity are both needed."),
         allowed=engine.allows(btype, "roic")))
 

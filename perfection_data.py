@@ -743,21 +743,17 @@ def _share_counts(symbol: str, t, days: list, closes: list, issues: list):
 def _net_debt_history(symbol: str, fund: dict, last_day: str):
     """Each day's net debt for its EV (v5.49): borrowings less cash and
     short-term investments on the SEC balance sheet dated on or before the
-    day. Yahoo's latest held for every day when that history isn't current
-    (a filer that stopped tagging its borrowings) or can't be read.
+    day. Yahoo's latest held for every day when the latest one's can't be
+    told (a filer that stopped tagging its borrowings) or can't be read.
     -> (net_debt(day) or None, basis)"""
-    names = ("short_term_debt", "long_term_debt", "cash", "short_investments")
     try:
         import fundamentals as _fnd
-        hist = _fnd.balance_history(_fnd.company_facts(symbol) or {}, names)
-        now = _fnd.balance_on(hist, last_day)
-        if (now["short_term_debt"] or now["long_term_debt"]) and not _fnd.stale_metrics(hist, last_day):
+        sheets = _fnd.balance_sheets(_fnd.company_facts(symbol))
+        now = _fnd.sheet_on(sheets, last_day)
+        if now and now["net_debt"] is not None:
             def net_debt(day):
-                on = _fnd.balance_on(hist, day)
-                debt = [on[n]["val"] for n in names[:2] if on[n]]
-                if not debt:
-                    return None
-                return sum(debt) - sum(on[n]["val"] for n in names[2:] if on[n])
+                on = _fnd.sheet_on(sheets, day)
+                return on["net_debt"] if on else None
             return net_debt, "from the SEC balance sheet dated on or before each day"
     except Exception:  # noqa: BLE001
         pass

@@ -161,8 +161,10 @@ class TestCountsAroundTheSplitDay(unittest.TestCase):
 
 class TestNetDebtEachDay(_Base):
     def _sec(self, rows):
-        return {"facts": {"us-gaap": {"LongTermDebtNoncurrent": {"units": {"USD": [
-            {"end": d, "val": v, "filed": d, "form": "10-Q"} for d, v in rows]}}}}}
+        def tag(value):
+            return {"units": {"USD": [{"end": d, "val": value(v), "filed": d, "form": "10-Q"} for d, v in rows]}}
+        return {"facts": {"us-gaap": {"LongTermDebtNoncurrent": tag(lambda v: v),
+                                      "CashAndCashEquivalentsAtCarryingValue": tag(lambda v: 0.0)}}}
 
     def test_each_day_has_the_debt_it_had(self):
         # The company borrows as much as it is worth four months ago: its EV
@@ -179,6 +181,14 @@ class TestNetDebtEachDay(_Base):
         out = self.run_it({"net_debt": 1000e9})
         self.assertLess(abs(out["evs_expansion_180d_pct"]), 5)
         self.assertIn("held at Yahoo's latest", out["note"])
+
+    def test_debt_dropped_from_the_standard_fields_long_ago_is_not_net_cash(self):
+        # Deere: long-term debt last tagged in 2022, cash on every sheet.
+        self.facts = self._sec([(DAY(q), 0.0) for q in IDX[::63]])
+        gaap = self.facts["facts"]["us-gaap"]
+        gaap["LongTermDebtNoncurrent"] = {"units": {"USD": [
+            {"end": "2020-06-30", "val": 900e9, "filed": "2020-08-01", "form": "10-Q"}]}}
+        self.assertIn("held at Yahoo's latest", self.run_it({"net_debt": 1000e9})["note"])
 
 
 if __name__ == "__main__":

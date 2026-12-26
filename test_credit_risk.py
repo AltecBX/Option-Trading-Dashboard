@@ -478,6 +478,26 @@ class TestFiledDebt(_CreditBuild):
         self.assertIn("Yahoo", m["debt_note"])
         self.assertTrue(m["series"], "still drawn, from Yahoo's latest balance sheet")
 
+    def test_debt_moved_to_another_concept_is_followed(self):
+        # Oracle: LongTermDebt ends at zero in 2022, $125 billion goes on
+        # under LongTermNotesAndLoans. Its default point was the $10 billion
+        # of current notes alone.
+        self.facts = self._sec([], [])
+        self.facts["facts"]["us-gaap"] = {
+            "LongTermDebt": {"units": {"USD": [_instant("2022-05-31", 0.0)]}},
+            "LongTermNotesAndLoans": {"units": {"USD": [_instant(self.d1, 100.0), _instant(self.d2, 125.0)]}},
+            "NotesPayableCurrent": {"units": {"USD": [_instant(self.d1, 8.0), _instant(self.d2, 10.0)]}}}
+        i = self.od.build_credit_risk("TEST")["merton"]["inputs"]
+        self.assertEqual("sec", i["default_point_source"])
+        self.assertAlmostEqual(10.0 + 62.5, i["default_point"])
+
+    def test_long_term_debt_dropped_years_ago_falls_back_to_yahoo(self):
+        # Deere: short-term debt on every sheet, long-term last tagged in 2022.
+        self.facts = self._sec([(self.d1, 2.0), (self.d2, 8.0)], [("2019-05-01", 32.0)])
+        m = self.od.build_credit_risk("TEST")["merton"]
+        self.assertEqual("yahoo", m["inputs"]["default_point_source"])
+        self.assertIn("doesn't tag all its borrowings", m["debt_note"])
+
     def test_no_sec_facts_says_where_the_debt_came_from(self):
         out = self.od.build_credit_risk("TEST")
         self.assertEqual("yahoo", out["merton"]["inputs"]["default_point_source"])

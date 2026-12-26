@@ -337,10 +337,11 @@ def member_metrics(symbol: str) -> dict | None:
     da = _fund.metric(facts, "depreciation_amortization")
     equity = _fund.instant(facts, "equity")
     nd = _fund.net_debt(facts)
-    roic_pct = engine.roic(op.get("value"),
-                           engine.effective_tax_rate(tax.get("value"),
-                                                     pretax.get("value")),
-                           equity.get("value"), nd.get("value"))
+    roic_pct = (None if nd.get("debt_unknown") else
+                engine.roic(op.get("value"),
+                            engine.effective_tax_rate(tax.get("value"),
+                                                      pretax.get("value")),
+                            equity.get("value"), nd.get("value")))
     fcf_conversion_pct = (fcf / ni["value"] * 100.0
                           if fcf is not None and ni.get("value")
                           and ni["value"] > 0 else None)
