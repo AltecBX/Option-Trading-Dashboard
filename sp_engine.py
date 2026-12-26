@@ -42,12 +42,13 @@ import time
 from datetime import date
 from pathlib import Path
 
+import market_calendar
 import premium_edge as pe
 import sp_evidence as ev
 import sp_probability as sp
 from metrics import _bs_price
 
-SP_ENGINE_VERSION = "sp-engine-1.0.0"
+SP_ENGINE_VERSION = "sp-engine-1.1.0"      # 1.1: the forecast runs on sessions (v5.51)
 
 STRATEGIES = ("cash_secured_put", "covered_call", "put_credit_spread",
               "call_credit_spread", "iron_condor")
@@ -156,7 +157,7 @@ def _leg_costs(n_legs: int, cfg: dict) -> float:
 def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                      evidence_table: dict | None = None, state: str | None = None,
                      strategies=STRATEGIES, iv_entry_by_row: bool = True,
-                     with_paths: bool = False) -> list[dict]:
+                     with_paths: bool = False, clock=None) -> list[dict]:
     """Every short-premium structure the chain supports inside the seller
     window, each carrying its economics, its separated probabilities at the
     CONTRACT's horizon, and its measured evidence. No gates yet — that is
@@ -164,7 +165,10 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
 
     The early-profit path simulation is expensive and only matters for the
     finalists, so it is off here (`with_paths=False`) and added by
-    `attach_paths` after ranking."""
+    `attach_paths` after ranking.
+
+    `clock` is the moment of the quotes, for how much of today is left; with
+    only the date, the trade is measured from that day's close."""
     spot = _num((chain.get("underlying") or {}).get("last")) or 0.0
     if spot <= 0 or not bars:
         return []
@@ -173,7 +177,10 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
     widths = [spot * float(w) for w in st["spread_widths_frac"]]
     out = []
     for exp, dte in _expirations(chain, now, cfg):
-        h_td = sp.trading_days(dte)
+        # The forecast is per session, so it gets the sessions left and not
+        # 252/365 of the calendar days: Monday to Friday is 4, not 2.8 (v5.51).
+        h_td = max(0.25, market_calendar.sessions_left(clock or now, date.fromisoformat(exp[:10])))
+        f_years = h_td / sp.TD
         sig = sp.sigma_for_horizon(bars, h_td, cfg.get("forecast") or {})
         if not sig:
             continue
@@ -187,22 +194,23 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                 d = _num(r.get("delta"))
                 if d is None or not (band[0] <= abs(d) <= band[1]):
                     continue
-                m = pe.contract_economics(r, spot, side, t_years, sigma_h, cfg, rate=0.0)
+                m = pe.contract_economics(r, spot, side, t_years, sigma_h, cfg, rate=0.0,
+                                          forecast_years=f_years)
                 if m is None:
                     continue
                 ok, why = pe.liquidity_gate(m, cfg)
                 m["liquidity_ok"], m["liquidity_notes"] = ok, why
-                k = abs(math.log(m["strike"] / spot)) / (sigma_h * math.sqrt(t_years))
+                k = abs(math.log(m["strike"] / spot)) / (sigma_h * math.sqrt(f_years))
                 iv_row = m.get("iv") or None
                 probs = sp.contract_probabilities(
                     spot, m["strike"], side, dte, sigma_h, m["credit_exec"],
                     costs_per_share=_leg_costs(1, cfg) + float(cfg["costs"]["slippage_per_share"]),
                     iv_entry=(iv_row if iv_entry_by_row else None),
-                    paths=(with_paths and bool(iv_row)))
+                    paths=(with_paths and bool(iv_row)), sessions=h_td)
                 evid = ev.evidence_for_strike(evidence_table, h_td, k, side, state=state,
                                               kappa=float(cfg["evidence"]["kappa"]))
                 ctx = ev.strike_context(evidence_table, h_td, k, side)
-                shorts.append({**m, "k_sigma": round(k, 3), "sigma_h": sigma_h,
+                shorts.append({**m, "k_sigma": round(k, 3), "sigma_h": sigma_h, "sessions": round(h_td, 2),
                                "sigma_basis": sig["basis"], "probs": probs,
                                "evidence": evid, "excursion": ctx})
             per_side[side] = (rows, shorts)
@@ -214,7 +222,7 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                 if f"{side}_credit_spread" in strategies:
                     seen_wings = set()
                     for w in widths:
-                        sprd = _spread(sym, exp, dte, side, m, rows, spot, t_years, sigma_h, w, cfg)
+                        sprd = _spread(sym, exp, dte, side, m, rows, spot, f_years, sigma_h, w, cfg)
                         # two configured widths can round to the same listed
                         # wing — one structure, not two
                         if sprd and sprd["long_strike"] not in seen_wings:
@@ -268,7 +276,7 @@ def _single(sym, exp, dte, side, kind, m, spot, cfg) -> dict:
             "es99_per_share": (m["probs"] or {}).get("es_99") if m.get("probs") else None,
             "short": m, "quote": _quote_block(m), "probs": m["probs"], "evidence": m["evidence"],
             "excursion": m["excursion"], "k_sigma": m["k_sigma"], "sigma_h": m["sigma_h"],
-            "sigma_basis": m["sigma_basis"], "delta": m["delta"],
+            "sessions": m["sessions"], "sigma_basis": m["sigma_basis"], "delta": m["delta"],
             "dist_pct": m["dist_pct"], "expected_moves_out": m["expected_moves_out"]}
 
 
@@ -280,7 +288,7 @@ def _quote_block(m: dict) -> dict:
             "iv": m.get("iv")}
 
 
-def _spread(sym, exp, dte, side, m, rows, spot, t_years, sigma_h, width_pref, cfg) -> dict | None:
+def _spread(sym, exp, dte, side, m, rows, spot, f_years, sigma_h, width_pref, cfg) -> dict | None:
     k = m["strike"]
     want = k - width_pref if side == "put" else k + width_pref
     best, gap = None, 1e18
@@ -302,14 +310,14 @@ def _spread(sym, exp, dte, side, m, rows, spot, t_years, sigma_h, width_pref, cf
     net = credit - costs
     if credit <= 0.01:
         return None
-    fair_long = _bs_price(spot, best["strike"], t_years, sigma_h, side, r=0.0, q=0.0)
+    fair_long = _bs_price(spot, best["strike"], f_years, sigma_h, side, r=0.0, q=0.0)
     ev_share = m["ev_per_share"] + (fair_long - long_ask) - float(cfg["costs"]["slippage_per_share"])
     max_loss = width - credit
     cap = max_loss * 100.0
     # POP for the spread: profit iff the short leg settles below net credit
     probs = dict(m["probs"] or {})
-    pp = sp.p_profit(spot, k, sigma_h, t_years, side, credit, costs_per_share=costs)
-    pml = sp.p_itm(spot, best["strike"], sigma_h, t_years, side)
+    pp = sp.p_profit(spot, k, sigma_h, f_years, side, credit, costs_per_share=costs)
+    pml = sp.p_itm(spot, best["strike"], sigma_h, f_years, side)
     probs["p_profit"] = round(pp, 4) if pp is not None else None
     probs["p_max_loss"] = round(pml, 4) if pml is not None else None
     return {**_base(sym, exp, dte, f"{side}_credit_spread", spot),
@@ -329,7 +337,8 @@ def _spread(sym, exp, dte, side, m, rows, spot, t_years, sigma_h, width_pref, cf
                                                                  "oi": best.get("openInterest"),
                                                                  "volume": best.get("volume")},
             "probs": probs, "evidence": m["evidence"], "excursion": m["excursion"],
-            "k_sigma": m["k_sigma"], "sigma_h": m["sigma_h"], "sigma_basis": m["sigma_basis"],
+            "k_sigma": m["k_sigma"], "sigma_h": m["sigma_h"], "sessions": m["sessions"],
+            "sigma_basis": m["sigma_basis"],
             "delta": m["delta"], "dist_pct": m["dist_pct"], "expected_moves_out": m["expected_moves_out"]}
 
 
@@ -369,7 +378,7 @@ def _condor(sym, exp, dte, pc, cc, spot, cfg) -> dict:
             "probs": probs, "evidence": pc["evidence"], "evidence_call": cc["evidence"],
             "excursion": pc["excursion"],
             "k_sigma": min(pc["k_sigma"], cc["k_sigma"]), "sigma_h": pc["sigma_h"],
-            "sigma_basis": pc["sigma_basis"],
+            "sessions": pc["sessions"], "sigma_basis": pc["sigma_basis"],
             "delta": pc["delta"], "delta_call": cc["delta"], "dist_pct": pc["dist_pct"],
             "expected_moves_out": min(pc["expected_moves_out"] or 99, cc["expected_moves_out"] or 99)}
 
@@ -774,7 +783,7 @@ def attach_paths(ranked: list[dict], top_n: int = 10, n_paths: int = 2000) -> li
         try:
             paths = sp.profit_path_stats(c["spot"], c["short_strike"], c.get("sigma_h"), iv_entry,
                                          c["dte"], side, short.get("credit_exec") or c["credit"],
-                                         n_paths=n_paths)
+                                         n_paths=n_paths, sessions=c.get("sessions"))
         except Exception:  # noqa: BLE001
             paths = None
         pb["paths"] = paths

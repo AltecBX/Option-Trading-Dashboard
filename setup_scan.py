@@ -54,7 +54,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 
-import market_calendar as _mktcal
+import market_calendar
 import setup_engine as SE
 
 SETUP_SCAN_VERSION = "setup-scan-1.0.0"
@@ -409,13 +409,13 @@ def _swing_read(dates, highs, lows, closes) -> dict:
         return {}
 
 
-def _ladder(chain, exp, side, spot, t_years, erv, cfg, rate):
+def _ladder(chain, exp, side, spot, t_years, erv, cfg, rate, f_years):
     rows = ((chain.get("chains") or {}).get(exp) or {}).get(
         "calls" if side == "call" else "puts") or []
     out = []
     lo, hi = SIDE_DELTA_SCAN
     for r in rows:
-        m = pe.contract_economics(r, spot, side, t_years, erv, cfg, rate)
+        m = pe.contract_economics(r, spot, side, t_years, erv, cfg, rate, forecast_years=f_years)
         if m is None:
             continue
         d = _num(m.get("delta"))
@@ -776,12 +776,14 @@ def analyze(symbol: str, now: date | None = None) -> dict:
                           + ("…" if len(got) > 4 else "") + ".")}
     dte = pe._expiry_dte(exp, now)                            # noqa: SLF001
     t_years = max(1e-6, dte / 365.0)
+    # ExpectedRV is per session, so it runs on the sessions left (v5.51).
+    f_years = max(1e-6, market_calendar.session_years(now, date.fromisoformat(exp[:10])))
     rate = 0.04
 
     # ── the layers ───────────────────────────────────────────────────────
     n_bars = len(Cc)
-    if (_mktcal.is_session(now) and D[-1] < now.isoformat() and now == clock.date()
-            and clock.time() >= _mktcal.SESSION_OPEN):
+    if (market_calendar.is_session(now) and D[-1] < now.isoformat() and now == clock.date()
+            and clock.time() >= market_calendar.SESSION_OPEN):
         bar = _today_bar(sc, symbol, clock, spot)
         if bar:
             D.append(now.isoformat())
@@ -832,10 +834,10 @@ def analyze(symbol: str, now: date | None = None) -> dict:
         # The band only widens where measurement and model agree.
         def model_touch(dist_pct, _up=(side == "call")):
             k = spot * (1 + (dist_pct if _up else -dist_pct) / 100.0)
-            p = pe.touch_prob(spot, k, erv, t_years)
+            p = pe.touch_prob(spot, k, erv, f_years)
             return None if p is None else p * 100.0
 
-        ladder = _ladder(chain, exp, side, spot, t_years, erv, cfg, rate)
+        ladder = _ladder(chain, exp, side, spot, t_years, erv, cfg, rate, f_years)
         ceiling = SE.delta_ceiling(measured_by_side[side], model_touch_pct=model_touch)
         g_probe = SE.gex_context(gex_block, spot,
                                  (spot * (1 + (SE._num(ceiling.get("min_distance_pct")) or 5) / 100.0)

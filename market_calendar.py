@@ -32,6 +32,7 @@ __all__ = [
     "close_time", "session_span", "session_seconds", "is_open",
     "next_session", "previous_session", "describe",
     "weekly_expiry", "is_weekly_expiry", "expiry_friday", "week_finished",
+    "SESSIONS_PER_YEAR", "sessions_left", "session_years", "calendar_years",
 ]
 
 SESSION_OPEN = dtime(9, 30)
@@ -271,3 +272,54 @@ def week_finished(last_bar: date, today: date) -> bool:
     this calendar does not know, and the week counts without it."""
     last = weekly_expiry(expiry_friday(last_bar))
     return last < today and (last_bar >= last or (today - last).days > 3)
+
+
+# ── the two clocks an option runs on (v5.51) ────────────────────────────────
+#
+# A broker's implied volatility is per CALENDAR year: it goes with
+# calendar_years(). A volatility measured on daily bars is per SESSION, scaled
+# by the square root of 252: it goes with session_years(). Crossing them read
+# Monday to Friday as 2.8 sessions of movement instead of 4, and priced a
+# Friday option on a Thursday at four times its worth.
+
+SESSIONS_PER_YEAR = 252.0
+
+
+def _eastern(now: datetime) -> datetime:
+    """Naive New York time. A naive value is taken to be that already."""
+    if now.tzinfo is None:
+        return now
+    from zoneinfo import ZoneInfo
+    return now.astimezone(ZoneInfo("America/New_York")).replace(tzinfo=None)
+
+
+def sessions_left(now, expiry: date) -> float:
+    """Sessions of movement between `now` and the close on `expiry`.
+
+    A datetime counts what is left of today by today's own bell, so half of a
+    1:00 PM day is gone at 11:15. A plain date means "as of that day's close":
+    only the sessions after it. A half day still to come counts as one."""
+    left = 0.0
+    if isinstance(now, datetime):
+        now = _eastern(now)
+        d = now.date()
+        if d <= expiry and is_session(d):
+            bell = datetime.combine(d, close_time(d))
+            left = min(1.0, max(0.0, (bell - now).total_seconds() / session_seconds(d)))
+    else:
+        d = now
+    while d < expiry:
+        d += timedelta(days=1)
+        left += is_session(d)
+    return left
+
+
+def session_years(now, expiry: date) -> float:
+    """Time to expiry for a volatility measured on daily bars."""
+    return sessions_left(now, expiry) / SESSIONS_PER_YEAR
+
+
+def calendar_years(now: datetime, expiry: date) -> float:
+    """Time to expiry for an implied volatility: to the expiry's own close."""
+    bell = datetime.combine(expiry, close_time(expiry))
+    return max(0.0, (bell - _eastern(now)).total_seconds() / 86400.0 / 365.0)

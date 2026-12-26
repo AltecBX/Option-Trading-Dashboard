@@ -235,8 +235,11 @@ def on_chain(sym: str, chain: dict, bars: list, context: dict) -> dict | None:
     tab = evidence_table(sym, bars, cfg)
     state = ev.current_state(bars)
     ctx = _context_for(sym, chain, bars, context)
+    clock = _now()
     cands = E.build_candidates(sym, chain, bars, now, cfg, evidence_table=tab,
-                               state=state["states"][-1])
+                               state=state["states"][-1],
+                               # how much of today is left, when `now` is today
+                               clock=clock if clock.date() == now else None)
     per_mode = {}
     for mode in MODES_ALL:
         event_mode = mode == "event"

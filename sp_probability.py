@@ -21,8 +21,9 @@ touch model with its discrete-monitoring correction, the Student-t and
 empirical alternatives, the path simulation for early profit targets, and
 the invariants that pin all of it.
 
-Conventions (metrics.py): T in years = calendar days / 365; sigma is an
-annualized decimal; vols from bars are √252-annualized. Drift is ZERO for
+Conventions (metrics.py): sigma is an annualized decimal. A vol measured on
+bars is √252-annualized, so its T is sessions / 252; an implied vol's T is
+calendar days / 365 (market_calendar has both clocks, v5.51). Drift is ZERO for
 every real-world probability here — no view on direction is ever baked in.
 """
 from __future__ import annotations
@@ -182,7 +183,9 @@ def sigma_for_horizon(bars, h_td: float, cfg: dict | None = None) -> dict | None
 
 def trading_days(dte_calendar: float) -> float:
     """Calendar days → sessions (252/365), floored at a quarter session so a
-    same-day contract still has a horizon."""
+    same-day contract still has a horizon. An average, for when there is no
+    expiry date to count to: Monday to Friday is 4 sessions, and this says 2.8.
+    With a date, use market_calendar.sessions_left."""
     return max(0.25, float(dte_calendar or 0) * TD / 365.0)
 
 
@@ -392,7 +395,8 @@ def expected_shortfall(spot, strike, sigma, t_years, side, credit, q=0.05) -> fl
 # ── early profit targets: a path model ──────────────────────────────────────
 def profit_path_stats(spot, strike, sigma_real, iv_entry, dte_calendar, side, credit,
                       targets=(0.5, 0.75, 0.9), near_zero_frac=0.10, n_paths=2000,
-                      seed=7, model="lognormal", dof=T_DOF_DEFAULT, rate=0.0) -> dict | None:
+                      seed=7, model="lognormal", dof=T_DOF_DEFAULT, rate=0.0,
+                      sessions=None) -> dict | None:
     """P(the short option loses f of its value before expiry), for each f in
     `targets`, plus P(it becomes nearly worthless), the expected number of
     calendar days to each target GIVEN it is hit, and the share of paths
@@ -412,7 +416,7 @@ def profit_path_stats(spot, strike, sigma_real, iv_entry, dte_calendar, side, cr
     except Exception:  # noqa: BLE001
         return None
     days = max(1, int(round(float(dte_calendar))))
-    steps = max(1, int(round(trading_days(days))))
+    steps = max(1, int(round(sessions or trading_days(days))))
     dt = 1.0 / TD
     rng = np.random.default_rng(seed)
     if model == "student_t":
@@ -501,16 +505,19 @@ def conservative_bound(p_point: float | None, n_eff: int | None, z: float = 1.96
 def contract_probabilities(spot, strike, side, dte_calendar, sigma_h, credit,
                            costs_per_share=0.0, iv_entry=None, lib=None,
                            model="lognormal", monitoring="continuous", paths=True,
-                           dof=T_DOF_DEFAULT, seed=7, tail_table=None) -> dict | None:
+                           dof=T_DOF_DEFAULT, seed=7, tail_table=None,
+                           sessions=None) -> dict | None:
     """The full separated set for one short contract, all labeled.
 
-    `sigma_h` is the horizon volatility (sigma_for_horizon). `lib` is an
+    `sigma_h` is the horizon volatility (sigma_for_horizon), a per-session
+    number: `sessions` is how many are left (market_calendar.sessions_left).
+    `lib` is an
     optional empirical library for the same horizon; when the chosen model
     is empirical and the library is thin the fields come back None with a
     reason, never a substitute."""
     if not all(x and x > 0 for x in (spot, strike, sigma_h)) or dte_calendar is None:
         return None
-    t_years = max(1e-6, float(dte_calendar) / 365.0)
+    t_years = max(1e-6, float(sessions or trading_days(dte_calendar)) / TD)
     kw = {"model": model, "lib": lib, "dof": dof}
     pit = p_itm(spot, strike, sigma_h, t_years, side, **kw)
     z = z_distance(spot, strike, sigma_h, t_years)
@@ -535,7 +542,8 @@ def contract_probabilities(spot, strike, side, dte_calendar, sigma_h, credit,
         "es_99": expected_shortfall(spot, strike, sigma_h, t_years, side, credit, q=0.01),
         "basis": {
             "terminal": (f"model ({model}, drift 0, σ_h {sigma_h:.3f} for "
-                         f"{float(dte_calendar):.0f} calendar days)"),
+                         + (f"{float(sessions):.3g} sessions)" if sessions else
+                            f"{float(dte_calendar):.0f} calendar days)")),
             "touch": (f"model (reflection principle, {monitoring} monitoring"
                       f"{', BGK barrier shift' if monitoring == 'daily' else ''})"),
             "tail": "model (closed-form lognormal expected shortfall)",
@@ -550,5 +558,6 @@ def contract_probabilities(spot, strike, side, dte_calendar, sigma_h, credit,
                                f"standardized windows; 200 needed")
     if paths and iv_entry:
         out["paths"] = profit_path_stats(spot, strike, sigma_h, iv_entry, dte_calendar,
-                                         side, credit, model=model, dof=dof, seed=seed)
+                                         side, credit, model=model, dof=dof, seed=seed,
+                                         sessions=sessions)
     return out
