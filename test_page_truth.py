@@ -23,7 +23,6 @@ os.environ.setdefault("JERRY_NO_NET", "1")
 import test_frame_render as tfr  # noqa: E402  (modules, so their tests are not collected here)
 import test_pattern_levels as pattern_levels  # noqa: E402
 
-_H = tfr.TheFrameStaysOnScreen
 SETTINGS = "weeklyOptionsTimer.settings.v1"
 POSITIONS = "weeklyOptionsTimer.positions.v1"
 
@@ -140,6 +139,7 @@ class Page:
 
 @unittest.skipIf(tfr._why_skip(), tfr._why_skip() or "")
 class ThePageTellsTheTruth(unittest.TestCase):
+    _H = tfr.TheFrameStaysOnScreen      # inside the class: at the top of the file its tests would run again
     setUpClass = classmethod(_H.setUpClass.__func__)
     tearDownClass = classmethod(_H.tearDownClass.__func__)
     _measure = _H._measure
