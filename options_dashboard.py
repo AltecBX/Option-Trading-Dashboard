@@ -9227,6 +9227,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         provided = self.headers.get("X-API-Key", "").strip()
         return hmac.compare_digest(provided.encode("utf-8", "replace"), expected.encode("utf-8", "replace"))
 
+    def _send_broker_down(self, what: str):
+        """Schwab was asked and gave nothing back: an error, never an empty
+        account (v5.51)."""
+        self._send_json({"configured": True,
+                         "error": f"Schwab did not answer when asked for {what}. "
+                                  "Try again in a minute; if it goes on, sign in "
+                                  "again under Manage."}, status=502)
+
     def _send_store_error(self, exc):
         # v5.51: a save that failed is the server's fault (500), a bad request
         # the caller's (400). Neither may read as saved.
@@ -12887,7 +12895,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "reason": "Schwab not configured. Run 'jerry auth' to authenticate.",
                     })
                     return
-                accounts = sc.get_account_numbers() or []
+                accounts = sc.get_account_numbers()
+                if accounts is None:
+                    self._send_broker_down("your account list")
+                    return
                 # Strip raw account numbers from the response. We only
                 # send the hashValue and a masked last-4 derived from
                 # the account number for display.
@@ -12936,8 +12947,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     return
                 payload = sc.get_account_positions(account_hash)
                 if payload is None:
-                    self._send_json({"configured": True, "positions": [],
-                                       "error": "could not fetch account positions"})
+                    self._send_broker_down("this account's positions")
                     return
                 from schwab_client import SchwabClient
                 positions = SchwabClient.normalize_positions(payload)
@@ -12979,12 +12989,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     return
                 from schwab_client import SchwabClient
                 owned = set()
-                for a in (sc.get_account_numbers() or []):
-                    h = a.get("hashValue")
-                    if not h:
-                        continue
-                    payload = sc.get_account_positions(h)
-                    for pos in SchwabClient.normalize_positions(payload or {}):
+                accounts = sc.get_account_numbers()
+                payloads = [sc.get_account_positions(a["hashValue"])
+                            for a in (accounts or []) if a.get("hashValue")]
+                # Half an answer is not the list of what is owned (v5.51).
+                if accounts is None or None in payloads:
+                    self._send_broker_down("what you own")
+                    return
+                for payload in payloads:
+                    for pos in SchwabClient.normalize_positions(payload):
                         t = (pos.get("ticker") or "").upper().strip()
                         if t:
                             owned.add(t)

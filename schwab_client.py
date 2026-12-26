@@ -15,12 +15,14 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 import urllib.error
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -208,6 +210,25 @@ def _load_env() -> dict:
             k, v = line.split("=", 1)
             env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
     return env
+
+
+_OCC_SYMBOL = re.compile(r"^([A-Z0-9./$]{1,6}?) *(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
+
+
+def _parse_occ(symbol) -> dict:
+    """Root, expiry, side and strike of an option symbol such as
+    "NVDA  270115C00200000" (the root is padded to six), {} when it is not
+    one. The positions endpoint gives the strike and expiry nowhere else."""
+    m = _OCC_SYMBOL.match(str(symbol or "").upper().strip())
+    if not m:
+        return {}
+    root, yy, mm, dd, right, strike = m.groups()
+    try:
+        exp = date(2000 + int(yy), int(mm), int(dd)).isoformat()
+    except ValueError:
+        return {}
+    return {"root": root, "expiration": exp, "put_call": "CALL" if right == "C" else "PUT",
+            "strike": int(strike) / 1000.0}
 
 
 def _computed(v, lo: float, hi: float) -> float | None:
@@ -1315,7 +1336,8 @@ class SchwabClient:
                 if abs(qty) < 1e-9:
                     continue
                 avg_price = float(p.get("averagePrice") or 0)
-                if asset_type == "EQUITY":
+                # COLLECTIVE_INVESTMENT is what Schwab calls an ETF.
+                if asset_type in ("EQUITY", "COLLECTIVE_INVESTMENT"):
                     out.append({
                         "ticker": (inst.get("symbol") or "").upper().strip(),
                         "type": "stock",
@@ -1329,15 +1351,18 @@ class SchwabClient:
                     })
                     continue
                 if asset_type == "OPTION":
-                    # Schwab option payload exposes putCall, strikePrice,
-                    # underlyingSymbol, expirationDate (or expirationYear/
-                    # Month/Day fields). Composite parsing: prefer the
-                    # discrete fields when present.
-                    put_call = (inst.get("putCall") or "").upper()
+                    # The discrete fields win when present, but the Trader
+                    # API sends no strike and no expiry: those are only in
+                    # the OCC symbol, and every option used to be dropped
+                    # here for want of them (v5.51).
+                    occ = _parse_occ(inst.get("symbol"))
+                    put_call = (inst.get("putCall") or occ.get("put_call") or "").upper()
                     if put_call not in ("CALL", "PUT"):
                         continue
-                    underlying = (inst.get("underlyingSymbol") or "").upper().strip()
+                    underlying = (inst.get("underlyingSymbol") or occ.get("root") or "").upper().strip()
                     strike = inst.get("strikePrice")
+                    if strike is None:
+                        strike = occ.get("strike")
                     if strike is None:
                         continue
                     exp_iso = None
@@ -1355,6 +1380,7 @@ class SchwabClient:
                         ed_str = inst.get("expirationDate") or ""
                         if ed_str:
                             exp_iso = ed_str[:10]
+                    exp_iso = exp_iso or occ.get("expiration")
                     if not exp_iso:
                         continue
                     # Convert qty: a short option is -contracts. Schwab
