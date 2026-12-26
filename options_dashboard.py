@@ -14931,6 +14931,13 @@ def serve(host: str, port: int, weeks: int, friday_baseline: bool) -> None:
             _strend.start_scheduler()
         except Exception as exc:  # noqa: BLE001
             print(f"[short_trend] scheduler start failed: {exc}", file=sys.stderr)
+    if _HF_AVAILABLE and _hfscan is not None:
+        try:
+            # v5.51: looks for fund filings and crowding changes every half
+            # hour in the day, so their alerts come with the tab closed
+            _hfscan.start_scheduler()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hf_scan] scheduler start failed: {exc}", file=sys.stderr)
     if _SELL_AVAILABLE:
         try:
             # grades every recorded Best Sales recommendation after its expiry

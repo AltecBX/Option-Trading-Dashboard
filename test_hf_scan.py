@@ -1288,6 +1288,64 @@ class TheAlertLayer(Base):
         self.assertLessEqual(len(SC.load_alerts()["sent"]), int(SC._alert_knob("keep_sent")))  # noqa: SLF001
 
 
+class TheBackgroundCheck(Base):
+    """An alert is for someone who is not looking. Until v5.51 nothing ran
+    unless the Hedge Funds tab was open (v5.51)."""
+
+    def setUp(self):
+        super().setUp()
+        self.looks, self.sent, self.at = 0, [], NOW.replace(hour=9)
+        self.funds = {"managers": [], "new_filings": [], "last_sweep": "2026-09-06T08:00:00"}
+
+        def funds_fn():
+            self.looks += 1
+            return self.funds
+        SC.configure(data_dir=self.tmp.name, now_fn=lambda: self.at, funds_fn=funds_fn,
+                     alert_fn=lambda t, m, priority=0: self.sent.append(m) or {"ok": True},
+                     push_ready_fn=lambda: True)
+        self.kicked = []
+        for name in ("_kick", "_kick_report"):
+            p = mock.patch.object(SC, name, lambda name=name: self.kicked.append(name))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_filing_reaches_the_phone_with_no_tab_open(self):
+        self.assertTrue(SC.background_tick())
+        self.funds["new_filings"].append(
+            {"form": "SCHEDULE 13D", "accession": "B1", "manager": "Trian", "key": "trian",
+             "issuer": "Beta", "filed": "2026-09-05", "cik": 2})
+        self.at += timedelta(minutes=30)
+        SC.background_tick()
+        self.at += timedelta(minutes=30)
+        SC.background_tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("_kick", self.kicked, "the Pulse is asked, and refreshes at its own pace")
+
+    def test_the_report_waits_for_this_week_s_board(self):
+        SC.background_tick()
+        self.assertNotIn("_kick_report", self.kicked, "it would build the board a second time")
+        SC._STATE.update(board={"week": SC.week_key(self.at.date())}, as_of=self.at.isoformat())  # noqa: SLF001
+        SC.background_tick()
+        self.assertIn("_kick_report", self.kicked)
+
+    def test_nothing_runs_at_night(self):
+        for hour in (0, 5, 22, 23):
+            self.at = NOW.replace(hour=hour)
+            self.assertFalse(SC.background_tick())
+        self.assertEqual((self.looks, self.kicked), (0, []))
+
+    def test_nothing_runs_without_a_network(self):
+        with mock.patch.dict(os.environ, {"JERRY_NO_NET": "1"}):
+            self.assertFalse(SC.background_tick())
+            SC.start_scheduler()
+        self.assertEqual(self.looks, 0)
+        self.assertFalse([t for t in threading.enumerate() if t.name == "hf-background"])
+
+    def test_the_app_starts_it(self):
+        src = (Path(__file__).parent / "options_dashboard.py").read_text(encoding="utf-8")
+        self.assertTrue("_hfscan.start_scheduler()" in src[src.index("\ndef serve("):])
+
+
 class WhetherAPushCouldActuallyBeDelivered(Base):
     """The sender is injected as a lambda that exists whether or not a
     provider is configured. Treating its presence as proof of a working

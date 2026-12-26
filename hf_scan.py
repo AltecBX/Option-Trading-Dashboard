@@ -36,7 +36,9 @@ HEDGE_FUND_INTEL.md §5b, §5e.
 from __future__ import annotations
 
 import json
+import sys
 import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -2314,3 +2316,50 @@ def alerts() -> dict:
             "kinds": list(_alert_knob("kinds") or AL.DEFAULT_KINDS),
             "cap_per_run": int(_alert_knob("cap_per_run")),
             "note": preview.get("note")}
+
+
+# ── the background check (v5.51) ─────────────────────────────────────────────
+#
+# Both layers refreshed only when somebody opened the tab, so the alerts,
+# which are for the days nobody does, had nothing to go on.
+
+CHECK_FIRST_S = 300           # after boot, when the app's own start-up calls are done
+CHECK_EVERY_S = 1800
+CHECK_HOURS = (6, 22)         # ET. EDGAR's daily index is out about 10 PM: the 6 AM look has it
+_THREAD: threading.Thread | None = None
+
+
+def background_tick() -> bool:
+    """One look by each layer, then the alerts. Every call here is the one
+    the tab makes, so each source is still read only as often as its own
+    refresh setting allows. False when it is not the time to look."""
+    if not S.available() or not CHECK_HOURS[0] <= _now().hour < CHECK_HOURS[1]:
+        return False
+    funds = _funds()
+    board = snapshot()
+    # Not before this week's board and the filings are in: the report would
+    # gather the board a second time, or go out without the funds.
+    if board.get("week") == week_key(_today()) and funds.get("last_sweep"):
+        report()
+    alerts_check()            # also what tries a refused push again
+    return True
+
+
+def _loop() -> None:
+    time.sleep(CHECK_FIRST_S)
+    while True:
+        try:
+            background_tick()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hf_scan] background check failed: {exc}", file=sys.stderr)
+        time.sleep(CHECK_EVERY_S)
+
+
+def start_scheduler() -> None:
+    """Called once, from serve(). Nothing to do without a network."""
+    global _THREAD
+    with _LOCK:
+        if not S.available() or (_THREAD is not None and _THREAD.is_alive()):
+            return
+        _THREAD = threading.Thread(target=_loop, name="hf-background", daemon=True)
+        _THREAD.start()
