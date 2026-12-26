@@ -1039,6 +1039,26 @@ _IMG_SIZES = ("large", "full")
 _IMG_INFLIGHT: set = set()
 
 
+def _posted_on(post_id) -> date | None:
+    """The day a post was made. X writes the time into the post's number."""
+    try:
+        ms = (int(post_id) >> 22) + 1288834974657
+        return datetime.fromtimestamp(ms / 1000.0, timezone.utc).date()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _manual_fits(manual: dict, ref_week: str) -> bool:
+    """May the pasted post stand in for this week? Yes when it names the
+    week; when it names none, only when it was posted in the seven days
+    before that week or during it (v5.51)."""
+    if manual.get("week_start"):
+        return manual["week_start"] == ref_week
+    posted = _posted_on(manual.get("post_id"))
+    monday = date.fromisoformat(ref_week)
+    return posted is None or monday - timedelta(days=7) <= posted < monday + timedelta(days=7)
+
+
 def _image_dir() -> Path | None:
     return (_DATA_DIR / "images") if _DATA_DIR else None
 
@@ -1137,6 +1157,14 @@ def set_manual(url: str | None) -> dict:
     rec = _hydrate_manual(canon, pid)
     if rec.get("error"):
         return {"ok": False, "error": rec["error"]}
+    old = st.get("manual") or {}
+    if old.get("post_id") == pid:
+        # The same post read again (v5.51). What X did not answer this time
+        # keeps what it said before: with X out of reach the week was lost,
+        # and an old calendar was then shown as the current one.
+        if not rec.get("image_url") and old.get("image_url"):
+            rec["image_status"] = old.get("image_status")
+        rec = {**rec, **{k: v for k, v in old.items() if rec.get(k) in (None, [])}}
     with _LOCK:
         st["manual_url"] = canon
         st["manual"] = rec
@@ -1240,9 +1268,10 @@ def get_weekly(week: str | None = None) -> dict:
         showing = ("current" if target == ref_week
                    else "upcoming" if target == upcoming and not week else "history")
     elif target == ref_week:
-        # Current week not verified yet → manual post (even week-unknown),
-        # then the most recent verified past week, clearly labeled.
-        if manual and (manual.get("week_start") in (None, ref_week)):
+        # Current week not verified yet → manual post (even week-unknown,
+        # if it is recent), then the most recent verified past week, clearly
+        # labeled.
+        if manual and _manual_fits(manual, ref_week):
             post, showing = manual, "manual"
         else:
             past = sorted(k for k in weeks_map if k < target)
