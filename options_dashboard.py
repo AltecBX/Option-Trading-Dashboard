@@ -3059,6 +3059,20 @@ def load_earnings_history(symbol: str, weeks: int) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════
 #  Build payload + bake HTML
 # ═══════════════════════════════════════════════════════════════════════════
+def _iv30_rank(symbol: str) -> dict:
+    """Where the stock's latest 30-day IV sits in its own year of them. The
+    pages that price one expiry ranked that expiry's IV against this 30-day
+    history (v5.51): a same-day option's 90% "ranked" 100 on any stock. A
+    reading more than five days old ranks nothing."""
+    hist = _iv_history_load(symbol)
+    last = hist[-1] if hist else {}
+    try:
+        fresh = (_et_today() - date.fromisoformat(str(last.get("date"))[:10])).days <= 5
+    except ValueError:
+        fresh = False
+    return _iv_history_compute_rank(hist, last["iv"] if fresh else None)
+
+
 def _chain_iv30(chain: dict | None) -> float | None:
     """The 30-day IV of a whole chain, by the premium engine's own measure,
     or None. An expiry standing alone counts only near 30 days: the front
@@ -5255,7 +5269,7 @@ def _juice_pivots(symbol, spot):
 _juice.configure(
     schwab_getter=lambda: _schwab(),
     board_getter=lambda: ((_wltable.get_board() if (_WLTABLE_AVAILABLE and _wltable is not None) else {}) or {}),
-    iv_rank_fn=lambda sym, iv: _iv_history_compute_rank(_iv_history_load(sym), iv),
+    iv_rank_fn=lambda sym, _iv: _iv30_rank(sym),
     pivots_fn=_juice_pivots,
 )
 
@@ -8762,11 +8776,9 @@ def build_expected_move(symbol: str, expiry: str = "") -> dict:
     iv_rank = iv_pct = None
     iv_rank_days = 0
     try:
-        if atm_iv:
-            hist = _iv_history_load(symbol)
-            rank = _iv_history_compute_rank(hist, atm_iv)
-            iv_rank, iv_pct = rank.get("iv_rank"), rank.get("iv_pct")
-            iv_rank_days = rank.get("iv_rank_days") or 0
+        rank = _iv30_rank(symbol)
+        iv_rank, iv_pct = rank.get("iv_rank"), rank.get("iv_pct")
+        iv_rank_days = rank.get("iv_rank_days") or 0
     except Exception:
         pass
 

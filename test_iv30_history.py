@@ -99,5 +99,34 @@ class TheIvHistory(unittest.TestCase):
         self.assertEqual(0.60, out["iv30_avg"], "shown, not stored")
 
 
+class OneExpiryIsNotRankedAgainstThirtyDays(unittest.TestCase):
+    """The 0DTE board, the expected-move page and the earnings-risk page each
+    ranked the IV of the one expiry they price against the 30-day history."""
+
+    def hist(self, last_day, n=60):
+        return [{"date": str(last_day - timedelta(days=n - 1 - i)), "iv": 0.20 + 0.10 * i / n} for i in range(n)]
+
+    def rank(self, hist, today):
+        with mock.patch.object(od, "_iv_history_load", return_value=hist), \
+                mock.patch.object(od, "_et_today", return_value=today):
+            return od._iv30_rank("AAPL")
+
+    def test_the_latest_thirty_day_reading_is_ranked(self):
+        day = date(2026, 12, 24)
+        h = self.hist(day)
+        h[-1]["iv"] = 0.25
+        r = self.rank(h, date(2026, 12, 28))
+        self.assertTrue(45 <= r["iv_rank"] <= 60, r)
+        self.assertEqual(60, r["iv_rank_days"])
+
+    def test_an_old_or_missing_reading_ranks_nothing(self):
+        self.assertIsNone(self.rank(self.hist(date(2026, 12, 18)), date(2026, 12, 28))["iv_rank"])
+        self.assertIsNone(self.rank([], date(2026, 12, 28))["iv_rank"])
+
+    def test_the_zero_dte_board_gets_that_one(self):
+        with mock.patch.object(od, "_iv30_rank", return_value={"iv_rank": 41.0, "iv_pct": 40.0}):
+            self.assertEqual(41.0, od._juice._IV_RANK_FN("AAPL", 0.95)["iv_rank"])
+
+
 if __name__ == "__main__":
     unittest.main()

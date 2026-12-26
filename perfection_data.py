@@ -958,11 +958,14 @@ def _chain_block(symbol: str, next_earnings: str | None, issues: list) -> dict:
                                      "pct_of_spot": round(m / spot * 100.0, 2),
                                      "expiry": target}
         # IV percentile from the app's own stored daily IV history.
-        if _IV_HISTORY_LOAD is not None and out.get("atm_iv"):
+        # It holds 30-day readings, so its own latest is what gets ranked, not
+        # this one expiry's IV (v5.51), and only while that is recent.
+        if _IV_HISTORY_LOAD is not None:
             try:
                 hist = _IV_HISTORY_LOAD(symbol)
-                if hist and len(hist) >= 20:
-                    ranks = perfection.pct_rank(out["atm_iv"], [r["iv"] for r in hist], min_n=20)
+                if hist and len(hist) >= 20 and str(hist[-1]["date"])[:10] >= str(
+                        date.today() - timedelta(days=5)):
+                    ranks = perfection.pct_rank(hist[-1]["iv"], [r["iv"] for r in hist], min_n=20)
                     out["iv_percentile"] = perfection._rnd(ranks, 0)
                     out["iv_history_days"] = len(hist)
             except Exception:
