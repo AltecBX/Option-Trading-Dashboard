@@ -1385,7 +1385,7 @@ function PriceChart({ daily, expHigh, expLow, emHigh, emLow, callStrike, putStri
 // and the strip leaves it empty, because a week still running has no
 // finished range to show.
 const WEEK_VB_W = 720;      // viewBox width both SVGs declare
-const WEEK_PAD_L = 48;      // room the y-axis labels need
+const WEEK_PAD_L = 54;      // room the y-axis labels need
 const WEEK_PAD_R = 16;
 function weekSlot(n) { return (WEEK_VB_W - WEEK_PAD_L - WEEK_PAD_R) / (n + 1); }
 function weekX(i, n) { return WEEK_PAD_L + weekSlot(n) * (i + 0.5); }
@@ -1410,8 +1410,81 @@ function _weekRows(rows) {
     .sort((a, b) => a.week_start - b.week_start);
 }
 
-function ReturnsChart({ rows, medianHigh, medianLow, medianClose, currentReturn, colors, earnings }) {
-  const W = WEEK_VB_W, H = 300;
+// ── This week's high and low (v5.52) ───────────────────────────────────────
+// week_extremes.py's answer for the week in progress: whether each end is
+// already in, where it should finish, and the prices the week should not reach.
+function WeekExtremesCard({ data, ticker, price }) {
+  const d = data && data.symbol === ticker ? data : null;
+  if (!d) return null;
+  if (!d.ok) {
+    return (
+      <div className="card wx-card" style={{marginBottom: "var(--row-gap)"}}>
+        <div className="kicker">This week's high and low</div>
+        <div className="wx-note">{d.reason || "The forecast did not load. It will try again."}</div>
+      </div>
+    );
+  }
+  const now = price || d.price;
+  const away = (p) => { const v = (p / now - 1) * 100; return Math.abs(v) < 0.05 ? "here" : fmtPct(v, 1); };
+  const Side = ({ side, name }) => {
+    const s = d[side], up = side === "high";
+    const held = (p) => s.so_far != null && Math.abs(p / s.so_far - 1) < 1e-6;
+    const Row = ({ label, p, tip }) => (
+      <div className="wx-row" title={tip}>
+        <span>{label}</span>
+        {held(p) ? <b className="wx-held">no new {side}</b> : <><b>{fmt$(p)}</b><i>{away(p)}</i></>}
+      </div>
+    );
+    return (
+      <div className={`wx-side ${up ? "up" : "down"}`} data-side={side}>
+        <div className="wx-top">
+          <span className="wx-name">{name}</span>
+          {s.in_pct != null && (
+            <span className="wx-in" title={`The chance the week's ${side} has already printed. Checked on weeks it had never seen: when it says 75%, it happens about 75% of the time.`}>
+              <b>{Math.min(99, Math.max(1, Math.round(s.in_pct)))}%</b> already in
+            </span>
+          )}
+        </div>
+        {s.in_pct != null && <div className="wx-meter"><i style={{width: `${s.in_pct}%`}}></i></div>}
+        {s.so_far != null && (
+          <div className="wx-row"><span>So far, {s.day}</span><b>{fmt$(s.so_far)}</b><i>{away(s.so_far)}</i></div>
+        )}
+        <Row label="Likely end" p={s.likely} tip={`The middle case: half of weeks like this one end with a ${up ? "higher high" : "lower low"} than this, or stay here.`} />
+        <Row label={`1 in 5 go ${up ? "above" : "below"}`} p={s.one_in_5} tip="Weeks like this one get past this price one time in five." />
+        <Row label={`1 in 10 go ${up ? "above" : "below"}`} p={s.one_in_10} tip="Weeks like this one get past this price one time in ten." />
+      </div>
+    );
+  };
+  const r = d.record;
+  return (
+    <div className="card wx-card" style={{marginBottom: "var(--row-gap)"}}>
+      <div className="card-head">
+        <div>
+          <div className="kicker">{d.next_week ? "Next week's" : "This week's"} high and low · {d.sessions_left} session{d.sessions_left === 1 ? "" : "s"} left{d.pace !== "normal" && ` · moving ${d.pace === "hot" ? "more" : "less"} than usual`}</div>
+          <div className="card-title">{d.headline}</div>
+        </div>
+      </div>
+      <div className="wx-sides"><Side side="high" name="High" /><Side side="low" name="Low" /></div>
+      {d.report && <div className="wx-note warn">Reports {d.report.when}. The prices above leave room for {d.report.past >= 3 ? `its last ${d.report.past} report moves` : "a usual report move"}.</div>}
+      {d.report_out && <div className="wx-note warn">A report just came out. The prices above allow for the rest of the move.</div>}
+      {!d.reports_known && <div className="wx-note warn">Report dates did not load. A report this week would need much more room than this.</div>}
+      {d.today_missing && <div className="wx-note warn">Today's high and low have not arrived yet.</div>}
+      <details className="wx-more">
+        <summary>How good is this?</summary>
+        {r ? (
+          <p>On {ticker}'s last {r.weeks} weeks, using only what was known at the time:
+            two days in, the likely end missed by <b>{r.miss_pct.toFixed(1)}%</b> on average, against <b>{r.line_miss_pct.toFixed(1)}%</b> for the dashed line.
+            {r.sure_right_pct != null && <> When it said an end was at least 70% in, that was right <b>{r.sure_right_pct.toFixed(0)}%</b> of the time.</>}
+            {" "}From the start of the week, the 1 in 10 price was passed <b>{r.passed_1_in_10_pct.toFixed(0)}%</b> of the time.</p>
+        ) : <p>{ticker} does not have enough finished weeks to grade it on this stock yet.</p>}
+        <p>It tells you how much room the week has left. It does not find the exact top or bottom, and orders placed at these prices did not fill closer to them than a fixed line did.</p>
+      </details>
+    </div>
+  );
+}
+
+function ReturnsChart({ rows, medianHigh, medianLow, medianClose, currentReturn, colors, earnings, forecast, base }) {
+  const W = WEEK_VB_W, H = 385;
   const padL = WEEK_PAD_L, padR = WEEK_PAD_R, padT = 18, padB = 30;
   const innerW = W - padL - padR, innerH = H - padT - padB;
   const data = useMemo(() => _weekRows(rows), [rows]);
@@ -1435,20 +1508,31 @@ function ReturnsChart({ rows, medianHigh, medianLow, medianClose, currentReturn,
     return out;
   }, [earnings, data]);
 
+  // The week in progress as returns, on the same baseline as the bars.
+  const fc = useMemo(() => {
+    if (!forecast || !forecast.ok || !base) return null;
+    const r = (p) => (p == null ? null : (p / base - 1) * 100);
+    const side = (s) => ({ far: r(s.so_far), likely: r(s.likely), edge: r(s.one_in_10), in: s.in_pct });
+    return { high: side(forecast.high), low: side(forecast.low), next: forecast.next_week };
+  }, [forecast, base]);
+
   const allY = useMemo(() => {
     const ys = data.flatMap(d => [d.high_return, d.low_return, d.close_return]);
     if (medianHigh != null) ys.push(medianHigh);
     if (medianLow != null) ys.push(medianLow);
     if (medianClose != null) ys.push(medianClose);
     if (currentReturn != null) ys.push(currentReturn);
+    if (fc) ys.push(...[fc.high.far, fc.low.far].filter(v => v != null));
     ys.push(0);
     return ys;
-  }, [data, medianHigh, medianLow, medianClose, currentReturn]);
+  }, [data, medianHigh, medianLow, medianClose, currentReturn, fc]);
 
   let yMin = Math.min(...allY), yMax = Math.max(...allY);
   // Exact extremes of the displayed weeks (before padding) — labeled on the
   // axis so the user reads the true best high / worst low at a glance.
   const dataHi = yMax, dataLo = yMin;
+  // Room for the forecast, which is not a record and must not be labelled one.
+  if (fc) { yMin = Math.min(yMin, fc.low.edge); yMax = Math.max(yMax, fc.high.edge); }
   const padY = Math.max((yMax - yMin) * 0.12, 0.5);
   yMin -= padY; yMax += padY;
 
@@ -1593,16 +1677,36 @@ function ReturnsChart({ rows, medianHigh, medianLow, medianClose, currentReturn,
                     fill={nowC} opacity="0.10" />
               <line x1={x} x2={x} y1={padT} y2={padT + innerH}
                     stroke={nowC} strokeWidth="1" strokeDasharray="2 3" opacity="0.6" />
+              {/* v5.52: the week so far as a bar like the others, and the
+                  room its high and low still have: solid to the likely end,
+                  faint to the 1 in 10 price. */}
+              {fc && [["high", colors.up], ["low", colors.down]].map(([k, c]) => {
+                const s = fc[k], from = s.far != null ? s.far : 0;
+                const box = (a, b, o) => (
+                  <rect x={x - barW / 2} width={barW} y={Math.min(yScale(a), yScale(b))}
+                        height={Math.abs(yScale(a) - yScale(b))} fill={c} opacity={o} />
+                );
+                return (
+                  <g key={k} className={`wk-fc wk-fc-${k}`}>
+                    {box(from, s.likely, 0.45)}
+                    {box(s.likely, s.edge, 0.18)}
+                    {s.far != null && <line x1={x - barW / 2} x2={x + barW / 2} y1={yScale(s.far)} y2={yScale(s.far)} stroke={c} strokeWidth="2" />}
+                  </g>
+                );
+              })}
+              {fc && fc.high.far != null && (
+                <line x1={x} x2={x} y1={yScale(fc.high.far)} y2={yScale(fc.low.far)} stroke={nowC} strokeWidth="1.5" />
+              )}
               <circle cx={x} cy={yC} r="5" fill={nowC} stroke="var(--bg-2)" strokeWidth="2" />
               <text x={x} y={padT - 4} className="axis-text" textAnchor="middle"
-                    fill={nowC} style={{fontWeight: 700}}>NOW</text>
+                    fill={nowC} style={{fontWeight: 700}}>{fc && fc.next ? "NEXT" : "NOW"}</text>
             </g>
           );
         })()}
 
         {data.map((d, i) => {
           const stride = Math.max(1, Math.ceil(data.length / 6));
-          if (i % stride !== 0) return null;
+          if (i % stride !== 0 || (data.length - i) * slot < 62) return null;   // clear of the last column's label
           return (
             <text key={i} x={xCenter(i)} y={H - 10} className="axis-text" textAnchor="middle">
               {fmtDate(d.week_start, { month: "short", day: "numeric" })}
@@ -1610,7 +1714,7 @@ function ReturnsChart({ rows, medianHigh, medianLow, medianClose, currentReturn,
           );
         })}
         <text x={xCenter(data.length)} y={H - 10} className="axis-text" textAnchor="middle"
-              fill={nowC} style={{fontWeight: 700}}>now</text>
+              fill={nowC} style={{fontWeight: 700}}>{fc && fc.next ? "next" : "now"}</text>
       </svg>
 
       {hover && hover.kind === "row" && data[hover.i] && (
@@ -1631,7 +1735,14 @@ function ReturnsChart({ rows, medianHigh, medianLow, medianClose, currentReturn,
       {hover && hover.kind === "now" && currentReturn != null && (
         <div className="chart-tooltip small"
              style={{ left: `${(xCenter(data.length) / W) * 100}%` }}>
-          <div className="tt-date" style={{color: nowC}}>This week so far</div>
+          <div className="tt-date" style={{color: nowC}}>{fc && fc.next ? "Next week" : "This week so far"}</div>
+          {fc && [["High", fc.high, colors.up], ["Low", fc.low, colors.down]].map(([n, s, c]) => (
+            <React.Fragment key={n}>
+              {s.far != null && <div className="tt-row"><span>{n} so far</span><b style={{color: c}}>{fmtPct(s.far, 2)}</b></div>}
+              <div className="tt-row"><span>{n}, likely end</span><b style={{color: c}}>{fmtPct(s.likely, 2)}</b></div>
+              <div className="tt-row"><span>{n}, 1 in 10 past</span><b style={{color: c}}>{fmtPct(s.edge, 2)}</b></div>
+            </React.Fragment>
+          ))}
           <div className="tt-row"><span>vs baseline</span>
             <b style={{color: currentReturn >= 0 ? colors.up : colors.down}}>{fmtPct(currentReturn, 2)}</b>
           </div>
@@ -1797,13 +1908,20 @@ function WeeklyRecap({ rows, colors }) {
 // label is the typical Wed daily high vs Tue close, even on weeks where
 // the actual week-high landed Friday. Same logic for the LOW chart with
 // day_low / prior_close.
-function DayBarChart({ rows, colors, mode = "high" }) {
+//
+// With `odds` (v5.52: week_extremes.py's sessions) a bar is instead the chance
+// that THIS week's high or low lands on that day, over what is usual for it.
+// Counting past weeks could not say that: a stock's favourite day came true no
+// more often than the same day does for every stock.
+function DayBarChart({ rows, colors, mode = "high", odds }) {
   const days = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+  const live = odds && odds.length ? days.map(d => odds.find(s => s.day === d) || null) : null;
   const peakKey = mode === "low" ? "low_day_name" : "high_day_name";
   const breakdownKey = mode === "low" ? "low" : "high";
   const fillColor = mode === "low" ? colors.down : colors.up;
 
-  const counts = days.map(d => rows.filter(r => r[peakKey] === d).length);
+  const counts = live ? live.map(s => (s ? s[mode] : 0))
+    : days.map(d => rows.filter(r => r[peakKey] === d).length);
   const max = Math.max(...counts, 1);
 
   const avgPcts = days.map(d => {
@@ -1818,8 +1936,9 @@ function DayBarChart({ rows, colors, mode = "high" }) {
 
   const peakCount = Math.max(...counts);
 
-  const W = 600, H = 232;
-  const padL = 16, padR = 16, padT = 30, padB = 52;
+  // Close to the width it is drawn at, so the text stays readable (v5.52).
+  const W = 380, H = 190;
+  const padL = 6, padR = 6, padT = 28, padB = 46;
   const innerW = W - padL - padR, innerH = H - padT - padB;
   const bw = innerW / days.length * 0.56;
   const gap = innerW / days.length;
@@ -1842,7 +1961,7 @@ function DayBarChart({ rows, colors, mode = "high" }) {
   };
 
   return (
-    <div className="chart-wrap">
+    <div className="chart-wrap dow-wrap">
       <svg viewBox={`0 0 ${W} ${H}`} className="chart-svg dow-chart" >
         <defs>
           <linearGradient id={`${uid}-fill`} x1="0" y1="0" x2="0" y2="1">
@@ -1872,10 +1991,14 @@ function DayBarChart({ rows, colors, mode = "high" }) {
           const y = baseY - h;
           const top = peakCount === counts[i] && counts[i] > 0;
           const avg = avgPcts[i];
-          const avgText = avg == null ? "—" : (avg >= 0 ? "+" : "") + avg.toFixed(2) + "%";
+          const day = live && live[i], usual = day && day[`usual_${mode}`];
+          const avgText = live ? (!day ? "closed" : usual == null ? "" : `usual ${Math.round(usual)}%`)
+            : avg == null ? "—" : (avg >= 0 ? "+" : "") + avg.toFixed(2) + "%";
+          const countText = !live ? counts[i] : !day || (day.state === "done" && counts[i] < 0.5) ? "–"
+            : counts[i] > 0 && counts[i] < 1 ? "<1%" : `${Math.round(counts[i])}%`;
           const expectedSign = mode === "low" ? -1 : 1;
           const inDirection = avg != null && Math.sign(avg) === expectedSign;
-          const labelStyle = avg == null
+          const labelStyle = avg == null || live
             ? { fill: "var(--fg-3)", fontWeight: 500 }
             : inDirection
               ? { fill: fillColor, opacity: top ? 1 : 0.85, fontWeight: top ? 700 : 600 }
@@ -1892,15 +2015,15 @@ function DayBarChart({ rows, colors, mode = "high" }) {
               <text x={x + bw / 2} y={y - 10} textAnchor="middle"
                     fontSize="15" fontFamily="ui-monospace, monospace"
                     style={{fontWeight: top ? 700 : 500, fill: top ? fillColor : "var(--fg-2)"}}>
-                {counts[i]}
+                {countText}
               </text>
-              <text x={x + bw / 2} y={H - 26} textAnchor="middle"
+              <text x={x + bw / 2} y={H - 24} textAnchor="middle"
                     fontSize="15"
                     style={{fontWeight: top ? 700 : 500, fill: top ? fillColor : "var(--fg-2)"}}>
-                {d}
+                {day && day.state === "today" ? "Today" : d}
               </text>
               <text x={x + bw / 2} y={H - 8} textAnchor="middle"
-                    fontFamily="ui-monospace, monospace" fontSize="14"
+                    fontFamily="ui-monospace, monospace" fontSize="11.5"
                     style={labelStyle}>{avgText}</text>
             </g>
           );
@@ -2547,4 +2670,4 @@ function IntradayChart({ data, cap = null }) {
   );
 }
 
-Object.assign(window, { capPriceFormat, coneBand, addShareStrip, CAP_MARGINS, PRICE_MARGINS, CONE_COLOR, MA_COLORS, CapNotes, PriceChart, TVPriceChart, IntradayChart, ReturnsChart, WeeklyRecap, _weekRows, DayBarChart, PLChart, ThetaPanel, attachTouchZoom, fmt$, fmtPct, fmtDate, niceTicks, isCompleteBar, isDrawable, placeGutterLabels, ascendingByTime });
+Object.assign(window, { capPriceFormat, coneBand, addShareStrip, CAP_MARGINS, PRICE_MARGINS, CONE_COLOR, MA_COLORS, CapNotes, PriceChart, TVPriceChart, IntradayChart, ReturnsChart, WeekExtremesCard, WeeklyRecap, _weekRows, DayBarChart, PLChart, ThetaPanel, attachTouchZoom, fmt$, fmtPct, fmtDate, niceTicks, isCompleteBar, isDrawable, placeGutterLabels, ascendingByTime });

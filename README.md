@@ -84,9 +84,12 @@ See `DEPLOY.md` for the full walkthrough. Short version:
 | `hf_alert.py` | Decides which board changes deserve a notification — on a change never a state, never the same event twice, the first run primes and stays silent, and an anonymous alert can never name a fund — pure |
 | `hf_report.py` | The weekly report: the Pulse, the Named Fund Watch and the press assembled into one stored document, with conflicts printed and a compare-with-week-N diff — pure |
 | `tab-spike.jsx` | The Sold Into Strength card near the top of the Trade tab (lazy chunk) |
+| `week_extremes.py` | This week's high and low: the chance each is already in, where it should end, the prices reached 1 time in 5 and 1 in 10, which day it lands on, and its record on the stock — pure |
+| `week_extremes_fit.py` | The study behind it (offline): fits `data/week_extremes.json` and scores it on unseen years and stocks |
 | `stretch_evidence.py` | At the line: what a stock does AFTER it reaches its usual weekly or daily high/low — first-crossing events, outcomes measured from the crossing bar on, both sides, pooled in sigma when thin — pure |
 | `stretch_scan.py` | At the line: the watchman. Free stage 1 off the board, one bounded chain per crossed name, READY/CROSSED with reasons, one alert per symbol/side/expiry remembered across restarts, runs whether or not the tab is open |
 | `tab-stretch.jsx` | The At the line board at the top of the Trade tab, and the "After it reaches the line" card on Analyze (lazy chunk) |
+| `WEEK_EXTREMES.md` | This week's high and low: how the forecast works, how it was tested, what did not work and was left out |
 | `STRETCH.md` | What was measured about waiting for the line (it is a coin flip whether the week closes back inside it), the like-for-like check against selling Monday, what was taken from the outside brief and what was left out |
 | `tab-hedge.jsx` | Hedge Funds tab: the Pulse (aggregate), the Named Fund Watch (per manager) and the Weekly Report, the first two kept apart on purpose (lazy chunk) |
 | `SPIKE_FADE.md` | What was measured about spikes, why sigma is the ruler, and what the feature refuses |

@@ -6,7 +6,7 @@
 // Single source of truth for the app version. The sidebar pill renders
 // this, and index.html's ?v= cache-bust is kept identical to it so there
 // is ONE version number everywhere. Bump both together on each change.
-const APP_VERSION = "5.51";
+const APP_VERSION = "5.52";
 // Published to window because the sidebar version pill renders from a
 // component in app-cards.js and resolves APP_VERSION as a bare global.
 Object.assign(window, {
@@ -3318,6 +3318,28 @@ function App() {
       clearInterval(t);
     };
   }, [chartTF, ticker]);
+  // Where this week's high and low should end (v5.52). It moves with the price
+  // and the clock, so it is asked again every 30 seconds while on screen.
+  const [weekX, setWeekX] = useState(null);
+  useEffect(() => {
+    if (activeTab !== "analyze" && activeTab !== "trade") return undefined;
+    let stop = false;
+    const load = () => sharedJson(apiFetch, `/api/week_extremes?symbol=${encodeURIComponent(ticker)}`, 25 * 1000).then(d => {
+      if (!stop && d && (d.ok || d.reason)) setWeekX(d);
+    }).catch(() => {/* the last answer stays, stamped with its own price */});
+    load();
+    const t = setInterval(skipWhenHidden(load), 30 * 1000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [activeTab, ticker]); // eslint-disable-line react-hooks/exhaustive-deps
+  const weekNow = weekX && weekX.ok && weekX.symbol === ticker ? weekX : null;
+  // The session still to come most likely to hold it, for the sell-timing panel.
+  const likelyDay = side => {
+    const left = weekNow ? weekNow.sessions.filter(s => s.state !== "done") : [];
+    return left.length ? left.reduce((a, b) => b[side] > a[side] ? b : a).day : null;
+  };
   const [weeklyRange, setWeeklyRange] = useState({}); // {symbol: result}
   const [weeklyRangeRunning, setWeeklyRangeRunning] = useState(false);
   const [weeklyRangeAt, setWeeklyRangeAt] = useState(null);
@@ -6762,6 +6784,12 @@ function App() {
     label: "After it reaches the line",
     apiFetch: apiFetch,
     ticker: ticker
+  })), /*#__PURE__*/React.createElement(CardErrorBoundary, {
+    label: "This week's high and low"
+  }, /*#__PURE__*/React.createElement(WeekExtremesCard, {
+    data: weekX,
+    ticker: ticker,
+    price: currentPrice
   })), /*#__PURE__*/React.createElement("div", {
     className: `row ${layout === "swapped" ? "split-1-2" : "split-2-1"}`
   }, /*#__PURE__*/React.createElement("div", {
@@ -6824,9 +6852,11 @@ function App() {
     medianHigh: medianHigh,
     medianLow: medianLow,
     medianClose: medianClose,
-    currentReturn: currReturn,
     colors: chartColors,
-    earnings: liveEarnings
+    currentReturn: weekNow && weekNow.next_week ? (currentPrice / weekNow.base - 1) * 100 : currReturn,
+    earnings: liveEarnings,
+    forecast: weekNow,
+    base: weekNow && weekNow.next_week ? weekNow.base : baselinePrice
   }), /*#__PURE__*/React.createElement(WeeklyRecap, {
     rows: rows,
     colors: chartColors
@@ -6838,12 +6868,13 @@ function App() {
     className: "kicker"
   }, "Day of week"), /*#__PURE__*/React.createElement("div", {
     className: "card-title"
-  }, "When highs and lows land"))), /*#__PURE__*/React.createElement("div", {
+  }, weekNow ? `Chance ${weekNow.next_week ? "next" : "this"} week's high and low land on each day` : "When highs and lows land"))), /*#__PURE__*/React.createElement("div", {
     className: "dow-seclabel dow-seclabel--up"
   }, "High"), /*#__PURE__*/React.createElement(DayBarChart, {
     rows: rows,
     colors: chartColors,
-    mode: "high"
+    mode: "high",
+    odds: weekNow && weekNow.sessions
   }), /*#__PURE__*/React.createElement("div", {
     className: "dow-seclabel dow-seclabel--down",
     style: {
@@ -6852,7 +6883,8 @@ function App() {
   }, "Low"), /*#__PURE__*/React.createElement(DayBarChart, {
     rows: rows,
     colors: chartColors,
-    mode: "low"
+    mode: "low",
+    odds: weekNow && weekNow.sessions
   }), (() => {
     if (!rows.length) return null;
     const days = ["Mon", "Tue", "Wed", "Thu", "Fri"];
@@ -6873,7 +6905,9 @@ function App() {
       return {
         day: d,
         bestHigh: highs.length ? Math.max(...highs) : null,
-        worstLow: lows.length ? Math.min(...lows) : null
+        worstLow: lows.length ? Math.min(...lows) : null,
+        highs: rows.filter(r => r.high_day_name === d).length,
+        lows: rows.filter(r => r.low_day_name === d).length
       };
     });
     // Today's weekday short name (Mon..Fri) for column highlight.
@@ -6897,7 +6931,16 @@ function App() {
     }), days.map(d => /*#__PURE__*/React.createElement("span", {
       key: d,
       className: `dow-extremes-daycol${d === _todayShort ? " today" : ""}`
-    }, d))), /*#__PURE__*/React.createElement("div", {
+    }, d))), weekNow && [["highs", "up"], ["lows", "down"]].map(([k, tone]) => /*#__PURE__*/React.createElement("div", {
+      key: k,
+      className: "dow-extremes-row",
+      title: `How many of the last ${rows.length} weeks had their ${k === "highs" ? "high" : "low"} on each day.`
+    }, /*#__PURE__*/React.createElement("span", {
+      className: `dow-extremes-label ${tone}`
+    }, "Past ", k), extremes.map(e => /*#__PURE__*/React.createElement("span", {
+      key: e.day,
+      className: `dow-extremes-cell${e.day === _todayShort ? " today" : ""}`
+    }, e[k])))), /*#__PURE__*/React.createElement("div", {
       className: "dow-extremes-row"
     }, /*#__PURE__*/React.createElement("span", {
       className: "dow-extremes-label up"
@@ -6912,7 +6955,9 @@ function App() {
       key: e.day,
       className: `dow-extremes-cell down${e.day === _todayShort ? " today" : ""}`
     }, fmt(e.worstLow)))));
-  })(), /*#__PURE__*/React.createElement("div", {
+  })(), weekNow ? /*#__PURE__*/React.createElement("div", {
+    className: "dow-note"
+  }, "A stock's favourite day does not repeat, so the bars come from this week's price and time left.") : /*#__PURE__*/React.createElement("div", {
     className: "dow-footer"
   }, /*#__PURE__*/React.createElement("span", {
     className: "dow-footer-chip up"
@@ -10123,8 +10168,8 @@ function App() {
     baselinePrice: baselinePrice,
     expDate: activeExpDate,
     FRONT_DTE: FRONT_DTE,
-    typicalHighDay: typicalHighDay,
-    typicalLowDay: typicalLowDay,
+    typicalHighDay: likelyDay("high") || typicalHighDay,
+    typicalLowDay: likelyDay("low") || typicalLowDay,
     medianHigh: medianHigh,
     medianLow: medianLow,
     colors: chartColors

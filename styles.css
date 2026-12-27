@@ -3971,6 +3971,36 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
 .dow-footer-chip.down b { color: var(--down); }
 .dow-footer-dot { color: var(--fg-3); }
 
+/* It has its own shape: neither the phone's 220px floor nor a wide card should stretch it. */
+.chart-wrap.dow-wrap { min-height: 0; }
+.chart-svg.dow-chart { min-height: 0 !important; max-height: 260px; }
+.dow-note { margin-top: 14px; font-size: 12.5px; line-height: 1.45; color: var(--fg-2); text-align: center; }
+
+/* This week's high and low (v5.52) */
+.wx-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.wx-side { --wx: var(--up); padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--bg-3); min-width: 0; }
+.wx-side.down { --wx: var(--down); }
+.wx-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.wx-name { font-size: 15px; font-weight: 700; color: var(--wx); }
+.wx-in { font-size: 13px; color: var(--fg-2); }
+.wx-in b { font-family: var(--font-mono); font-size: 24px; line-height: 1.1; color: var(--fg); }
+.wx-meter { height: 6px; margin: 8px 0 6px; border-radius: 999px; overflow: hidden;
+  background: color-mix(in srgb, var(--wx) 16%, transparent); }
+.wx-meter i { display: block; height: 100%; border-radius: inherit; background: var(--wx); }
+.wx-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 62px; align-items: baseline; gap: 10px;
+  padding: 5px 0; font-size: 13px; color: var(--fg-2); }
+.wx-row b { font-family: var(--font-mono); font-weight: 700; color: var(--fg); text-align: right; }
+.wx-row i { font-style: normal; font-family: var(--font-mono); font-size: 12px; color: var(--fg-2); text-align: right; }
+.wx-row b.wx-held { grid-column: 2 / 4; font-family: inherit; font-weight: 600; color: var(--fg-2); }
+.wx-note { margin-top: 10px; font-size: 13px; line-height: 1.45; color: var(--fg-2); }
+.wx-note.warn { color: var(--warn); }
+.wx-more { margin-top: 10px; font-size: 13px; color: var(--fg-2); }
+.wx-more summary { cursor: pointer; width: fit-content; }
+.wx-more p { margin: 6px 0 0; line-height: 1.5; max-width: 78ch; }
+.wx-more b { color: var(--fg); }
+@media (max-width: 560px) { .wx-sides { grid-template-columns: minmax(0, 1fr); } }
+
 /* Basing tool card */
 .basing-card .basing-signal {
   display: inline-block;
