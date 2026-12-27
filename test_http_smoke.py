@@ -255,6 +255,8 @@ for p in [
     f"/api/spike/detail?symbol={S}",
     "/api/spike/status",
     "/api/spike/config",
+    f"/api/week_extremes?symbol={S}",
+    "/api/week_extremes",
     "/api/stretch",
     f"/api/stretch/detail?symbol={S}",
     f"/api/stretch/profile?symbol={S}",

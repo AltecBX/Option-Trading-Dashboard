@@ -2206,7 +2206,7 @@ function PriceChart({
 // and the strip leaves it empty, because a week still running has no
 // finished range to show.
 const WEEK_VB_W = 720; // viewBox width both SVGs declare
-const WEEK_PAD_L = 48; // room the y-axis labels need
+const WEEK_PAD_L = 54; // room the y-axis labels need
 const WEEK_PAD_R = 16;
 function weekSlot(n) {
   return (WEEK_VB_W - WEEK_PAD_L - WEEK_PAD_R) / (n + 1);
@@ -2230,6 +2230,115 @@ function _weekRows(rows) {
     week_start: day(r.week_start)
   })).filter(r => !Number.isNaN(+r.week_start)).sort((a, b) => a.week_start - b.week_start);
 }
+
+// ── This week's high and low (v5.52) ───────────────────────────────────────
+// week_extremes.py's answer for the week in progress: whether each end is
+// already in, where it should finish, and the prices the week should not reach.
+function WeekExtremesCard({
+  data,
+  ticker,
+  price
+}) {
+  const d = data && data.symbol === ticker ? data : null;
+  if (!d) return null;
+  if (!d.ok) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "card wx-card",
+      style: {
+        marginBottom: "var(--row-gap)"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "kicker"
+    }, "This week's high and low"), /*#__PURE__*/React.createElement("div", {
+      className: "wx-note"
+    }, d.reason || "The forecast did not load. It will try again."));
+  }
+  const now = price || d.price;
+  const away = p => {
+    const v = (p / now - 1) * 100;
+    return Math.abs(v) < 0.05 ? "here" : fmtPct(v, 1);
+  };
+  const Side = ({
+    side,
+    name
+  }) => {
+    const s = d[side],
+      up = side === "high";
+    const held = p => s.so_far != null && Math.abs(p / s.so_far - 1) < 1e-6;
+    const Row = ({
+      label,
+      p,
+      tip
+    }) => /*#__PURE__*/React.createElement("div", {
+      className: "wx-row",
+      title: tip
+    }, /*#__PURE__*/React.createElement("span", null, label), held(p) ? /*#__PURE__*/React.createElement("b", {
+      className: "wx-held"
+    }, "no new ", side) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("b", null, fmt$(p)), /*#__PURE__*/React.createElement("i", null, away(p))));
+    return /*#__PURE__*/React.createElement("div", {
+      className: `wx-side ${up ? "up" : "down"}`,
+      "data-side": side
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "wx-top"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "wx-name"
+    }, name), s.in_pct != null && /*#__PURE__*/React.createElement("span", {
+      className: "wx-in",
+      title: `The chance the week's ${side} has already printed. Checked on weeks it had never seen: when it says 75%, it happens about 75% of the time.`
+    }, /*#__PURE__*/React.createElement("b", null, Math.min(99, Math.max(1, Math.round(s.in_pct))), "%"), " already in")), s.in_pct != null && /*#__PURE__*/React.createElement("div", {
+      className: "wx-meter"
+    }, /*#__PURE__*/React.createElement("i", {
+      style: {
+        width: `${s.in_pct}%`
+      }
+    })), s.so_far != null && /*#__PURE__*/React.createElement("div", {
+      className: "wx-row"
+    }, /*#__PURE__*/React.createElement("span", null, "So far, ", s.day), /*#__PURE__*/React.createElement("b", null, fmt$(s.so_far)), /*#__PURE__*/React.createElement("i", null, away(s.so_far))), /*#__PURE__*/React.createElement(Row, {
+      label: "Likely end",
+      p: s.likely,
+      tip: `The middle case: half of weeks like this one end with a ${up ? "higher high" : "lower low"} than this, or stay here.`
+    }), /*#__PURE__*/React.createElement(Row, {
+      label: `1 in 5 go ${up ? "above" : "below"}`,
+      p: s.one_in_5,
+      tip: "Weeks like this one get past this price one time in five."
+    }), /*#__PURE__*/React.createElement(Row, {
+      label: `1 in 10 go ${up ? "above" : "below"}`,
+      p: s.one_in_10,
+      tip: "Weeks like this one get past this price one time in ten."
+    }));
+  };
+  const r = d.record;
+  return /*#__PURE__*/React.createElement("div", {
+    className: "card wx-card",
+    style: {
+      marginBottom: "var(--row-gap)"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "card-head"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    className: "kicker"
+  }, d.next_week ? "Next week's" : "This week's", " high and low \xB7 ", d.sessions_left, " session", d.sessions_left === 1 ? "" : "s", " left", d.pace !== "normal" && ` · moving ${d.pace === "hot" ? "more" : "less"} than usual`), /*#__PURE__*/React.createElement("div", {
+    className: "card-title"
+  }, d.headline))), /*#__PURE__*/React.createElement("div", {
+    className: "wx-sides"
+  }, /*#__PURE__*/React.createElement(Side, {
+    side: "high",
+    name: "High"
+  }), /*#__PURE__*/React.createElement(Side, {
+    side: "low",
+    name: "Low"
+  })), d.report && /*#__PURE__*/React.createElement("div", {
+    className: "wx-note warn"
+  }, "Reports ", d.report.when, ". The prices above leave room for ", d.report.past >= 3 ? `its last ${d.report.past} report moves` : "a usual report move", "."), d.report_out && /*#__PURE__*/React.createElement("div", {
+    className: "wx-note warn"
+  }, "A report just came out. The prices above allow for the rest of the move."), !d.reports_known && /*#__PURE__*/React.createElement("div", {
+    className: "wx-note warn"
+  }, "Report dates did not load. A report this week would need much more room than this."), d.today_missing && /*#__PURE__*/React.createElement("div", {
+    className: "wx-note warn"
+  }, "Today's high and low have not arrived yet."), /*#__PURE__*/React.createElement("details", {
+    className: "wx-more"
+  }, /*#__PURE__*/React.createElement("summary", null, "How good is this?"), r ? /*#__PURE__*/React.createElement("p", null, "On ", ticker, "'s last ", r.weeks, " weeks, using only what was known at the time: two days in, the likely end missed by ", /*#__PURE__*/React.createElement("b", null, r.miss_pct.toFixed(1), "%"), " on average, against ", /*#__PURE__*/React.createElement("b", null, r.line_miss_pct.toFixed(1), "%"), " for the dashed line.", r.sure_right_pct != null && /*#__PURE__*/React.createElement(React.Fragment, null, " When it said an end was at least 70% in, that was right ", /*#__PURE__*/React.createElement("b", null, r.sure_right_pct.toFixed(0), "%"), " of the time."), " ", "From the start of the week, the 1 in 10 price was passed ", /*#__PURE__*/React.createElement("b", null, r.passed_1_in_10_pct.toFixed(0), "%"), " of the time.") : /*#__PURE__*/React.createElement("p", null, ticker, " does not have enough finished weeks to grade it on this stock yet."), /*#__PURE__*/React.createElement("p", null, "It tells you how much room the week has left. It does not find the exact top or bottom, and orders placed at these prices did not fill closer to them than a fixed line did.")));
+}
 function ReturnsChart({
   rows,
   medianHigh,
@@ -2237,10 +2346,12 @@ function ReturnsChart({
   medianClose,
   currentReturn,
   colors,
-  earnings
+  earnings,
+  forecast,
+  base
 }) {
   const W = WEEK_VB_W,
-    H = 300;
+    H = 385;
   const padL = WEEK_PAD_L,
     padR = WEEK_PAD_R,
     padT = 18,
@@ -2265,21 +2376,44 @@ function ReturnsChart({
     });
     return out;
   }, [earnings, data]);
+
+  // The week in progress as returns, on the same baseline as the bars.
+  const fc = useMemo(() => {
+    if (!forecast || !forecast.ok || !base) return null;
+    const r = p => p == null ? null : (p / base - 1) * 100;
+    const side = s => ({
+      far: r(s.so_far),
+      likely: r(s.likely),
+      edge: r(s.one_in_10),
+      in: s.in_pct
+    });
+    return {
+      high: side(forecast.high),
+      low: side(forecast.low),
+      next: forecast.next_week
+    };
+  }, [forecast, base]);
   const allY = useMemo(() => {
     const ys = data.flatMap(d => [d.high_return, d.low_return, d.close_return]);
     if (medianHigh != null) ys.push(medianHigh);
     if (medianLow != null) ys.push(medianLow);
     if (medianClose != null) ys.push(medianClose);
     if (currentReturn != null) ys.push(currentReturn);
+    if (fc) ys.push(...[fc.high.far, fc.low.far].filter(v => v != null));
     ys.push(0);
     return ys;
-  }, [data, medianHigh, medianLow, medianClose, currentReturn]);
+  }, [data, medianHigh, medianLow, medianClose, currentReturn, fc]);
   let yMin = Math.min(...allY),
     yMax = Math.max(...allY);
   // Exact extremes of the displayed weeks (before padding) — labeled on the
   // axis so the user reads the true best high / worst low at a glance.
   const dataHi = yMax,
     dataLo = yMin;
+  // Room for the forecast, which is not a record and must not be labelled one.
+  if (fc) {
+    yMin = Math.min(yMin, fc.low.edge);
+    yMax = Math.max(yMax, fc.high.edge);
+  }
   const padY = Math.max((yMax - yMin) * 0.12, 0.5);
   yMin -= padY;
   yMax += padY;
@@ -2537,6 +2671,35 @@ function ReturnsChart({
         strokeWidth: "1",
         strokeDasharray: "2 3",
         opacity: "0.6"
+      }), fc && [["high", colors.up], ["low", colors.down]].map(([k, c]) => {
+        const s = fc[k],
+          from = s.far != null ? s.far : 0;
+        const box = (a, b, o) => /*#__PURE__*/React.createElement("rect", {
+          x: x - barW / 2,
+          width: barW,
+          y: Math.min(yScale(a), yScale(b)),
+          height: Math.abs(yScale(a) - yScale(b)),
+          fill: c,
+          opacity: o
+        });
+        return /*#__PURE__*/React.createElement("g", {
+          key: k,
+          className: `wk-fc wk-fc-${k}`
+        }, box(from, s.likely, 0.45), box(s.likely, s.edge, 0.18), s.far != null && /*#__PURE__*/React.createElement("line", {
+          x1: x - barW / 2,
+          x2: x + barW / 2,
+          y1: yScale(s.far),
+          y2: yScale(s.far),
+          stroke: c,
+          strokeWidth: "2"
+        }));
+      }), fc && fc.high.far != null && /*#__PURE__*/React.createElement("line", {
+        x1: x,
+        x2: x,
+        y1: yScale(fc.high.far),
+        y2: yScale(fc.low.far),
+        stroke: nowC,
+        strokeWidth: "1.5"
       }), /*#__PURE__*/React.createElement("circle", {
         cx: x,
         cy: yC,
@@ -2553,11 +2716,11 @@ function ReturnsChart({
         style: {
           fontWeight: 700
         }
-      }, "NOW"))
+      }, fc && fc.next ? "NEXT" : "NOW"))
     );
   })(), data.map((d, i) => {
     const stride = Math.max(1, Math.ceil(data.length / 6));
-    if (i % stride !== 0) return null;
+    if (i % stride !== 0 || (data.length - i) * slot < 62) return null; // clear of the last column's label
     return /*#__PURE__*/React.createElement("text", {
       key: i,
       x: xCenter(i),
@@ -2577,7 +2740,7 @@ function ReturnsChart({
     style: {
       fontWeight: 700
     }
-  }, "now")), hover && hover.kind === "row" && data[hover.i] && /*#__PURE__*/React.createElement("div", {
+  }, fc && fc.next ? "next" : "now")), hover && hover.kind === "row" && data[hover.i] && /*#__PURE__*/React.createElement("div", {
     className: "chart-tooltip small",
     style: {
       left: `${xCenter(hover.i) / W * 100}%`
@@ -2619,7 +2782,27 @@ function ReturnsChart({
     style: {
       color: nowC
     }
-  }, "This week so far"), /*#__PURE__*/React.createElement("div", {
+  }, fc && fc.next ? "Next week" : "This week so far"), fc && [["High", fc.high, colors.up], ["Low", fc.low, colors.down]].map(([n, s, c]) => /*#__PURE__*/React.createElement(React.Fragment, {
+    key: n
+  }, s.far != null && /*#__PURE__*/React.createElement("div", {
+    className: "tt-row"
+  }, /*#__PURE__*/React.createElement("span", null, n, " so far"), /*#__PURE__*/React.createElement("b", {
+    style: {
+      color: c
+    }
+  }, fmtPct(s.far, 2))), /*#__PURE__*/React.createElement("div", {
+    className: "tt-row"
+  }, /*#__PURE__*/React.createElement("span", null, n, ", likely end"), /*#__PURE__*/React.createElement("b", {
+    style: {
+      color: c
+    }
+  }, fmtPct(s.likely, 2))), /*#__PURE__*/React.createElement("div", {
+    className: "tt-row"
+  }, /*#__PURE__*/React.createElement("span", null, n, ", 1 in 10 past"), /*#__PURE__*/React.createElement("b", {
+    style: {
+      color: c
+    }
+  }, fmtPct(s.edge, 2))))), /*#__PURE__*/React.createElement("div", {
     className: "tt-row"
   }, /*#__PURE__*/React.createElement("span", null, "vs baseline"), /*#__PURE__*/React.createElement("b", {
     style: {
@@ -2834,16 +3017,23 @@ function WeeklyRecap({
 // label is the typical Wed daily high vs Tue close, even on weeks where
 // the actual week-high landed Friday. Same logic for the LOW chart with
 // day_low / prior_close.
+//
+// With `odds` (v5.52: week_extremes.py's sessions) a bar is instead the chance
+// that THIS week's high or low lands on that day, over what is usual for it.
+// Counting past weeks could not say that: a stock's favourite day came true no
+// more often than the same day does for every stock.
 function DayBarChart({
   rows,
   colors,
-  mode = "high"
+  mode = "high",
+  odds
 }) {
   const days = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+  const live = odds && odds.length ? days.map(d => odds.find(s => s.day === d) || null) : null;
   const peakKey = mode === "low" ? "low_day_name" : "high_day_name";
   const breakdownKey = mode === "low" ? "low" : "high";
   const fillColor = mode === "low" ? colors.down : colors.up;
-  const counts = days.map(d => rows.filter(r => r[peakKey] === d).length);
+  const counts = live ? live.map(s => s ? s[mode] : 0) : days.map(d => rows.filter(r => r[peakKey] === d).length);
   const max = Math.max(...counts, 1);
   const avgPcts = days.map(d => {
     const vals = [];
@@ -2855,12 +3045,14 @@ function DayBarChart({
     return vals.reduce((a, b) => a + b, 0) / vals.length;
   });
   const peakCount = Math.max(...counts);
-  const W = 600,
-    H = 232;
-  const padL = 16,
-    padR = 16,
-    padT = 30,
-    padB = 52;
+
+  // Close to the width it is drawn at, so the text stays readable (v5.52).
+  const W = 380,
+    H = 190;
+  const padL = 6,
+    padR = 6,
+    padT = 28,
+    padB = 46;
   const innerW = W - padL - padR,
     innerH = H - padT - padB;
   const bw = innerW / days.length * 0.56;
@@ -2879,7 +3071,7 @@ function DayBarChart({
     return `M${x},${baseY} L${x},${y + r} Q${x},${y} ${x + r},${y}` + ` L${x + w - r},${y} Q${x + w},${y} ${x + w},${y + r}` + ` L${x + w},${baseY} Z`;
   };
   return /*#__PURE__*/React.createElement("div", {
-    className: "chart-wrap"
+    className: "chart-wrap dow-wrap"
   }, /*#__PURE__*/React.createElement("svg", {
     viewBox: `0 0 ${W} ${H}`,
     className: "chart-svg dow-chart"
@@ -2943,10 +3135,13 @@ function DayBarChart({
     const y = baseY - h;
     const top = peakCount === counts[i] && counts[i] > 0;
     const avg = avgPcts[i];
-    const avgText = avg == null ? "—" : (avg >= 0 ? "+" : "") + avg.toFixed(2) + "%";
+    const day = live && live[i],
+      usual = day && day[`usual_${mode}`];
+    const avgText = live ? !day ? "closed" : usual == null ? "" : `usual ${Math.round(usual)}%` : avg == null ? "—" : (avg >= 0 ? "+" : "") + avg.toFixed(2) + "%";
+    const countText = !live ? counts[i] : !day || day.state === "done" && counts[i] < 0.5 ? "–" : counts[i] > 0 && counts[i] < 1 ? "<1%" : `${Math.round(counts[i])}%`;
     const expectedSign = mode === "low" ? -1 : 1;
     const inDirection = avg != null && Math.sign(avg) === expectedSign;
-    const labelStyle = avg == null ? {
+    const labelStyle = avg == null || live ? {
       fill: "var(--fg-3)",
       fontWeight: 500
     } : inDirection ? {
@@ -2977,21 +3172,21 @@ function DayBarChart({
         fontWeight: top ? 700 : 500,
         fill: top ? fillColor : "var(--fg-2)"
       }
-    }, counts[i]), /*#__PURE__*/React.createElement("text", {
+    }, countText), /*#__PURE__*/React.createElement("text", {
       x: x + bw / 2,
-      y: H - 26,
+      y: H - 24,
       textAnchor: "middle",
       fontSize: "15",
       style: {
         fontWeight: top ? 700 : 500,
         fill: top ? fillColor : "var(--fg-2)"
       }
-    }, d), /*#__PURE__*/React.createElement("text", {
+    }, day && day.state === "today" ? "Today" : d), /*#__PURE__*/React.createElement("text", {
       x: x + bw / 2,
       y: H - 8,
       textAnchor: "middle",
       fontFamily: "ui-monospace, monospace",
-      fontSize: "14",
+      fontSize: "11.5",
       style: labelStyle
     }, avgText));
   })));
@@ -3925,6 +4120,7 @@ Object.assign(window, {
   TVPriceChart,
   IntradayChart,
   ReturnsChart,
+  WeekExtremesCard,
   WeeklyRecap,
   _weekRows,
   DayBarChart,

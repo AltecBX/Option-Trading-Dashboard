@@ -25,6 +25,7 @@ needs real-sized data in the test.
 from __future__ import annotations
 
 import json
+import re
 import os
 import socket
 import subprocess
@@ -220,6 +221,19 @@ def _why_skip() -> str | None:
             why = "no chromium build (python3 -m playwright install chromium)"
     _SKIP.append(why)
     return why
+
+
+def week_answer(symbol, base, now, moves, price, reports=()):
+    """week_extremes.build's own answer for a stock that closed last week at
+    `base` and has moved `moves` (open, high, low, close as multiples of it)
+    each day since."""
+    import test_week_extremes as T
+    import week_extremes
+    hist = T.history()
+    k = base / hist[-1]["close"]
+    bars = [{**b, **{f: b[f] * k for f in ("open", "high", "low", "close")}} for b in hist]
+    bars += [T.day(T.MON + timedelta(days=i), *(base * v for v in m)) for i, m in enumerate(moves)]
+    return week_extremes.build(symbol, bars, price, now, reports)
 
 
 def sell_payload(symbol="DELL", strikes=range(82, 119), last_only=False):
@@ -740,7 +754,7 @@ class TheFrameStaysOnScreen(unittest.TestCase):
                  quotes=None, tab_order=None, setup_board=None, live=None, uw=None,
                  buyers=None, report_card=None, hotlist=None, debt=None, daily_history=None,
                  share_history=None, swings=None, intraday=None, credit_risk=None,
-                 ewhispers=None, push=None, crush=None):
+                 ewhispers=None, push=None, crush=None, week_x=None):
         """Open the app with a production-sized news feed and measure the
         frame. Returns (geometry, page errors)."""
         from playwright.sync_api import sync_playwright
@@ -789,6 +803,7 @@ class TheFrameStaysOnScreen(unittest.TestCase):
         self._ewhispers = ewhispers
         self._push = push
         self._crush = crush
+        self._week_x = week_x           # v5.52: this week's high and low
         self.ewhispers_urls = []
         pw = sync_playwright().start()
         self.addCleanup(pw.stop)        # left open by a failure, it fails every test after it (v5.51)
@@ -828,6 +843,9 @@ class TheFrameStaysOnScreen(unittest.TestCase):
                 return
             if self._crush is not None and "/api/earnings_iv_crush" in url:
                 r.fulfill(status=200, content_type="application/json", body=json.dumps(self._crush))
+                return
+            if self._week_x is not None and "/api/week_extremes" in url:
+                r.fulfill(status=200, content_type="application/json", body=json.dumps(self._week_x))
                 return
             if self._push is not None and "/api/push/status" in url:
                 r.fulfill(status=200, content_type="application/json", body=json.dumps(self._push))
@@ -4530,6 +4548,57 @@ class TheFrameStaysOnScreen(unittest.TestCase):
             self.assertEqual(out["recapBars"], sorted(
                 out["recapBars"], key=lambda w: _dt_key(w)),
                 f"the strip drew raw rows out of order: {out['recapBars']}")
+        finally:
+            self._close(handles)
+
+    def _week_page(self, answer_kw, width=1440, **kw):
+        pay = sell_payload()
+        base, spot = pay["current"]["baseline"], pay["current"]["current"]
+        ans = week_answer("DELL", base, price=spot, **answer_kw)
+        _, errors, handles = self._measure(width, 1000, tab="analyze", ticker_payload=pay, week_x=ans,
+                                           quotes={"DELL": spot}, **kw)
+        self.assertEqual(errors, [], f"the page threw: {errors[:2]}")
+        page = handles[1].contexts[0].pages[0]
+        page.wait_for_selector(".wx-card", timeout=15000)
+        return ans, page, handles
+
+    def test_this_weeks_high_and_low(self):
+        """v5.52: the card, the NOW bar and the day chances are one answer."""
+        now = datetime(2026, 12, 16, 11, 30)
+        for width in (1440, 390):
+            ans, page, handles = self._week_page(
+                dict(now=now, moves=[(1, 1.09, .995, 1.05), (1.05, 1.06, 1.0, 1.01), (1.01, 1.02, .97, 1.0)]), width)
+            try:
+                out = page.evaluate("""() => {
+                  const t = (q) => [...document.querySelectorAll(q)].map(e => e.textContent.trim());
+                  const card = document.querySelector('.wx-card');
+                  return {title: t('.wx-card .card-title')[0], ins: t('.wx-in b'), kicker: t('.wx-card .kicker')[0],
+                    sides: t('.wx-side'), fc: document.querySelectorAll('.wk-fc').length,
+                    bars: [...document.querySelectorAll('.dow-chart')].map(c => [...c.querySelectorAll('text')].map(e => e.textContent)),
+                    past: t('.dow-extremes-label'), note: t('.dow-note').length, cluster: t('.dow-footer').length,
+                    over: card.scrollWidth - card.clientWidth};
+                }""")
+                self.assertEqual(ans["headline"], out["title"])
+                self.assertIn("3 sessions left", out["kicker"])
+                self.assertEqual([f"{round(ans[s]['in_pct'])}%" for s in ("high", "low")], out["ins"])
+                self.assertIn("So far, Mon", out["sides"][0])
+                self.assertEqual(2, out["fc"], "the NOW column draws the room left on both sides")
+                for side, texts in zip(("high", "low"), out["bars"]):
+                    self.assertIn("Today", texts)
+                    self.assertIn(f"{round(ans['sessions'][4][side])}%", texts)
+                    self.assertTrue(any(x.startswith("usual ") for x in texts), texts)
+                self.assertEqual(["Past highs", "Past lows", "Best high", "Worst low"], out["past"])
+                self.assertEqual((1, 0), (out["note"], out["cluster"]))
+                self.assertLessEqual(out["over"], 0, f"the card overflows at {width}")
+            finally:
+                self._close(handles)
+
+    def test_the_weekend_shows_next_week(self):
+        _, page, handles = self._week_page(dict(now=datetime(2026, 12, 12, 10), moves=[]))
+        try:
+            self.assertIn("Next week's high and low", page.text_content(".wx-card .kicker"))
+            self.assertEqual(0, page.locator(".wx-in").count(), "nothing is in before the week starts")
+            self.assertEqual(1, page.locator("svg text").filter(has_text=re.compile("^NEXT$")).count())
         finally:
             self._close(handles)
 

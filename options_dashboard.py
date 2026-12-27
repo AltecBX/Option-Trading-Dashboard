@@ -1312,6 +1312,71 @@ def load_daily(symbol: str, days: int = 90) -> list[dict]:
     return rows[-days:] if len(rows) > days else rows
 
 
+_WEEKX_BARS: dict = {}       # symbol -> (read at, bars), kept only while Yahoo is the source
+_WEEKX_RECORD: dict = {}     # (symbol, last finished day, reports) -> its record on this stock
+
+
+def _report_times(symbol: str) -> list | None:
+    """Past and coming report times, New York time without a zone. None when
+    they are not known: Yahoo answers a refusal with an empty list too, and
+    only a fund truly has none."""
+    try:
+        frame = _earnings_dates(symbol)
+    except Exception as exc:  # noqa: BLE001
+        _log_warn(symbol, "report times", exc)
+        return None
+    if frame is None or frame.empty:
+        kind = str((_ticker_info(symbol, max_wait=0) or {}).get("quoteType") or "").upper()
+        return [] if kind in ("ETF", "INDEX", "MUTUALFUND") else None
+    return [(d.tz_convert(_ET).tz_localize(None) if d.tzinfo else d).to_pydatetime() for d in frame.index]
+
+
+def week_extremes_for(symbol: str) -> dict:
+    """Where this week's high and low should end (week_extremes.py), from
+    daily history with today's range and price taken off the live quote."""
+    import week_extremes as wx
+    symbol = symbol.upper().strip()
+    now = datetime.now(_ET).replace(tzinfo=None)
+    sc = _schwab()
+    # Schwab's history is cached by its client. Yahoo's is not, and the page
+    # asks every 30 seconds.
+    held = _WEEKX_BARS.get(symbol) if sc is None else None
+    if held and time.time() - held[0] < 600:
+        bars = held[1]
+    else:
+        bars = [{**b, "date": str(b["date"])[:10]} for b in load_daily(symbol, 820)]
+        if sc is None and bars:
+            if len(_WEEKX_BARS) > 200:
+                _WEEKX_BARS.clear()
+            _WEEKX_BARS[symbol] = (time.time(), bars)
+    q = ((sc.get_quotes([symbol]) or {}).get(symbol) if sc is not None else None) or {}
+
+    def at(ms):
+        return datetime.fromtimestamp(ms / 1000, _ET).replace(tzinfo=None) if ms else None
+
+    price, price_time = q.get("last"), at(q.get("trade_time_ms"))
+    # The history is kept ten minutes: today's bar takes the quote's range.
+    rt = at(q.get("regular_trade_ms"))
+    if bars and rt and rt.date() == now.date() and bars[-1]["date"] == now.date().isoformat():
+        b = bars[-1]
+        for v in (q.get("high"), q.get("regular_last")):
+            b["high"] = max(b["high"], float(v or 0))
+        for v in (q.get("low"), q.get("regular_last")):
+            b["low"] = min(b["low"], float(v)) if v and float(v) > 0 else b["low"]
+        b["close"] = float(q.get("regular_last") or b["close"])
+    reports = _report_times(symbol)
+    out = wx.build(symbol, bars, price, now, reports, record=False, price_time=price_time)
+    if out.get("ok"):
+        key = (symbol, now.date().isoformat(), len(bars), len(reports or ()))
+        if key not in _WEEKX_RECORD:
+            if len(_WEEKX_RECORD) > 500:
+                _WEEKX_RECORD.clear()
+            _WEEKX_RECORD[key] = wx.track_record(
+                wx.model(), wx.clean(bars), {wx.reaction_date(r) for r in reports or ()}, now.date())
+        out["record"] = _WEEKX_RECORD[key]
+    return out
+
+
 _UW_DOWN = ("Unusual Whales did not answer, so today's options flow is unavailable. "
             "That says nothing about how busy the tape is.")
 
@@ -11546,6 +11611,17 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 _log_warn(None, "api/live", exc)
                 self._send_json({"error": str(exc)}, status=500)
+            return
+        if parsed.path == "/api/week_extremes":
+            sym = (parse_qs(parsed.query).get("symbol", [""])[0] or "").strip().upper()
+            if not sym:
+                self._send_json({"ok": False, "error": "symbol required"}, status=400)
+                return
+            try:
+                self._send_json(week_extremes_for(sym), no_store=True)
+            except Exception as exc:  # noqa: BLE001
+                _log_warn(sym, "api/week_extremes", exc)
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
         if parsed.path == "/api/stretch" or parsed.path.startswith("/api/stretch/"):
             if not _STRETCH_AVAILABLE:

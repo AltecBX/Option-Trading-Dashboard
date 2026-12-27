@@ -7132,3 +7132,26 @@ and walked tab by tab, as a desktop and as a phone, light and dark: no page
 errors, nothing wider than the screen. Not checked live: Schwab and Unusual
 Whales, which need keys that only the server has. Their field names come from
 their own documentation.
+
+## v5.52 — This week's high and low: how much room is left
+
+Jerry, on Weekly returns history and Day of week: "make it 10x better. Keep it
+very simple yet much more powerful under the hood."
+
+- **A new card** says in one line whether the week's high and low are in, with
+  the chance of each, the likely end, and the prices passed 1 time in 5 and 1
+  in 10. It moves with the price and the clock (`/api/week_extremes`, every 30
+  seconds on screen).
+- **Weekly returns history** draws this week as a bar like the others, with
+  the room it still has on each side. It was a single dot.
+- **Day of week** shows the chance this week's high and low land on each day,
+  beside what is usual. The old counts are in the table below. "Highs cluster
+  Friday" is gone: a stock's favourite day does not repeat.
+- **Sell timing** (the premium curve) takes its target day from the same
+  forecast.
+- **The engine** (`week_extremes.py`) is measured on ten years of daily and
+  two of hourly prices, and graded on years and stocks it never saw. The card
+  shows its record on the stock in view, good or bad. `WEEK_EXTREMES.md` has
+  the method, the scores, and what was tried and left out.
+- It does not find the exact top. Orders at its prices filled no closer to it
+  than a fixed line did, and the card says so.

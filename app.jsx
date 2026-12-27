@@ -5,7 +5,7 @@
 // Single source of truth for the app version. The sidebar pill renders
 // this, and index.html's ?v= cache-bust is kept identical to it so there
 // is ONE version number everywhere. Bump both together on each change.
-const APP_VERSION = "5.51";
+const APP_VERSION = "5.52";
 // Published to window because the sidebar version pill renders from a
 // component in app-cards.js and resolves APP_VERSION as a bare global.
 Object.assign(window, { APP_VERSION });
@@ -2670,6 +2670,25 @@ function App() {
     const t = setInterval(skipWhenHidden(load), 30 * 1000);
     return () => { stop = true; clearInterval(t); };
   }, [chartTF, ticker]);
+  // Where this week's high and low should end (v5.52). It moves with the price
+  // and the clock, so it is asked again every 30 seconds while on screen.
+  const [weekX, setWeekX] = useState(null);
+  useEffect(() => {
+    if (activeTab !== "analyze" && activeTab !== "trade") return undefined;
+    let stop = false;
+    const load = () => sharedJson(apiFetch, `/api/week_extremes?symbol=${encodeURIComponent(ticker)}`, 25 * 1000)
+      .then(d => { if (!stop && d && (d.ok || d.reason)) setWeekX(d); })
+      .catch(() => { /* the last answer stays, stamped with its own price */ });
+    load();
+    const t = setInterval(skipWhenHidden(load), 30 * 1000);
+    return () => { stop = true; clearInterval(t); };
+  }, [activeTab, ticker]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const weekNow = weekX && weekX.ok && weekX.symbol === ticker ? weekX : null;
+  // The session still to come most likely to hold it, for the sell-timing panel.
+  const likelyDay = (side) => {
+    const left = weekNow ? weekNow.sessions.filter(s => s.state !== "done") : [];
+    return left.length ? left.reduce((a, b) => (b[side] > a[side] ? b : a)).day : null;
+  };
   const [weeklyRange, setWeeklyRange] = useState({}); // {symbol: result}
   const [weeklyRangeRunning, setWeeklyRangeRunning] = useState(false);
   const [weeklyRangeAt, setWeeklyRangeAt] = useState(null);
@@ -5435,6 +5454,10 @@ function App() {
                    apiFetch={apiFetch} ticker={ticker} />
         </CardErrorBoundary>
 
+        <CardErrorBoundary label="This week's high and low">
+          <WeekExtremesCard data={weekX} ticker={ticker} price={currentPrice} />
+        </CardErrorBoundary>
+
         {/* Two charts row */}
         <div className={`row ${layout === "swapped" ? "split-1-2" : "split-2-1"}`}>
           <div className="card">
@@ -5466,8 +5489,10 @@ function App() {
               </div>
             </div>
             <ReturnsChart rows={rows} medianHigh={medianHigh} medianLow={medianLow}
-                          medianClose={medianClose} currentReturn={currReturn} colors={chartColors}
-                          earnings={liveEarnings} />
+                          medianClose={medianClose} colors={chartColors}
+                          currentReturn={weekNow && weekNow.next_week ? (currentPrice / weekNow.base - 1) * 100 : currReturn}
+                          earnings={liveEarnings} forecast={weekNow}
+                          base={weekNow && weekNow.next_week ? weekNow.base : baselinePrice} />
             {/* v5.12: the chart used to end here and leave ~200px of empty
                 card under it. This is what those weeks say that the bars
                 cannot: consistency, range, whether ranges are opening up,
@@ -5478,13 +5503,15 @@ function App() {
             <div className="card-head">
               <div>
                 <div className="kicker">Day of week</div>
-                <div className="card-title">When highs and lows land</div>
+                <div className="card-title">{weekNow
+                  ? `Chance ${weekNow.next_week ? "next" : "this"} week's high and low land on each day`
+                  : "When highs and lows land"}</div>
               </div>
             </div>
             <div className="dow-seclabel dow-seclabel--up">High</div>
-            <DayBarChart rows={rows} colors={chartColors} mode="high" />
+            <DayBarChart rows={rows} colors={chartColors} mode="high" odds={weekNow && weekNow.sessions} />
             <div className="dow-seclabel dow-seclabel--down" style={{marginTop: 14}}>Low</div>
-            <DayBarChart rows={rows} colors={chartColors} mode="low" />
+            <DayBarChart rows={rows} colors={chartColors} mode="low" odds={weekNow && weekNow.sessions} />
             {(() => {
               if (!rows.length) return null;
               const days = ["Mon", "Tue", "Wed", "Thu", "Fri"];
@@ -5506,6 +5533,8 @@ function App() {
                   day: d,
                   bestHigh: highs.length ? Math.max(...highs) : null,
                   worstLow: lows.length  ? Math.min(...lows)  : null,
+                  highs: rows.filter(r => r.high_day_name === d).length,
+                  lows: rows.filter(r => r.low_day_name === d).length,
                 };
               });
               // Today's weekday short name (Mon..Fri) for column highlight.
@@ -5526,6 +5555,15 @@ function App() {
                             className={`dow-extremes-daycol${d === _todayShort ? " today" : ""}`}>{d}</span>
                     ))}
                   </div>
+                  {weekNow && [["highs", "up"], ["lows", "down"]].map(([k, tone]) => (
+                    <div key={k} className="dow-extremes-row" title={`How many of the last ${rows.length} weeks had their ${k === "highs" ? "high" : "low"} on each day.`}>
+                      <span className={`dow-extremes-label ${tone}`}>Past {k}</span>
+                      {extremes.map(e => (
+                        <span key={e.day}
+                              className={`dow-extremes-cell${e.day === _todayShort ? " today" : ""}`}>{e[k]}</span>
+                      ))}
+                    </div>
+                  ))}
                   <div className="dow-extremes-row">
                     <span className="dow-extremes-label up">Best high</span>
                     {extremes.map(e => (
@@ -5543,11 +5581,13 @@ function App() {
                 </div>
               );
             })()}
-            <div className="dow-footer">
+            {weekNow ? (
+              <div className="dow-note">A stock's favourite day does not repeat, so the bars come from this week's price and time left.</div>
+            ) : <div className="dow-footer">
               <span className="dow-footer-chip up">Highs cluster <b>{typicalHighDay}</b></span>
               <span className="dow-footer-dot">·</span>
               <span className="dow-footer-chip down">Lows cluster <b>{typicalLowDay}</b></span>
-            </div>
+            </div>}
           </div>
         </div>
 
@@ -8279,8 +8319,8 @@ function App() {
             baselinePrice={baselinePrice}
             expDate={activeExpDate}
             FRONT_DTE={FRONT_DTE}
-            typicalHighDay={typicalHighDay}
-            typicalLowDay={typicalLowDay}
+            typicalHighDay={likelyDay("high") || typicalHighDay}
+            typicalLowDay={likelyDay("low") || typicalLowDay}
             medianHigh={medianHigh}
             medianLow={medianLow}
             colors={chartColors}
