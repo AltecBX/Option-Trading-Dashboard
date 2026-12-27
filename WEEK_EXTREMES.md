@@ -40,14 +40,14 @@ The shape of the reaches is counted from real weeks, not assumed.
 Fitted on 69 stocks, weeks before July 2023 (hourly tables: weeks before
 January 15, 2026). Scored on the weeks after that, and on stocks it never saw.
 The scorecard is in `data/week_extremes.json` under `study`, and a test holds
-it to within five points.
+it to within five points (seven on fewer than 1,000 cases).
 
 | It said "already in" | It was, from the close | During the day | On a report day |
 |---|---|---|---|
-| 25% | 25% | 24% | 24% |
+| 25% | 25% | 24% | 21% |
 | 55% | 54% | 53% | 57% |
-| 75% | 74% | 74% | 75% |
-| 85% | 84% | 84% | 84% |
+| 75% | 74% | 74% | 74% |
+| 85% | 84% | 84% | 86% |
 
 Average miss of the final weekly high, in units of the stock's usual week
 (19,398 full weeks since July 2023). The lows are the same story:
@@ -82,6 +82,8 @@ stock was running hot. This was passed 11% and 9%.
 - The universe is today's watchlist, so names that have vanished are missing.
 - Hourly history reaches back two years only.
 - Report dates come from Yahoo. When they cannot be read the card says so.
+- With Schwab down the price and today's range come from Yahoo. With neither,
+  while the market is open, there is no forecast.
 - A bad history (a missing day, a split not in yet, under 60 days) gets a
   reason, not a number.
 

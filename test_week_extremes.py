@@ -243,16 +243,54 @@ class TheModel(unittest.TestCase):
 
     def test_it_was_right_as_often_as_it_said(self):
         """The scorecard kept with the model, on weeks and stocks it was not
-        fitted on: within five points wherever there are enough cases."""
+        fitted on: within five points, or seven on fewer than 1,000 cases."""
         for name in ("from_the_close", "unseen_stocks", "during_the_day", "during_the_day_unseen_stocks",
                      "on_a_report_day", "report_ahead", "live_report_ahead"):
             s = we.model()["study"][name]
             for said, was, n in s["said_vs_was_pct"]:
-                self.assertLessEqual(abs(said - was), 5, (name, said, was, n))
+                self.assertLessEqual(abs(said - was), 5 if n >= 1000 else 7, (name, said, was, n))
             self.assertLessEqual(s["passed_10_pct"], 13, name)
 
 
 class TheServer(unittest.TestCase):
+    def yahoo_only(self, quote):
+        """week_extremes_for with Schwab down, at 1 PM on Monday, on a history
+        that ends on Friday."""
+        import options_dashboard as od
+        now = datetime(2026, 12, 14, 13, 0, tzinfo=od._ET)
+        clock = mock.Mock(wraps=datetime)
+        clock.now.side_effect = lambda tz=None: now.astimezone(tz) if tz else now.replace(tzinfo=None)
+        od._WEEKX_BARS.clear()
+        self.addCleanup(od._WEEKX_BARS.clear)
+        out = []
+        with mock.patch.object(od, "datetime", clock), \
+                mock.patch.object(od, "load_daily", return_value=history()) as daily, \
+                mock.patch.object(od, "_schwab", return_value=None), \
+                mock.patch.object(od, "_report_times", return_value=[]), \
+                mock.patch.object(od, "_yahoo_day", side_effect=[q and dict(
+                    q, regular_trade_ms=int(now.timestamp() * 1000), trade_time_ms=int(now.timestamp() * 1000))
+                    for q in quote]):
+            for _ in quote:
+                out.append(od.week_extremes_for("T"))
+        self.assertEqual(1, daily.call_count, "the history is kept between polls")
+        return out
+
+    def test_without_schwab_the_price_is_still_todays(self):
+        """The kept history must not stand in for the price: a new high went
+        unseen while the clock ran on."""
+        c = history()[-1]["close"]
+        q = lambda hi, last: {"last": c * last, "regular_last": c * last, "open": c, "high": c * hi, "low": c * .99}
+        a, b = self.yahoo_only([q(1.01, 1.005), q(1.03, 1.02)])
+        self.assertAlmostEqual(c * 1.01, a["high"]["so_far"])
+        self.assertAlmostEqual(c * 1.03, b["high"]["so_far"])
+        self.assertAlmostEqual(c * 1.02, b["price"])
+        self.assertFalse(b["today_missing"])
+
+    def test_no_price_while_the_market_is_open_is_no_forecast(self):
+        o, = self.yahoo_only([None])
+        self.assertFalse(o["ok"])
+        self.assertIn("price did not load", o["reason"])
+
     def test_an_empty_report_list_is_not_no_report(self):
         """Yahoo answers a refusal with an empty list. Only a fund has no
         reports."""

@@ -274,8 +274,8 @@ def main() -> int:
         "from_the_close": score(m, tc), "unseen_stocks": score(m, [r for r in tc if r["sym"] in new]),
         "report_ahead": score(m, [r for r in tc if r["rep"]]),
         "during_the_day": score(m, tl), "during_the_day_unseen_stocks": score(m, [r for r in tl if r["sym"] in new]),
-        "on_a_report_day": score(m, [r for r in live if r["reacting"]]),
-        "live_report_ahead": score(m, [r for r in live if r["rep"]]),
+        "on_a_report_day": score(m, [r for r in tl if r["reacting"]]),
+        "live_report_ahead": score(m, [r for r in tl if r["rep"]]),
     }
     a.out.write_text(json.dumps(m, separators=(",", ":")) + "\n")
     print(json.dumps(m["study"], indent=1))

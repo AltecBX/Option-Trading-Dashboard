@@ -1331,9 +1331,30 @@ def _report_times(symbol: str) -> list | None:
     return [(d.tz_convert(_ET).tz_localize(None) if d.tzinfo else d).to_pydatetime() for d in frame.index]
 
 
+def _yahoo_day(symbol: str) -> dict | None:
+    """Today's price and range from Yahoo's chart endpoint, in the names a
+    Schwab quote uses. None when it did not answer."""
+    u = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+         + urllib.parse.quote(symbol) + "?interval=2m&range=1d")
+    req = urllib.request.Request(u, headers={
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            res = json.loads(resp.read())["chart"]["result"][0]
+        meta = res["meta"]
+        last, ms = float(meta["regularMarketPrice"]), int(meta["regularMarketTime"]) * 1000
+    except (OSError, KeyError, IndexError, TypeError, ValueError):
+        return None
+    opens = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("open") or []
+    return {"last": last, "regular_last": last, "trade_time_ms": ms, "regular_trade_ms": ms,
+            "open": next((v for v in opens if v), None),
+            "high": meta.get("regularMarketDayHigh"), "low": meta.get("regularMarketDayLow")}
+
+
 def week_extremes_for(symbol: str) -> dict:
     """Where this week's high and low should end (week_extremes.py), from
     daily history with today's range and price taken off the live quote."""
+    import market_calendar as _mktcal
     import week_extremes as wx
     symbol = symbol.upper().strip()
     now = datetime.now(_ET).replace(tzinfo=None)
@@ -1349,7 +1370,12 @@ def week_extremes_for(symbol: str) -> dict:
             if len(_WEEKX_BARS) > 200:
                 _WEEKX_BARS.clear()
             _WEEKX_BARS[symbol] = (time.time(), bars)
-    q = ((sc.get_quotes([symbol]) or {}).get(symbol) if sc is not None else None) or {}
+    q = (sc.get_quotes([symbol]) or {}).get(symbol) if sc is not None else None
+    if not q or not q.get("last"):
+        q = _yahoo_day(symbol) or {}
+    if not q.get("last") and _mktcal.is_open(now):
+        # The clock would run on over an old price and an old range.
+        return {"ok": False, "symbol": symbol, "reason": "Today's price did not load. It will try again."}
 
     def at(ms):
         return datetime.fromtimestamp(ms / 1000, _ET).replace(tzinfo=None) if ms else None
@@ -1357,7 +1383,10 @@ def week_extremes_for(symbol: str) -> dict:
     price, price_time = q.get("last"), at(q.get("trade_time_ms"))
     # The history is kept ten minutes: today's bar takes the quote's range.
     rt = at(q.get("regular_trade_ms"))
-    if bars and rt and rt.date() == now.date() and bars[-1]["date"] == now.date().isoformat():
+    if bars and rt and rt.date() == now.date():
+        if bars[-1]["date"] < now.date().isoformat():
+            o = float(q.get("open") or q["regular_last"])
+            bars.append({"date": now.date().isoformat(), "open": o, "high": o, "low": o, "close": o})
         b = bars[-1]
         for v in (q.get("high"), q.get("regular_last")):
             b["high"] = max(b["high"], float(v or 0))
