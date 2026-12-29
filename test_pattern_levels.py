@@ -42,7 +42,7 @@ def bars(seed, spike=0.0):
 
 def discover(spike):
     """patterns.discover() on those bars, no network."""
-    made = {"TEST": bars(1, spike)}
+    made = {"TEST": bars(2, spike)}
 
     class Client:
         def get_price_history(self, sym, days=0):
@@ -76,6 +76,14 @@ class LiveSetupLevels(unittest.TestCase):
 
     def test_a_setup_that_expects_a_fall(self):
         self.check(0.055, "down")
+
+    def test_what_to_expect_is_mostly_the_ordinary_day(self):
+        """v5.53. Patterns kept about a fifth of their edge once found."""
+        for p in discover(-0.055)["patterns"]:
+            usual, seen = p["baseline_rate"], p["hit_rate"]
+            self.assertAlmostEqual(p["expect_rate"], usual + P.EDGE_KEPT * (seen - usual), delta=0.2)
+            self.assertIn(f"about {round(p['expect_rate'])}% of the time. Any day", p["sentence"])
+            self.assertLess(abs(p["move"]["expect"]), max(abs(p["move"]["median"]), 0.3))
 
     def test_a_setup_that_expects_a_rise(self):
         self.check(-0.055, "up")

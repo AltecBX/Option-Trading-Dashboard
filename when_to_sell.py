@@ -259,7 +259,7 @@ def weekly_trigger(ticker: str, bars: Sequence[dict], today: date, table: Any = 
 def build(ticker: str, *, spot: Any, bars: Sequence[dict], calls: Sequence[dict] = (),
           puts: Sequence[dict] = (), earnings_dates: Iterable[Any] = (), today: date,
           data_dir=None, hv: Any = None, table: Any = "default",
-          chain_expiry: Any = None, chain_fn=None) -> dict:
+          chain_expiry: Any = None, chain_fn=None, windows_for=None) -> dict:
     """The card for one ticker. `today` is the market's clock (ET): a datetime
     prices what is left of the day, a plain date means that morning.
 
@@ -293,6 +293,7 @@ def build(ticker: str, *, spot: Any, bars: Sequence[dict], calls: Sequence[dict]
                       earnings_dates=[e for e in (earnings_dates or []) if e],
                       theta_history=prior_records(data_dir, tk, week),
                       ticker=tk, regime_table=tbl, now=now,
+                      windows_fn=windows_for(exp) if windows_for else None,
                       iv_clock="calendar" if iv_source == "chain" else "sessions")
         out = card(d, weekend=weekend, iv_source=iv_source)
         if isinstance(out.get("regime"), dict):

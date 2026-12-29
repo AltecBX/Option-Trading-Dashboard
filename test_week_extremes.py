@@ -297,9 +297,14 @@ class TheServer(unittest.TestCase):
         import pandas as pd
         import options_dashboard as od
         for kind, known in (("EQUITY", False), (None, False), ("ETF", True)):
-            with mock.patch.object(od, "_earnings_dates", return_value=pd.DataFrame()), \
-                    mock.patch.object(od, "_ticker_info", return_value={"quoteType": kind} if kind else {}):
-                self.assertEqual(known, od._report_times("T") is not None, kind)
+            for said_by in ("profile", "chart"):      # the profile is often refused (v5.53)
+                info = {"quoteType": kind} if kind and said_by == "profile" else {}
+                day = {"kind": kind} if kind and said_by == "chart" else None
+                with mock.patch.object(od, "_earnings_dates", return_value=pd.DataFrame()), \
+                        mock.patch.dict(od._KIND, clear=True), \
+                        mock.patch.object(od, "_ticker_info", return_value=info), \
+                        mock.patch.object(od, "_yahoo_day", return_value=day):
+                    self.assertEqual(known, od._report_times("T") is not None, (kind, said_by))
         frame = pd.DataFrame({"x": [1]}, index=pd.DatetimeIndex(["2026-12-16 21:05"], tz="UTC"))
         with mock.patch.object(od, "_earnings_dates", return_value=frame):
             self.assertEqual([datetime(2026, 12, 16, 16, 5)], od._report_times("T"))

@@ -7,7 +7,7 @@
 // usually collapsed.
 //
 // The board ranks by the one number that decides the trade: the credit on
-// the screen MINUS what the measured record says that call settles for. Not
+// the screen MINUS what such a call has cost its seller at the bell. Not
 // a probability, which cannot price a sale, and not a score, which cannot
 // be checked against a fill.
 //
@@ -20,22 +20,19 @@
 
 const SK_TIP = {
   card: "Stocks that have already run hard today, and what their same-day calls pay for selling above the level they reached. Ranked by dollars of measured edge per contract — the credit minus what this kind of move has historically settled for.",
-  edge: "THE RANKING COLUMN. The credit you would take, minus what the measured record says this call settles for at the bell, per contract. No volatility model is involved: the settlement is what actually happened after comparable runs, scaled by how much of the session is still ahead. Positive means the market is paying more than the history says the risk is worth.",
-  settles: "What this call has historically been worth at the close, in dollars a share, after a run of this size with a strike this far beyond it. Measured, then scaled down by how much of the session remains — the same strike is a different trade at 10am and at 3pm.",
+  edge: "THE RANKING COLUMN. The credit you would take, minus what a call like this has cost its seller at the bell, per contract. Above zero means the market is paying more than the risk has been worth.",
+  settles: "What a call like this has cost its seller at the close, in dollars a share, from this price and this time of day. For a very big run, or a stock that just reported, half as much again is added, because those can keep going.",
   credit: "The bid. It is the only price a resting sell order is actually promised, so it is what the edge is computed on — never the mid.",
   move: "How far the stock has run today, in percent AND in its own daily sigma. Sigma is the honest ruler: the same percentage is an ordinary day on a wild stock and an extreme event on a quiet one.",
   move_sigma: "Today's run divided by the stock's own 20-day daily sigma. Sorting the board on percent instead would rank a 3.6% day on an 81%-volatility name above a 16% day on a 51%-volatility name, which is backwards.",
   vol: "The stock's own volatility right now, annualised from its last 20 sessions. It is what makes today's move large or ordinary.",
   strike: "The call being sold: its strike, how far above yesterday's close it sits in percent, and the same distance in the stock's own sigma.",
   beyond: "How far the strike sits BEYOND the level the stock has already reached, in sigma. This is the distance that has to be covered for the sale to lose, and it is what the measured probability is keyed on.",
-  p_close: "How often a stock that had run this far CLOSED at or above a strike this much further out. Measured on 830,059 sessions across 371 names, in each stock's own sigma, then shrunk toward this ticker's own record where it has one. This is the real-world frequency, not delta.",
-  p_touch: "How often it ever TRADED at the strike, whether or not it closed there. Always at least as high as the close-above rate — you cannot finish above a level you never reached. A touch is what you feel; the close is what settles.",
-  at_high: "How often a stock that ran this far FINISHED within a whisker of its high. It is rarely more than one time in fifteen for a big move, and it gets rarer the bigger the move — that is the behaviour this trade is built on.",
-  grade: "MEASURED when this ticker has 20 or more comparable runs of its own behind the number. MOSTLY POOLED or POOLED when it does not and the universe is answering. A pooled answer is not a worse answer, but it is a less specific one.",
-  own: "How many runs of this size this particular stock has on file, and what share of the probability came from its own record rather than the universe. A name with three spikes on file is answered almost entirely by the pool, and says so.",
-  session: "How much of the trading session has already gone. This is the single biggest factor in the trade: the same strike that loses money at 10am can be clearly profitable at 3pm, because the stock has that much less time to reach it.",
+  p_close: "How often the stock CLOSED at or above this strike, from a run this big with this much of the day left. This is what happened, not delta. Tested on 2026 and on stocks it had not seen: within about 4 points for ordinary runs, up to 7 for the biggest.",
+  p_touch: "How often it TRADED at the strike before the bell, whether or not it closed there. A touch is what you feel; the close is what settles.",
+  session: "How much of the trading session has already gone. This is the biggest factor in the trade: the strike that loses money at 10am can be clearly worth selling at 3pm, because the stock has that much less time to reach it.",
   calendar: "What today is on the market's own calendar. The market is shut about ten weekdays a year and closes early at 1:00 PM on about three more — the day after Thanksgiving, Christmas Eve, and the eve of July 4th. A short session matters here more than anywhere else on the dashboard: with the bell at 1:00 instead of 4:00, there are three fewer hours for the stock to reach your strike, so the same call is worth selling that would not be on a normal day.",
-  session_basis: "MEASURED means the share of the day's risk still ahead was computed from real minute bars — risk does not arrive evenly through a session, it clusters at the open and the close. MODELED means it fell back to the clock, which is the largest approximation on this card.",
+  session_basis: "How far the stock normally still moves from here to the bell, either way: judged by the hour, by how big today's run is, and by whether it just reported.",
   expiration: "The expiration being sold. This board only lists same-day expiries, which is the whole point — the position resolves at the bell.",
   spread: "The bid-ask spread as a percentage of the mid. Same-day options widen out fast; a wide market is expensive to exit if the trade goes wrong.",
   oi: "Open interest and today's volume on this contract. Thin interest on a same-day option is a hard exit.",
@@ -43,8 +40,9 @@ const SK_TIP = {
   refused: "Names that ran but did not make the board, each with its own reason. Three of those reasons are ORDINARY and one is a fault, and they are worded so you can tell them apart: \u201Cno options on this name expire on <date>\u201D means the calendar (most stocks list options only on Fridays), \u201Cno call sits above the price\u201D and the floor refusals mean the chain was read and priced and simply did not pay enough \u2014 while \u201Cthe options feed did not answer\u201D or \u201Cprice history could not be read\u201D mean something is actually broken. A short list is only trustworthy if you can see what did not make it, and why.",
   candidates: "Every name that has run at least the minimum sigma today, whether or not any of its calls qualified. This is the funnel the board was drawn from.",
   no_trade: "Nothing qualifies, and the sentence says WHICH kind of nothing. Either nothing ran far enough to be worth selling into, or names ran but have no options expiring in the window (the calendar, not the scanner), or they were priced and no call cleared the floors \u2014 or, and this one is called out first because it is the only one that means something is wrong, the data for some of them never arrived. Most sessions are quiet; a board that always has something on it is not measuring anything.",
+  reported: "This stock is trading on its own earnings today. It moves about a third more than usual for the rest of the day, and the odds here count that.",
+  measured: "Every reading is a stock that had already run at least one normal day's move, seen at the open and at each hour, and what it did from that price to the bell.",
   takeover: "A stock spiking on a takeover or merger headline is never listed here. That is the one move that does not come back, and it is also the move that quietly leaves a hole in any history measured on names that still exist.",
-  prior: "The measured record behind every probability on this card: sessions and names, from daily prints, with the move and the strike in each stock's own sigma.",
   scanning: "A scan is running now. The board refreshes itself every couple of minutes while the market is open, and stops when nobody is looking at it.",
   stale: "The market is closed, or the scan has not run recently. Same-day premium decays by the minute, so an old board here is not a board."
 };
@@ -97,9 +95,7 @@ function skStatusFacts(data) {
     title: SK_TIP.stale
   }, data.as_of ? `Scanned ${skDate(data.as_of)} at ${skTime(data.as_of)}` : "No scan yet"), /*#__PURE__*/React.createElement("span", {
     title: SK_TIP.session
-  }, " \xB7 ", skPct0(data.elapsed, 0), " of the session gone"), /*#__PURE__*/React.createElement("span", {
-    title: SK_TIP.session_basis
-  }, " \xB7 session left ", data.session_profile), data.calendar && (!data.calendar.is_session || data.calendar.early_close) ? /*#__PURE__*/React.createElement("span", {
+  }, " \xB7 ", skPct0(data.elapsed, 0), " of the session gone"), data.calendar && (!data.calendar.is_session || data.calendar.early_close) ? /*#__PURE__*/React.createElement("span", {
     className: "sl-cal",
     title: SK_TIP.calendar
   }, " ", "\xB7 ", data.calendar.early_close ? `Short session — closes ${data.calendar.closes_at}` : `${data.calendar.note} Next session ${data.calendar.next_session}`) : null, data.scanning ? /*#__PURE__*/React.createElement("span", {
@@ -107,9 +103,9 @@ function skStatusFacts(data) {
     title: SK_TIP.scanning
   }, " \xB7 scanning") : null, /*#__PURE__*/React.createElement("span", {
     title: SK_TIP.candidates
-  }, " \xB7 ", data.scanned, " of ", data.universe, " names have run"), data.prior ? /*#__PURE__*/React.createElement("span", {
-    title: SK_TIP.prior
-  }, " \xB7 measured on ", (data.prior.n_sessions || 0).toLocaleString(), " sessions across ", data.prior.n_names, " names") : null, /*#__PURE__*/React.createElement("span", null, " \xB7 ", data.version));
+  }, " \xB7 ", data.scanned, " of ", data.universe, " names have run"), data.measured ? /*#__PURE__*/React.createElement("span", {
+    title: SK_TIP.measured
+  }, " \xB7 measured on ", (data.measured.n || 0).toLocaleString(), " readings from ", data.measured.stocks, " stocks") : null, /*#__PURE__*/React.createElement("span", null, " \xB7 ", data.version));
 }
 async function skReadJson(r) {
   const text = await r.text();
@@ -129,10 +125,10 @@ async function skReadJson(r) {
 }
 
 // label, key, tooltip, formatter, numeric
-const SK_COLS = [["Rank", "rank", "edge", r => r.rank, true], ["Symbol", "symbol", "card", null, false], ["Run today", "move_pct", "move", r => `${skPct(r.move_pct)} · ${skSig(r.move_sigma)}`, true], ["Strike", "strike", "strike", r => `${skNum(r.strike, 2)} · ${skPct(r.strike_pct)}`, true], ["Beyond the run", "beyond_sigma", "beyond", r => skSig(r.beyond_sigma), true], ["Credit (bid)", "credit", "credit", r => skMoney(r.credit), true], ["Settles for", "settles", "settles", r => skMoney(r.settles), true], ["Edge per contract", "edge_per_contract", "edge", r => skSigned(r.edge_per_contract, 0), true], ["Closes above", "p_close_above", "p_close", r => skPct0(r.p_close_above), true], ["Ever touches", "p_touch", "p_touch", r => skPct0(r.p_touch), true], ["Finishes at its high", "p_finishes_at_high", "at_high", r => skPct0(r.p_finishes_at_high, 1), true], ["Evidence", "grade", "grade", r => r.grade, false], ["Its own runs", "n_own", "own", r => `${r.n_own == null ? "—" : r.n_own} · ${skPct0(r.weight_own, 0)}`, true], ["Its own volatility", "sigma_annual", "vol", r => skPct0(r.sigma_annual, 0), true], ["Spread", "spread_pct", "spread", r => skPct(r.spread_pct, 0), true], ["Open interest", "oi", "oi", r => `${r.oi == null ? "—" : Number(r.oi).toLocaleString()} · ${r.volume == null ? "—" : Number(r.volume).toLocaleString()}`, true], ["Implied volatility", "iv", "iv", r => `${skPct0(r.iv, 0)} · ${skNum(r.delta, 2)}Δ`, true]];
-const SK_ASC = new Set(["rank", "symbol", "strike", "spread_pct", "p_close_above", "p_touch", "settles"]);
+const SK_COLS = [["Rank", "rank", "edge", r => r.rank, true], ["Symbol", "symbol", "card", null, false], ["Run today", "move_pct", "move", r => `${skPct(r.move_pct)} · ${skSig(r.move_sigma)}`, true], ["Strike", "strike", "strike", r => `${skNum(r.strike, 2)} · ${skPct(r.strike_pct)}`, true], ["Beyond the run", "beyond_sigma", "beyond", r => skSig(r.beyond_sigma), true], ["Credit (bid)", "credit", "credit", r => skMoney(r.credit), true], ["Settles for", "settles", "settles", r => skMoney(r.settles), true], ["Edge per contract", "edge_per_contract", "edge", r => skSigned(r.edge_per_contract, 0), true], ["Closes above", "p_close_above", "p_close", r => skPct0(r.p_close_above), true], ["Ever touches", "p_touch", "p_touch", r => skPct0(r.p_touch), true], ["Can still move", "left_pct", "session_basis", r => `±${skPct(r.left_pct)}`, true], ["Its own volatility", "sigma_annual", "vol", r => skPct0(r.sigma_annual, 0), true], ["Spread", "spread_pct", "spread", r => skPct(r.spread_pct, 0), true], ["Open interest", "oi", "oi", r => `${r.oi == null ? "—" : Number(r.oi).toLocaleString()} · ${r.volume == null ? "—" : Number(r.volume).toLocaleString()}`, true], ["Implied volatility", "iv", "iv", r => `${skPct0(r.iv, 0)} · ${skNum(r.delta, 2)}Δ`, true]];
+const SK_ASC = new Set(["rank", "symbol", "strike", "spread_pct", "p_close_above", "p_touch", "settles", "left_pct"]);
 // On a phone the table stacks; only the deciding fields show there.
-const SK_MOBILE = new Set(["rank", "symbol", "move_pct", "strike", "beyond_sigma", "credit", "settles", "edge_per_contract", "p_close_above", "grade"]);
+const SK_MOBILE = new Set(["rank", "symbol", "move_pct", "strike", "beyond_sigma", "credit", "settles", "edge_per_contract", "p_close_above"]);
 function SkDetail({
   r,
   detail,
@@ -153,19 +149,17 @@ function SkDetail({
     className: "sl-block"
   }, /*#__PURE__*/React.createElement("div", {
     className: "sl-block-title"
-  }, "Why this one"), /*#__PURE__*/React.createElement("p", null, r.symbol, " has run ", /*#__PURE__*/React.createElement("b", null, skPct(r.move_pct)), " today, which is", " ", /*#__PURE__*/React.createElement("b", null, skSig(r.move_sigma)), " for a stock whose own volatility is", " ", skPct0(r.sigma_annual, 0), " annualised. The ", skNum(r.strike, 2), " call sits", " ", /*#__PURE__*/React.createElement("b", null, skSig(r.beyond_sigma)), " beyond the level it has already reached."), /*#__PURE__*/React.createElement("p", null, "After comparable runs, a stock closed above a strike that far out", " ", /*#__PURE__*/React.createElement("b", null, skPct0(r.p_close_above)), " of the time and traded there at some point", " ", skPct0(r.p_touch), " of the time. It finished within a whisker of its high", " ", /*#__PURE__*/React.createElement("b", null, skPct0(r.p_finishes_at_high, 1)), " of the time \u2014 that rarity is what this trade is built on."), /*#__PURE__*/React.createElement("p", {
-    title: SK_TIP.edge
-  }, "The market pays ", /*#__PURE__*/React.createElement("b", null, skMoney(r.credit)), " at the bid. The measured record settles this call at ", /*#__PURE__*/React.createElement("b", null, skMoney(r.settles)), " with", " ", skPct0(1 - (r.elapsed || 0), 0), " of the session still ahead (full session: ", skMoney(r.settles_full_session), "). That is", " ", /*#__PURE__*/React.createElement("b", null, skSigned(r.edge_per_contract, 0)), " a contract."), /*#__PURE__*/React.createElement("p", {
-    className: "sl-muted",
+  }, "Why this one"), /*#__PURE__*/React.createElement("p", null, r.symbol, " has run ", /*#__PURE__*/React.createElement("b", null, skPct(r.move_pct)), " today, which is", " ", /*#__PURE__*/React.createElement("b", null, skSig(r.move_sigma)), " for a stock whose own volatility is", " ", skPct0(r.sigma_annual, 0), " annualised. The ", skNum(r.strike, 2), " call sits", " ", /*#__PURE__*/React.createElement("b", null, skSig(r.beyond_sigma)), " beyond the level it has already reached."), r.reported !== false ? /*#__PURE__*/React.createElement("p", {
+    title: SK_TIP.reported
+  }, r.reported ? "It is trading on its own earnings today, so it can still move more than usual." : "Its earnings dates did not load, so it is priced as if it had just reported.") : null, /*#__PURE__*/React.createElement("p", {
     title: SK_TIP.session_basis
-  }, "Session left: ", r.session_basis), /*#__PURE__*/React.createElement("p", {
-    className: "sl-muted",
-    title: SK_TIP.grade
-  }, "Evidence: ", /*#__PURE__*/React.createElement("b", null, r.grade), " \u2014 ", r.n_own, " runs of this size on ", r.symbol, "'s own record, carrying ", skPct0(r.weight_own, 0), " of the probability; the rest is the pooled universe.", r.clamped ? " This move is past the edge of the measured grid, so the " + "nearest measured row was used rather than extrapolating." : "")), /*#__PURE__*/React.createElement("div", {
+  }, "With ", skPct0(1 - (r.elapsed || 0), 0), " of the session left, it normally still moves about", " ", /*#__PURE__*/React.createElement("b", null, "\xB1", skPct(r.left_pct)), ". From here it closed above this strike", " ", /*#__PURE__*/React.createElement("b", null, skPct0(r.p_close_above)), " of the time, and traded there ", skPct0(r.p_touch), " of the time."), /*#__PURE__*/React.createElement("p", {
+    title: SK_TIP.edge
+  }, "The market pays ", /*#__PURE__*/React.createElement("b", null, skMoney(r.credit)), " at the bid. Calls like this have cost", " ", /*#__PURE__*/React.createElement("b", null, skMoney(r.settles)), " at the bell", r.cushion > 1 ? `, with a safety margin on the average of ${skMoney(r.settles_average)}` : "", ". That leaves", " ", /*#__PURE__*/React.createElement("b", null, skSigned(r.edge_per_contract, 0)), " a contract.")), /*#__PURE__*/React.createElement("div", {
     className: "sl-block"
   }, /*#__PURE__*/React.createElement("div", {
     className: "sl-block-title"
-  }, "What would make this wrong"), /*#__PURE__*/React.createElement("ul", null, /*#__PURE__*/React.createElement("li", null, "The high is not in yet. A strike this far out is touched", " ", skPct0(r.p_touch), " of the time \u2014 the seller is paid for the run being over, not for the stock falling back."), /*#__PURE__*/React.createElement("li", null, "The session estimate. ", r.session_basis, ". Risk clusters at the open and the close, so a clock-based figure understates what is left mid-morning."), /*#__PURE__*/React.createElement("li", null, "A headline that re-rates the name after you are short. Takeover and merger spikes are refused outright, but nothing catches an unscheduled one."), /*#__PURE__*/React.createElement("li", null, "The measured record is drawn from names that still exist today, which quietly omits the spikes that were acquired and never came back."))), ref.length ? /*#__PURE__*/React.createElement("div", {
+  }, "What would make this wrong"), /*#__PURE__*/React.createElement("ul", null, /*#__PURE__*/React.createElement("li", null, "The high is not in yet. A strike this far out is touched", " ", skPct0(r.p_touch), " of the time \u2014 the seller is paid for the run being over, not for the stock falling back."), /*#__PURE__*/React.createElement("li", null, "The biggest runs are the fewest on record. On stocks it had not seen, runs of five normal days or more cost about twice what was expected. A safety margin covers most of that, not all of it."), /*#__PURE__*/React.createElement("li", null, "A headline that re-rates the name after you are short. Takeover and merger spikes are refused outright, but nothing catches an unscheduled one."), /*#__PURE__*/React.createElement("li", null, "The measured record is drawn from names that still exist today, which quietly omits the spikes that were acquired and never came back."))), ref.length ? /*#__PURE__*/React.createElement("div", {
     className: "sl-block",
     title: SK_TIP.refused
   }, /*#__PURE__*/React.createElement("div", {

@@ -86,6 +86,9 @@ See `DEPLOY.md` for the full walkthrough. Short version:
 | `tab-spike.jsx` | The Sold Into Strength card near the top of the Trade tab (lazy chunk) |
 | `week_extremes.py` | This week's high and low: the chance each is already in, where it should end, the prices reached 1 time in 5 and 1 in 10, which day it lands on, and its record on the stock — pure |
 | `week_extremes_fit.py` | The study behind it (offline): fits `data/week_extremes.json` and scores it on unseen years and stocks |
+| `move_forecast.py` | How far a stock should move over the next sessions, report days left out: the one forecast behind strike odds, sell zones and rich premium (`MOVE_FORECAST.md`) — pure |
+| `move_forecast_fit.py` | The study behind it (offline): fits `data/move_forecast.json` and scores it on unseen years and stocks |
+| `spike_left_fit.py` | The study behind Spike's odds (offline): how far a stock that has run still goes, by the hour; writes `data/spike_left.json` |
 | `stretch_evidence.py` | At the line: what a stock does AFTER it reaches its usual weekly or daily high/low — first-crossing events, outcomes measured from the crossing bar on, both sides, pooled in sigma when thin — pure |
 | `stretch_scan.py` | At the line: the watchman. Free stage 1 off the board, one bounded chain per crossed name, READY/CROSSED with reasons, one alert per symbol/side/expiry remembered across restarts, runs whether or not the tab is open |
 | `tab-stretch.jsx` | The At the line board at the top of the Trade tab, and the "After it reaches the line" card on Analyze (lazy chunk) |

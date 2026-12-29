@@ -16687,6 +16687,8 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
     const tLo = typical && typical.low ? at(typical.low.price) : null;
     const tHi = typical && typical.high ? at(typical.high.price) : null;
     const nowAt = at(currentPrice);
+    const sized = !!plan.sample.sized;
+    const sizedWord = sized ? ", judged at how much it moves now" : "";
     const srcWord = s => s === "history" ? "this stock's own history" : "the option market's implied move";
     return (
       <React.Fragment>
@@ -16708,11 +16710,11 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
           </div>
         </div>
         <div className="wos-ends">
-          <span className="wos-end lo" title={`Sell puts at or below this level. Over ${plan.sample.n} matched ${plan.sessions}-session windows, this stock closed below it about ${plan.band.target_itm_pct.toFixed(0)}% of the time. The line came from ${srcWord(lo.source)} — the engine keeps whichever of the two is more cautious.`}>
+          <span className="wos-end lo" title={`Sell puts at or below this level. This stock should close below it about ${plan.band.target_itm_pct.toFixed(0)}% of the time${sizedWord}. The line came from ${srcWord(lo.source)} — the engine keeps whichever of the two is more cautious.`}>
             <em>SELL PUTS BELOW</em><b className="num">{f$(lo.price)}</b>
             <span className="num">{fp(lo.pct)} · {lo.source}</span>
           </span>
-          <span className="wos-end hi" title={`Sell calls at or above this level. Over ${plan.sample.n} matched ${plan.sessions}-session windows, this stock closed above it about ${plan.band.target_itm_pct.toFixed(0)}% of the time. The line came from ${srcWord(hi.source)} — the engine keeps whichever of the two is more cautious.`}>
+          <span className="wos-end hi" title={`Sell calls at or above this level. This stock should close above it about ${plan.band.target_itm_pct.toFixed(0)}% of the time${sizedWord}. The line came from ${srcWord(hi.source)} — the engine keeps whichever of the two is more cautious.`}>
             <em>SELL CALLS ABOVE</em><b className="num">{f$(hi.price)}</b>
             <span className="num">{fp(hi.pct)} · {hi.source}</span>
           </span>
@@ -16726,9 +16728,11 @@ function WeeklySellSetupCard({ rows, weeks, ticker, currentPrice, baselinePrice,
           </div>
         )}
         <div className="wos-posline">
-          <span title={`Overlapping windows from ${plan.sample.n + plan.sessions} sessions of daily history. Overlap is why the count is high — every observation the history holds is used, and the count is shown rather than dressed up as independent weeks.`}>
-            measured on <b className="num">{plan.sample.n}</b> matching {plan.sessions}-session windows
-            {plan.sample.from ? <React.Fragment> since <b className="num">{plan.sample.from}</b></React.Fragment> : null}
+          <span title={sized
+              ? "Each past stretch of the same length is resized to how much this stock moves now, so a calm year does not make a wild week look safe. Earnings weeks are left out, and this stock's usual earnings move is added when a report lands before this expiry. On years and stocks it had never seen, the 15% level was passed 13 to 19% of the time, wild weeks and earnings weeks included. Counted the old way, up to 32%."
+              : "Past stretches of the same length, counted as they fell. This stock's earnings dates or a long enough history were not available, so they could not be resized to how much it moves now. Be careful when it is moving more than usual."}>
+            {plan.sample.n ? <React.Fragment><b className="num">{plan.sample.n}</b> past stretches of {plan.sessions} session{plan.sessions === 1 ? "" : "s"}{sized ? ", sized to how it moves now" : ""}</React.Fragment>
+              : "past weeks not used: too little is known about this stock's earnings moves"}
           </span>
           {emPct != null && (
             <span title={plan.em && plan.em.source === "straddle" ? "The at-the-money straddle mid on the live chain — what the option market is charging for the move to this expiry." : "Expected move to this expiry."}>

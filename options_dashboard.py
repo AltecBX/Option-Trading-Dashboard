@@ -1316,6 +1316,22 @@ _WEEKX_BARS: dict = {}       # symbol -> (read at, bars), kept only while Yahoo 
 _WEEKX_RECORD: dict = {}     # (symbol, last finished day, reports) -> its record on this stock
 
 
+_FUND_KINDS = ("ETF", "INDEX", "MUTUALFUND")
+_KIND: dict = {}             # symbol -> Yahoo's instrument type, which does not change
+
+
+def _is_fund(symbol: str) -> bool:
+    """Does Yahoo call it a fund or an index? Its profile is often refused,
+    and its price chart names the type too (v5.53). False when neither says."""
+    kind = _KIND.get(symbol)
+    if not kind:
+        kind = str((_ticker_info(symbol, max_wait=0) or {}).get("quoteType")
+                   or (_yahoo_day(symbol) or {}).get("kind") or "").upper()
+        if kind:
+            _KIND[symbol] = kind
+    return kind in _FUND_KINDS
+
+
 def _report_times(symbol: str) -> list | None:
     """Past and coming report times, New York time without a zone. None when
     they are not known: Yahoo answers a refusal with an empty list too, and
@@ -1326,8 +1342,7 @@ def _report_times(symbol: str) -> list | None:
         _log_warn(symbol, "report times", exc)
         return None
     if frame is None or frame.empty:
-        kind = str((_ticker_info(symbol, max_wait=0) or {}).get("quoteType") or "").upper()
-        return [] if kind in ("ETF", "INDEX", "MUTUALFUND") else None
+        return [] if _is_fund(symbol) else None
     return [(d.tz_convert(_ET).tz_localize(None) if d.tzinfo else d).to_pydatetime() for d in frame.index]
 
 
@@ -1347,8 +1362,37 @@ def _yahoo_day(symbol: str) -> dict | None:
         return None
     opens = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("open") or []
     return {"last": last, "regular_last": last, "trade_time_ms": ms, "regular_trade_ms": ms,
+            "kind": meta.get("instrumentType"),
             "open": next((v for v in opens if v), None),
             "high": meta.get("regularMarketDayHigh"), "low": meta.get("regularMarketDayLow")}
+
+
+def _long_bars(symbol: str) -> list[dict]:
+    """About three years of daily bars. Schwab's history is cached by its
+    client. Yahoo's is not, and the page asks every 30 seconds."""
+    sc = _schwab()
+    held = _WEEKX_BARS.get(symbol) if sc is None else None
+    if held and time.time() - held[0] < 600:
+        return held[1]
+    bars = [{**b, "date": str(b["date"])[:10]} for b in load_daily(symbol, 820)]
+    if sc is None and bars:
+        if len(_WEEKX_BARS) > 200:
+            _WEEKX_BARS.clear()
+        _WEEKX_BARS[symbol] = (time.time(), bars)
+    return bars
+
+
+def _sized_windows(symbol: str, next_report=None):
+    """expiry date -> the past windows at the size this stock moves now
+    (move_forecast.sized_windows), or None. Never fatal."""
+    import move_forecast as mf
+    try:
+        bars, reports = _long_bars(symbol), _report_times(symbol)
+    except Exception as exc:  # noqa: BLE001
+        _log_warn(symbol, "sized windows", exc)
+        return lambda expiry: None
+    now = datetime.now(_ET).replace(tzinfo=None)
+    return lambda expiry: mf.sized_windows(bars, reports, now, expiry, next_report)
 
 
 def week_extremes_for(symbol: str) -> dict:
@@ -1359,17 +1403,7 @@ def week_extremes_for(symbol: str) -> dict:
     symbol = symbol.upper().strip()
     now = datetime.now(_ET).replace(tzinfo=None)
     sc = _schwab()
-    # Schwab's history is cached by its client. Yahoo's is not, and the page
-    # asks every 30 seconds.
-    held = _WEEKX_BARS.get(symbol) if sc is None else None
-    if held and time.time() - held[0] < 600:
-        bars = held[1]
-    else:
-        bars = [{**b, "date": str(b["date"])[:10]} for b in load_daily(symbol, 820)]
-        if sc is None and bars:
-            if len(_WEEKX_BARS) > 200:
-                _WEEKX_BARS.clear()
-            _WEEKX_BARS[symbol] = (time.time(), bars)
+    bars = _long_bars(symbol)
     q = (sc.get_quotes([symbol]) or {}).get(symbol) if sc is not None else None
     if not q or not q.get("last"):
         q = _yahoo_day(symbol) or {}
@@ -4309,6 +4343,7 @@ def build_payload(
     import market_calendar as _mktcal
     week_exp = _mktcal.weekly_expiry(_mktcal.expiry_friday(target_fri)).isoformat()
     sell_plan = None
+    sized = _sized_windows(ticker, earnings_date)
     try:
         import weekly_sell
         sell_plan = weekly_sell.build_plan(
@@ -4318,6 +4353,7 @@ def build_payload(
             puts=puts,
             expiration=exp or week_exp,
             earnings_date=earnings_date,
+            windows_fn=sized(date.fromisoformat((exp or week_exp)[:10])),
         )
     except Exception as exc:  # noqa: BLE001
         print(f"[weekly_sell] {ticker}: {exc}", file=sys.stderr)
@@ -4342,6 +4378,7 @@ def build_payload(
             # The page's chain may be another week's (a later expiry picked,
             # or next Friday's on a Friday): then this week's is fetched.
             chain_expiry=exp,
+            windows_for=sized,
             chain_fn=lambda d: (lambda r: (r[0], r[1]) if r[2] == d.isoformat() else ((), ()))(
                 load_option_chain(ticker, d, d.isoformat())),
         )
@@ -5437,7 +5474,7 @@ try:
         # deferred by a lambda: the catalyst helper is defined further down
         # this module, and passing the bare name here would fail at import
         catalyst_fn=lambda sym: _gap_news_catalyst(sym),
-        minute_day_fn=lambda sym, d: (lambda c: c.get_intraday_day(sym, d) if c is not None else None)(_schwab()),
+        reports_fn=lambda sym: _report_times(sym),
         # where every name is right now; the board's own prices are rebuilt
         # only twice a day
         quotes_fn=lambda syms: (lambda c: c.get_quotes(syms) if c is not None else None)(_schwab()),
@@ -6102,6 +6139,7 @@ try:
         data_dir=_STABLE_DIR,
         et_tz=_ET,
         watchlist_fn=_backtest_universe,
+        reports_fn=_report_times,
     )
     _EDGE_AVAILABLE = True
 except Exception as _exc:  # noqa: BLE001
@@ -11728,8 +11766,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     self._send_json({"config": _spike.config(),
                                      "version": _spike.SPIKE_SCAN_VERSION,
                                      "evidence": _spikeev.SPIKE_EVIDENCE_VERSION,
-                                     "prior": {k: v for k, v in _spikeev.universe_prior().items()
-                                               if k != "cells"}}, no_store=True)
+                                     "measured": {k: v for k, v in _spikeev.left_model().items()
+                                                  if k != "study"}}, no_store=True)
                 else:
                     self._send_json({"error": f"unknown spike section {section}"},
                                     status=404)

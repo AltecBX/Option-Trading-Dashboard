@@ -556,7 +556,7 @@ function BestSetupCard({
     title: SU_TIP.alt
   }, "The other side"), alt.ok ? /*#__PURE__*/React.createElement("p", {
     className: "su-note"
-  }, alt.action, " at ", suNum(alt.strike, 2), " (", suNum(Math.abs(alt.delta), 2), " delta) for ", suMoney(alt.credit), " \u2014 ", alt.confidence.label.toLowerCase(), " confidence. It was not chosen because the layers lean the other way or it scored lower.") :
+  }, alt.action, " at ", suNum(alt.strike, 2), " (", suNum(Math.abs(alt.delta), 2), " delta) for ", suMoney(alt.credit), " \u2014 ", alt.confidence.label.toLowerCase(), " confidence. It scored lower, or came close while the stock leans the other way.") :
   /*#__PURE__*/
   // A refused other side is a finding, not an absence. Dropping
   // it would leave the reader assuming it was simply worse.

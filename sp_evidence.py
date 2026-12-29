@@ -152,14 +152,20 @@ def _new_cell():
             "put_recross": [], "call_recross": [], "gap_dn": [], "gap_up": []}
 
 
-def breach_table(bars, horizons=HORIZONS_DEFAULT, ks=KS_DEFAULT, step=STEP) -> dict:
+def breach_table(bars, horizons=HORIZONS_DEFAULT, ks=KS_DEFAULT, step=STEP, moves=None) -> dict:
     """MEASURED per-ticker breach/touch/excursion table.
 
     Returns {"version", "n_bars", "cells": {state: {h: {k: cell}}}, "basis"}
     where a cell holds counts and the derived rates (see _finish_cell). The
     "all" state is every window; the others are the subsets whose opening
     bar was in that state.
+
+    With `moves` (move_forecast.Moves, v5.53) a distance is measured in the
+    same forecast the strike's own distance is, and windows that held a report
+    are left out: no normal sale is open through one.
     """
+    at = {str(b["date"]): i for i, b in enumerate(moves.bars)} if moves is not None else {}
+    jumps = {q for q, _ in moves.report_moves} if moves is not None else set()
     closes = [float(b.get("close") or 0) for b in bars]
     highs = [float(b.get("high") or 0) for b in bars]
     lows = [float(b.get("low") or 0) for b in bars]
@@ -190,6 +196,12 @@ def breach_table(bars, horizons=HORIZONS_DEFAULT, ks=KS_DEFAULT, step=STEP) -> d
             if min(seg_l) <= 0 or min(seg_c) <= 0:
                 continue
             s = sigma * math.sqrt(h / TD)
+            if moves is not None:
+                q = at.get(str(bars[i].get("date"))[:10])
+                v = moves.daily_var(h, q) if q is not None else None
+                if not v or any(x in jumps for x in range(q + 1, q + h + 1)):
+                    continue
+                s = math.sqrt(v * h)
             # largest single-session gap (open vs prior close), in σ_h units
             prev = [c0] + seg_c[:-1]
             gaps = [math.log(o / p) / s for o, p in zip(seg_o, prev) if o > 0 and p > 0]
@@ -230,7 +242,8 @@ def breach_table(bars, horizons=HORIZONS_DEFAULT, ks=KS_DEFAULT, step=STEP) -> d
             out_cells[st][h] = {k: _finish_cell(cells[st][h][k], h) for k in ks}
     return {"version": SP_EVIDENCE_VERSION, "n_bars": n, "horizons": list(horizons),
             "ks": list(ks), "cells": out_cells,
-            "basis": ("MEASURED: strikes placed at k·σ20 (point-in-time) from each bar's close, "
+            "basis": ("MEASURED: strikes placed at k·" + ("σ20" if moves is None else "the forecast move")
+                      + " (point-in-time) from each bar's close, "
                       "outcome from the next h sessions' highs/lows/closes; n_eff counts "
                       "non-overlapping windows")}
 

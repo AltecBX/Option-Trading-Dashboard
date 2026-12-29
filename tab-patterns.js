@@ -81,7 +81,7 @@ function PDPathChart({
   }, /*#__PURE__*/React.createElement("span", null, "day \u2212", lead), /*#__PURE__*/React.createElement("span", null, "signal"), /*#__PURE__*/React.createElement("span", null, "day +", n - 1 - lead)));
 }
 const PD_LABEL_TIP = {
-  "reliable": "Survived every check: enough occurrences, out-of-sample held up, stable across time folds, and beat baseline after multiple-testing correction.",
+  "reliable": "Passed every check on the past: enough cases, steady over time, better than an ordinary day. That is not a promise. Followed for 3.5 years after they were found, patterns with this label kept about a fifth of their edge, which is what \"expect\" shows.",
   "unstable": "The edge exists in some periods but swings widely across time folds or drops sharply out-of-sample — position sizing should not trust the headline rate.",
   "weakening": "The long-run rate is solid but the most recent fold is performing well below it — the behavior may be fading.",
   "likely random": "Did not beat the baseline convincingly after correcting for the hundreds of candidates searched — treat as noise.",
@@ -146,7 +146,7 @@ function PDRow({
   }, act), /*#__PURE__*/React.createElement("span", {
     className: `pd-label pd-l-${label.replace(/[^a-z]/g, "")}`,
     title: PD_LABEL_TIP[label] || label
-  }, label), /*#__PURE__*/React.createElement("span", {
+  }, label === "reliable" ? "held up so far" : label), /*#__PURE__*/React.createElement("span", {
     className: "pd-kinds"
   }, p.kind.map(k => /*#__PURE__*/React.createElement("em", {
     key: k,
@@ -168,16 +168,26 @@ function PDRow({
   }, /*#__PURE__*/React.createElement("div", {
     className: "pd-stats"
   }, /*#__PURE__*/React.createElement("div", {
-    title: "Independent occurrences across ~10 years (overlap-purged: outcome windows never stack, so the same episode isn't counted twice)."
-  }, /*#__PURE__*/React.createElement("span", null, "occurrences"), /*#__PURE__*/React.createElement("b", null, p.n)), /*#__PURE__*/React.createElement("div", {
+    title: "How often to expect it from here: an ordinary day, plus the fifth of its edge that patterns kept once they had been found."
+  }, /*#__PURE__*/React.createElement("span", null, "expect"), /*#__PURE__*/React.createElement("b", null, p.expect_rate == null ? "—" : p.expect_rate + "%")), /*#__PURE__*/React.createElement("div", {
+    title: "How often the SAME move happens after any random day \u2014 the bar to beat."
+  }, /*#__PURE__*/React.createElement("span", null, "any day"), /*#__PURE__*/React.createElement("b", null, p.baseline_rate, "%")), /*#__PURE__*/React.createElement("div", {
     title: "How often the claimed move followed, across ALL occurrences."
-  }, /*#__PURE__*/React.createElement("span", null, "hit rate"), /*#__PURE__*/React.createElement("b", null, p.hit_rate, "%")), /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement("span", null, "in the past"), /*#__PURE__*/React.createElement("b", null, p.hit_rate, "%")), /*#__PURE__*/React.createElement("div", {
+    title: "Independent occurrences across ~10 years (overlap-purged: outcome windows never stack, so the same episode isn't counted twice)."
+  }, /*#__PURE__*/React.createElement("span", null, "past cases"), /*#__PURE__*/React.createElement("b", null, p.n)), /*#__PURE__*/React.createElement("div", {
+    title: "What to expect on average from a trade in the stock, after estimated spread and slippage on both sides. It counts only the part of the edge that usually lasts."
+  }, /*#__PURE__*/React.createElement("span", null, "a trade, after costs"), /*#__PURE__*/React.createElement("b", {
+    className: p.ev_net_pct >= 0 ? "up" : "down"
+  }, p.ev_net_pct, "%"))), /*#__PURE__*/React.createElement("details", {
+    className: "panel-method"
+  }, /*#__PURE__*/React.createElement("summary", null, "Every number behind it"), /*#__PURE__*/React.createElement("div", {
+    className: "pd-stats"
+  }, /*#__PURE__*/React.createElement("div", {
     title: "Hit rate on the first 70% of history \u2014 the data the claim was FITTED on."
   }, /*#__PURE__*/React.createElement("span", null, "in-sample"), /*#__PURE__*/React.createElement("b", null, p.hit_rate_is, "%")), /*#__PURE__*/React.createElement("div", {
     title: "Hit rate on the last 30% \u2014 data the claim never saw."
   }, /*#__PURE__*/React.createElement("span", null, "out-of-sample"), /*#__PURE__*/React.createElement("b", null, p.hit_rate_oos == null ? "n/a" : p.hit_rate_oos + "%")), /*#__PURE__*/React.createElement("div", {
-    title: "How often the SAME move happens after any random day \u2014 the bar to beat."
-  }, /*#__PURE__*/React.createElement("span", null, "baseline"), /*#__PURE__*/React.createElement("b", null, p.baseline_rate, "%")), /*#__PURE__*/React.createElement("div", {
     title: `Binomial p-value vs baseline; q-value after Benjamini-Hochberg correction across ALL candidates searched. A pattern must survive q≤0.10 or it is labeled likely random.`
   }, /*#__PURE__*/React.createElement("span", null, "p / q"), /*#__PURE__*/React.createElement("b", null, p.p_value, p.q_value != null ? ` / ${p.q_value}` : "")), /*#__PURE__*/React.createElement("div", {
     title: "Bootstrap 5\u201395% confidence interval on the hit rate (400 resamples). Wide interval = small sample, don't trust the point estimate."
@@ -190,10 +200,6 @@ function PDRow({
   }, /*#__PURE__*/React.createElement("span", null, "p25 / p75"), /*#__PURE__*/React.createElement("b", null, M.p25, "% / ", M.p75, "%")), /*#__PURE__*/React.createElement("div", {
     title: "Best and worst outcomes across occurrences."
   }, /*#__PURE__*/React.createElement("span", null, "max / min"), /*#__PURE__*/React.createElement("b", null, M.max, "% / ", M.min, "%")), /*#__PURE__*/React.createElement("div", {
-    title: "Net expected value per trade after estimated bid/ask spread and slippage on both sides \u2014 a 70% hit rate with negative net EV is untradeable."
-  }, /*#__PURE__*/React.createElement("span", null, "EV (net)"), /*#__PURE__*/React.createElement("b", {
-    className: p.ev_net_pct >= 0 ? "up" : "down"
-  }, p.ev_net_pct, "%")), /*#__PURE__*/React.createElement("div", {
     title: "Median trading days until the claimed move was reached."
   }, /*#__PURE__*/React.createElement("span", null, "days to move"), /*#__PURE__*/React.createElement("b", null, p.days_to_move_median == null ? "—" : p.days_to_move_median)), /*#__PURE__*/React.createElement("div", {
     title: `Average maximum favorable excursion inside the window (daily ${falls ? "lows" : "highs"}; intraday order approximate).`
@@ -203,14 +209,14 @@ function PDRow({
     title: `Average maximum adverse excursion inside the window (daily ${falls ? "highs" : "lows"}; approximate).`
   }, /*#__PURE__*/React.createElement("span", null, "avg MAE"), /*#__PURE__*/React.createElement("b", {
     className: "down"
-  }, falls ? p.mfe_avg : p.mae_avg, "%"))), FT && /*#__PURE__*/React.createElement("div", {
+  }, falls ? p.mfe_avg : p.mae_avg, "%")))), FT && /*#__PURE__*/React.createElement("div", {
     className: "pd-ft",
     title: `FIRST-TOUCH race: which level got hit first after the signal — the ${FT.target_pct}% target or the ${FT.stop_pct}% stop. 'Ambiguous' = both inside the same daily bar (order unknowable from daily data) and is counted AGAINST the pattern. Median ${FT.median_days_to_target ?? "—"} days to target / ${FT.median_days_to_stop ?? "—"} days to stop.`
-  }, /*#__PURE__*/React.createElement("b", null, "First touch:"), " target (", FT.target_pct, "%) first in ", /*#__PURE__*/React.createElement("b", {
+  }, /*#__PURE__*/React.createElement("b", null, "Expect:"), " the ", FT.target_pct, "% target first ", /*#__PURE__*/React.createElement("b", {
     className: "up"
-  }, FT.p_target_first, "%"), " \xB7 stop (", FT.stop_pct, "%) first in ", /*#__PURE__*/React.createElement("b", {
+  }, Math.round(FT.expect_target ?? FT.p_target_first), "%"), " of the time, the ", FT.stop_pct, "% stop first ", /*#__PURE__*/React.createElement("b", {
     className: "down"
-  }, FT.p_stop_first, "%"), " \xB7 neither ", FT.p_neither, "% \xB7 ambiguous ", FT.p_ambiguous, "%"), p.context_note && /*#__PURE__*/React.createElement("div", {
+  }, Math.round(FT.expect_stop ?? FT.p_stop_first), "%"), ". In the past: ", FT.p_target_first, "% and ", FT.p_stop_first, "%."), p.context_note && /*#__PURE__*/React.createElement("div", {
     className: "pd-ctxnote",
     title: "The largest works-vs-fails split across the context buckets below."
   }, p.context_note), /*#__PURE__*/React.createElement("div", {
@@ -283,13 +289,13 @@ function PDCurrentSetup({
   }, /*#__PURE__*/React.createElement("em", null, "score"), /*#__PURE__*/React.createElement("b", null, a.actionability_now)), /*#__PURE__*/React.createElement("span", {
     title: "How closely today's market/volatility context matches the conditions in which this pattern historically worked (context-bucket match)."
   }, /*#__PURE__*/React.createElement("em", null, "similarity"), /*#__PURE__*/React.createElement("b", null, a.similarity, "%")), /*#__PURE__*/React.createElement("span", {
-    title: "Most likely move (median of all historical occurrences), with the 25th\u201375th percentile band."
+    title: "The middle move to expect from here, counting only the part of a pattern's edge that usually lasts. In brackets, the middle half of its past occurrences."
   }, /*#__PURE__*/React.createElement("em", null, "expected"), /*#__PURE__*/React.createElement("b", null, a.expected.median_pct > 0 ? "+" : "", a.expected.median_pct, "% (", a.expected.p25_pct, "\u2026", a.expected.p75_pct, "%)")), /*#__PURE__*/React.createElement("span", {
-    title: `Probability the target level is touched before the stop level (first-touch race, ambiguous bars counted against).`
+    title: "Chance to expect that the target is touched before the stop: an ordinary day's, plus the part of this pattern's edge that usually lasts."
   }, /*#__PURE__*/React.createElement("em", null, "target ", fmt$(a.levels.target_px)), /*#__PURE__*/React.createElement("b", {
     className: "up"
   }, a.levels.target_prob, "%")), /*#__PURE__*/React.createElement("span", {
-    title: "Probability the stop level is touched first."
+    title: "Chance to expect that the stop is touched first, on the same basis."
   }, /*#__PURE__*/React.createElement("em", null, "stop ", fmt$(a.levels.stop_px)), /*#__PURE__*/React.createElement("b", {
     className: "down"
   }, a.levels.stop_prob, "%")), /*#__PURE__*/React.createElement("span", {
@@ -452,7 +458,7 @@ function PDIntraday({
     title: `n=${s.n} sessions · hit ${s.hit_rate}% vs baseline ${s.baseline}% · p=${s.p_value} q=${s.q_value} · recent dates: ${(s.dates || []).join(", ")}`
   }, /*#__PURE__*/React.createElement("span", {
     className: `pd-label pd-l-${(s.label || "").replace(/[^a-z]/g, "")}`
-  }, s.label), /*#__PURE__*/React.createElement("span", {
+  }, s.label === "reliable" ? "held up so far" : s.label), /*#__PURE__*/React.createElement("span", {
     className: "pd-seq-sent"
   }, s.sentence))), res && /*#__PURE__*/React.createElement("div", {
     className: "pd-notes"

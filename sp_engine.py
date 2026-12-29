@@ -157,7 +157,8 @@ def _leg_costs(n_legs: int, cfg: dict) -> float:
 def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                      evidence_table: dict | None = None, state: str | None = None,
                      strategies=STRATEGIES, iv_entry_by_row: bool = True,
-                     with_paths: bool = False, clock=None) -> list[dict]:
+                     with_paths: bool = False, clock=None, moves=None,
+                     report_inside=None) -> list[dict]:
     """Every short-premium structure the chain supports inside the seller
     window, each carrying its economics, its separated probabilities at the
     CONTRACT's horizon, and its measured evidence. No gates yet — that is
@@ -168,22 +169,27 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
     `attach_paths` after ranking.
 
     `clock` is the moment of the quotes, for how much of today is left; with
-    only the date, the trade is measured from that day's close."""
+    only the date, the trade is measured from that day's close. `moves` is the
+    stock's move_forecast.Moves, and `report_inside` says whether a report's
+    reaction is still ahead by an expiry; if so the usual report move is
+    priced in (v5.53)."""
     spot = _num((chain.get("underlying") or {}).get("last")) or 0.0
     if spot <= 0 or not bars:
         return []
     st = cfg["select"]
     band = tuple(st["delta_band"])
     widths = [spot * float(w) for w in st["spread_widths_frac"]]
-    out = []
+    out, sized = [], {}
     for exp, dte in _expirations(chain, now, cfg):
         # The forecast is per session, so it gets the sessions left and not
         # 252/365 of the calendar days: Monday to Friday is 4, not 2.8 (v5.51).
         h_td = max(0.25, market_calendar.sessions_left(clock or now, date.fromisoformat(exp[:10])))
         f_years = h_td / sp.TD
-        sig = sp.sigma_for_horizon(bars, h_td, cfg.get("forecast") or {})
+        through = bool(report_inside and report_inside(date.fromisoformat(exp[:10])))
+        sig = sp.sigma_for_horizon(bars, h_td, cfg.get("forecast") or {}, moves=moves, report_ahead=through)
         if not sig:
             continue
+        sized[exp[:10]] = bool(sig.get("report_sized")) if through else None
         sigma_h = sig["sigma"]
         t_years = max(dte, 0.25) / 365.0
         per_side = {}
@@ -236,6 +242,8 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                     if abs(pc["width"] - cc["width"]) > 1e-9:
                         continue
                     out.append(_condor(sym, exp, dte, pc, cc, spot, cfg))
+    for c in out:
+        c["report_sized"] = sized.get(c["expiration"])
     # Cap PER STRATEGY, best expected value first, so a chain with many
     # strikes cannot crowd the spreads out with single-leg candidates.
     cap = int(st.get("max_candidates_per_symbol", 40))
@@ -497,6 +505,9 @@ def _gate_events(c: dict, ctx: dict, cfg: dict, event_mode: bool) -> tuple[bool,
         why.append(f"earnings in {int(earn_days)} days, inside this option's life "
                    f"(+{int(e['earnings_buffer_days'])}-day buffer) — normal premium selling never "
                    f"underwrites the report")
+    if inside and event_mode and c.get("report_sized") is False:
+        why.append("this stock's past report moves are not known, so a sale through its report "
+                   "cannot be priced")
     if not inside and event_mode:
         why.append("no earnings inside the option's life — not an event premium sale")
     macro_inside = [m for m in (ctx.get("macro_events") or [])

@@ -59,8 +59,8 @@ src.replace(/^\s{2}\["([^"]+)", "(\w+)", "(\w+)"/gm, (m, label, key, tip) => {
 });
 ok("the column table is complete (15+)", cols.length >= 15, String(cols.length));
 ["rank", "symbol", "move_pct", "strike", "beyond_sigma", "credit", "settles",
- "edge_per_contract", "p_close_above", "p_touch", "p_finishes_at_high", "grade",
- "n_own", "sigma_annual", "spread_pct", "oi", "iv"]
+ "edge_per_contract", "p_close_above", "p_touch", "left_pct",
+ "sigma_annual", "spread_pct", "oi", "iv"]
   .forEach((k) => ok(`column present: ${k}`, cols.some((c) => c.key === k)));
 const tipBlock = src.slice(src.indexOf("const SK_TIP = {"), src.indexOf("};", src.indexOf("const SK_TIP = {")));
 const defined = new Set();
@@ -99,22 +99,17 @@ ok("the engine ranks stage 1 on sigma, not percent",
 ok("delta is named as the risk-neutral price, not the real chance",
    /risk-neutral probability the market is charging/.test(src));
 ok("touch and close are distinguished", /A touch is what you feel; the close is what settles/.test(src));
-ok("the finish-at-high rarity is the stated basis", /that rarity is what\s*\n?\s*this trade is built on|that is the behaviour this trade is built on/.test(src));
-ok("pooled evidence is graded and disclosed",
-   /MOSTLY POOLED/.test(src) && /MOSTLY POOLED/.test(ev));
-ok("the share of the stock's own evidence is shown", /weight_own/.test(src) && /weight_own/.test(ev));
-ok("the size of the measured record is on screen", /n_sessions/.test(src) && /830,059|n_sessions/.test(src));
+ok("the size of the measured record is on screen", /data\.measured\.n /.test(src) && /"measured":/.test(scan));
 ok("the engine never claims a close above a strike never touched",
    /p_touch/.test(ev) && /touching is never rarer|p_touch/.test(ev));
 
 // ── 5. the session assumption is stated ─────────────────────────────────
 ok("the session elapsed is on screen", /of the session gone/.test(src));
-ok("MEASURED versus MODELED is stated for the session",
-   /session left \{data\.session_profile\}/.test(src) && /MEASURED from %d sessions/.test(scan));
-ok("the card names the clock fallback as the largest approximation",
-   /largest approximation on this card/.test(src));
-ok("the engine labels the fallback MODELED", /MODELED \(clock/.test(ev));
-ok("the settlement scales with the session left", /session_scale/.test(ev) && /settles_full_session/.test(src));
+ok("what is still to come is measured by the hour, not assumed from the clock",
+   /def left_from_here/.test(ev) && /spike_left\.json/.test(ev));
+ok("a report day is priced as one, and said on the card",
+   /report_day=reported is not False/.test(scan) && /trading on its own earnings today/.test(src));
+ok("the safety margin on big runs is disclosed", /CUSHION/.test(ev) && /safety margin/.test(src));
 
 // ── 6. refusals and disclosed limits ────────────────────────────────────
 ok("takeover spikes are refused in the engine", /_catalyst_refusal/.test(scan)
@@ -160,17 +155,15 @@ ok("the worker stops when nobody is looking", /WORKER_IDLE_SECS/.test(scan));
 ok("same-day expiries only", /"max_dte": 0/.test(scan));
 ok("one bounded chain call per candidate", /strike_count=int\(st\["strike_count"\]\)/.test(scan));
 ok("every field the card reads is written by the scanner",
-   ["p_close_above", "p_touch", "p_finishes_at_high", "grade", "n_own", "weight_own",
-    "settles", "settles_full_session", "edge_per_contract", "beyond_sigma",
-    "move_sigma", "sigma_annual", "session_basis", "spread_pct"]
+   ["p_close_above", "p_touch", "left_pct", "reported",
+    "settles", "settles_average", "cushion", "edge_per_contract", "beyond_sigma",
+    "move_sigma", "sigma_annual", "spread_pct"]
      .every((k) => new RegExp(`"${k}":`).test(scan)));
 ok("dates are spelled out", /month: "long", day: "numeric", year: "numeric"/.test(src));
 
 // ── 8. the market's own calendar (v4.84) ────────────────────────────────
 ok("the session clock follows the calendar, not a 4pm constant",
    /_cal\.close_time\(n\.date\(\)\)/.test(scan));
-ok("the variance profile skips holidays and half days",
-   /_cal\.is_session\(d\) or _cal\.is_early_close\(d\)/.test(scan));
 ok("a closed board names the holiday and the next session",
    /_closed_reason/.test(scan) && /next_session/.test(scan));
 ok("the card shows a holiday or a short session",

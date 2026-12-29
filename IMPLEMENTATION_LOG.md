@@ -7155,3 +7155,28 @@ very simple yet much more powerful under the hood."
   the method, the scores, and what was tried and left out.
 - It does not find the exact top. Orders at its prices filled no closer to it
   than a fixed line did, and the card says so.
+
+## v5.53 — One better forecast behind every strike
+
+Jerry: "increase and check all my math ... simpler, but the calculation behind
+it much more sophisticated."
+
+- **Every seller's number was graded** on 134 stocks and ten years. Weekly
+  Sell's "15%" call was passed 32% of the time when the stock was wild and 30%
+  with a report due. It is now 17% and 19% (`MOVE_FORECAST.md`).
+- **One forecast** (`move_forecast.py`) now feeds Weekly Sell, When to sell,
+  Best Setup, the Sell board, Premium Edge and the Investment tab. Report days
+  are taken out of the past and put back when one is ahead.
+- **Best Setup** no longer lets "it is stretched, fade it" overrule a better
+  trade. The lean breaks near ties, which is what it was measured to be worth.
+- **The Sell board's event mode** priced a sale through a report without the
+  report's move. It adds it, and refuses when past report moves are not known.
+- **Spike** is measured from the price now, by the hour, on hourly bars. It
+  had charged three to four times the real cost by the afternoon and did not
+  notice a report day. A safety margin covers the biggest runs. Three confusing
+  columns are gone.
+- **Patterns** says what to expect, not what the past flattered. Its "reliable"
+  ones claimed 61% and 44% came true. It would now have said 43%.
+- On a phone, stacked tables no longer push their right-hand numbers off the
+  screen, and a pattern's sentence is no longer one letter wide.
+- Without report dates each engine keeps its old method and Weekly Sell says so.

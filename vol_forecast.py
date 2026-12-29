@@ -379,7 +379,7 @@ def choose_model(bars, cfg=None):
 # ── the forecast ────────────────────────────────────────────────────────────
 
 def expected_rv30(bars, cfg=None, choice=None, earnings_within_horizon=False,
-                  earnings_hist_avg_abs_pct=None, earnings_hist_n=0):
+                  earnings_hist_avg_abs_pct=None, earnings_hist_n=0, reports=None):
     """ExpectedRV30 — the number IV30 is judged against.
 
     Returns {"erv30", "erv30_event", "method", "components", "anchor",
@@ -412,6 +412,16 @@ def expected_rv30(bars, cfg=None, choice=None, earnings_within_horizon=False,
     else:
         erv = _blend(cands, cfg.get("global_weights", GLOBAL_WEIGHTS), anchor, shrink)
         method = (choice or {}).get("method", "global blend")
+    # With the report dates known, the forecast that leaves report days out
+    # (move_forecast.py, v5.53): 8% closer at a week, 14% in the month after one.
+    report_var = None
+    if reports is not None:
+        import move_forecast as mf
+        moves = mf.Moves(bars, reports)
+        better = moves.sigma(horizon)
+        if better:
+            erv, method = better, "report days left out, and a fit on how it moved lately"
+            report_var = moves.report_var()
     if erv is None or erv <= 0:
         return None
     quality = "ok" if len(bars) >= 260 and len(cands) >= 4 else "thin_history"
@@ -430,9 +440,13 @@ def expected_rv30(bars, cfg=None, choice=None, earnings_within_horizon=False,
             f"typical stock ({GAP_RATIO_DEFAULT:.2f}) — too little history "
             f"to measure this one"),
     }
+    if earnings_within_horizon and report_var and not earnings_hist_avg_abs_pct:
+        earnings_hist_avg_abs_pct = math.sqrt(report_var) * 100.0
+        earnings_hist_n = min(8, len(moves.report_moves))
     if earnings_within_horizon and earnings_hist_n >= 3 and earnings_hist_avg_abs_pct:
         m = float(earnings_hist_avg_abs_pct) / 100.0
-        extra_var = (m * m) * (TRADING_DAYS / horizon)
+        # The mean square, when known: the square of the mean move is smaller.
+        extra_var = (report_var or m * m) * (TRADING_DAYS / horizon)
         erv_event = math.sqrt(erv * erv + extra_var)
         out["erv30_event"] = round(erv_event, 4)
         out["event_adj"] = {

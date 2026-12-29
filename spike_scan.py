@@ -41,8 +41,9 @@ from pathlib import Path
 
 import market_calendar as _cal
 import spike_evidence as sev
+from move_forecast import reaction_days
 
-SPIKE_SCAN_VERSION = "spike-scan-1.0.0"
+SPIKE_SCAN_VERSION = "spike-scan-2.0.0"
 
 # Providers, wired by options_dashboard
 _SCHWAB = None
@@ -51,7 +52,7 @@ _BARS_FN = None
 _MARKET_OPEN_FN = None
 _NOW_FN = None
 _CATALYST_FN = None
-_MINUTE_DAY_FN = None
+_REPORTS_FN = None
 _QUOTES_FN = None
 _DATA_DIR: Path | None = None
 QUOTE_BATCH = 100
@@ -60,9 +61,8 @@ _LOCK = threading.RLock()
 _STATE: dict = {
     "rows": [], "as_of": None, "scanning": False, "thread": None, "error": None,
     "universe": 0, "scanned": 0, "candidates": [], "refused": [], "last_req": 0.0,
-    "by_symbol": {}, "profile": None, "profile_day": None, "warming": 0,
+    "by_symbol": {}, "warming": 0,
 }
-_TABLES: dict = {}           # symbol -> (day, ticker table)
 _SIGMAS: dict = {}           # symbol -> (day, daily sigma)
 
 WORKER_IDLE_SECS = 300       # stop the loop when nobody is looking
@@ -81,19 +81,19 @@ DEFAULTS = {
                   "min_volume": 0, "min_underlying_dollar_volume": 2e7},
     "edge": {"min_edge_per_contract": 5.0, "min_credit": 0.10},
     "events": {"refuse_kinds": ["BUYOUT", "MERGER DEAL", "MERGER VOTE", "DEAL CLOSED"]},
-    "scan": {"cycle_seconds": CYCLE_SECS, "profile_days": 15, "profile_symbol": "SPY",
+    "scan": {"cycle_seconds": CYCLE_SECS,
              "cold_fetches_per_pass": 40, "sigma_ttl_days": 4},
 }
 
 
 def configure(schwab_getter=None, board_getter=None, bars_fn=None, market_open_fn=None,
-              now_fn=None, catalyst_fn=None, minute_day_fn=None, data_dir=None,
+              now_fn=None, catalyst_fn=None, reports_fn=None, data_dir=None,
               quotes_fn=None) -> None:
     global _SCHWAB, _BOARD_FN, _BARS_FN, _MARKET_OPEN_FN, _NOW_FN, _CATALYST_FN
-    global _MINUTE_DAY_FN, _DATA_DIR, _QUOTES_FN
+    global _REPORTS_FN, _DATA_DIR, _QUOTES_FN
     _SCHWAB, _BOARD_FN, _BARS_FN = schwab_getter, board_getter, bars_fn
     _MARKET_OPEN_FN, _NOW_FN, _CATALYST_FN = market_open_fn, now_fn, catalyst_fn
-    _MINUTE_DAY_FN, _QUOTES_FN = minute_day_fn, quotes_fn
+    _REPORTS_FN, _QUOTES_FN = reports_fn, quotes_fn
     _DATA_DIR = Path(data_dir) if data_dir else None
 
 
@@ -280,82 +280,6 @@ def market_phase(now: datetime | None = None) -> str:
     return "pre" if n < o else ("open" if n < c else "post")
 
 
-def session_profile(refresh: bool = False) -> list | None:
-    """How much of a session's variance is still ahead at each point of the
-    day, MEASURED from a liquid proxy's own minute bars over recent
-    sessions.
-
-    Risk does not arrive evenly through the day — the open and the close
-    carry far more of it than midday — and this trade is priced almost
-    entirely on how much is left. Without this the module falls back to the
-    clock and labels the answer MODELED. Built once a day; a handful of
-    calls, not per candidate."""
-    cfg = config()
-    today = _now().date().isoformat()
-    with _LOCK:
-        if _STATE["profile"] and _STATE["profile_day"] == today and not refresh:
-            return _STATE["profile"]
-    if not _MINUTE_DAY_FN:
-        return None
-    sym = str((cfg["scan"] or {}).get("profile_symbol") or "SPY")
-    ndays = int((cfg["scan"] or {}).get("profile_days") or 15)
-    buckets = 26                     # 15-minute blocks across a 6.5-hour session
-    acc = [0.0] * buckets
-    used = 0
-    d = _now().date()
-    tries = 0
-    while used < ndays and tries < ndays * 3:
-        tries += 1
-        d -= timedelta(days=1)
-        # Skip anything that is not a full session. A holiday would cost a
-        # wasted broker call for bars that do not exist; a half day would
-        # pour a 3.5-hour shape into a 6.5-hour mould and quietly claim the
-        # afternoon is dead.
-        if not _cal.is_session(d) or _cal.is_early_close(d):
-            continue
-        try:
-            bars = _MINUTE_DAY_FN(sym, d.isoformat())
-        except Exception:  # noqa: BLE001
-            bars = None
-        if not bars or len(bars) < 100:
-            continue
-        var = [0.0] * buckets
-        prev = None
-        for b in bars:
-            c = _num(b.get("close"))
-            ts = b.get("datetime") or b.get("time") or b.get("ts")
-            if c is None or c <= 0 or ts is None:
-                continue
-            try:
-                # Eastern, like the bell below; the server runs on UTC (v5.51).
-                t = datetime.fromtimestamp(float(ts) / 1000.0, _now().tzinfo)
-            except Exception:  # noqa: BLE001
-                continue
-            mins = (t.hour - SESSION_OPEN.hour) * 60 + (t.minute - SESSION_OPEN.minute)
-            if mins < 0 or mins >= 390:
-                continue
-            if prev and prev > 0:
-                var[min(buckets - 1, mins * buckets // 390)] += math.log(c / prev) ** 2
-            prev = c
-        tot = sum(var)
-        if tot <= 0:
-            continue
-        run = 0.0
-        for i in range(buckets):
-            run += var[i]
-            acc[i] += 1.0 - run / tot          # share still ahead after bucket i
-        used += 1
-    if used < 3:
-        return None
-    prof = [(0.0, 1.0)] + [((i + 1) / buckets, max(0.0, min(1.0, acc[i] / used)))
-                           for i in range(buckets)]
-    with _LOCK:
-        _STATE["profile"] = prof
-        _STATE["profile_day"] = today
-        _STATE["profile_days_used"] = used
-    return prof
-
-
 # ── per-symbol caches ───────────────────────────────────────────────────────
 def _bars_with_reason(sym: str) -> tuple[list | None, str | None]:
     """The bars, and — when there are none — WHY there are none.
@@ -377,21 +301,6 @@ def _bars_with_reason(sym: str) -> tuple[list | None, str | None]:
 
 def _bars(sym: str) -> list | None:
     return _bars_with_reason(sym)[0]
-
-
-def _table_for(sym: str, bars: list) -> dict | None:
-    """This ticker's own record of what it does after a run, built at most
-    once a day — it is a pass over ten years of bars."""
-    today = _now().date().isoformat()
-    hit = _TABLES.get(sym)
-    if hit and hit[0] == today:
-        return hit[1]
-    try:
-        t = sev.ticker_table(bars)
-    except Exception:  # noqa: BLE001
-        return None
-    _TABLES[sym] = (today, t)
-    return t
 
 
 SIGMA_TTL_DAYS = 4               # a 20-day sigma barely moves in a day
@@ -594,8 +503,18 @@ def _catalyst_refusal(sym: str, cfg: dict) -> str | None:
     return None
 
 
+def _reported(sym: str, today: date) -> bool | None:
+    """Is the stock trading on its own report today? None when its report
+    dates are not known, and then it is priced as if it were (v5.53)."""
+    try:
+        reports = _REPORTS_FN(sym) if _REPORTS_FN else None
+    except Exception:  # noqa: BLE001
+        reports = None
+    return None if reports is None else today in reaction_days(reports)
+
+
 def analyze(cand: dict, chain: dict, bars: list, cfg: dict | None = None,
-            now: datetime | None = None, profile: list | None = None) -> dict | None:
+            now: datetime | None = None) -> dict | None:
     """Every same-day call above the current price on one name, priced
     against the measured record."""
     cfg = cfg or config()
@@ -606,8 +525,8 @@ def analyze(cand: dict, chain: dict, bars: list, cfg: dict | None = None,
     if not exps:
         return None
     sym = cand["symbol"]
-    table = _table_for(sym, bars)
     elapsed = elapsed_fraction(n)
+    reported = _reported(sym, today)
     spot = _num((chain.get("underlying") or {}).get("last")) or cand["last"]
     rows = []
     for exp in exps:
@@ -618,7 +537,7 @@ def analyze(cand: dict, chain: dict, bars: list, cfg: dict | None = None,
             if not k or k <= spot or bid is None:
                 continue
             a = sev.assess(spot=spot, strike=k, prev_close=cand["prev_close"], bars=bars,
-                           credit=bid, elapsed_frac=elapsed, profile=profile, table=table)
+                           credit=bid, elapsed_frac=elapsed, report_day=reported is not False)
             if not a:
                 continue
             if a["beyond_sigma"] < float(st["min_beyond_sigma"]):
@@ -626,7 +545,6 @@ def analyze(cand: dict, chain: dict, bars: list, cfg: dict | None = None,
             ok, why = _liquidity(r, cfg)
             ask = _num(r.get("ask")) or 0.0
             mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else bid
-            ev = a["evidence"]
             rows.append({
                 "symbol": sym, "expiration": str(exp)[:10], "strike": k,
                 "spot": spot, "prev_close": cand["prev_close"],
@@ -638,14 +556,10 @@ def analyze(cand: dict, chain: dict, bars: list, cfg: dict | None = None,
                 "spread_pct": (((ask - bid) / mid * 100.0) if mid > 0 else None),
                 "oi": _num(r.get("openInterest")), "volume": _num(r.get("volume")),
                 "iv": _num(r.get("iv")), "delta": _num(r.get("delta")),
-                "p_close_above": ev["p_close_above"], "p_touch": ev["p_touch"],
-                "p_finishes_at_high": ev["p_finishes_at_high"],
-                "grade": ev["grade"], "n_own": ev["n_own"], "weight_own": ev["weight_own"],
-                "clamped": ev["clamped"],
-                "settles": a["settlement"]["dollars"],
-                "settles_full_session": a["settlement"]["full_session_dollars"],
-                "session_scale": a["settlement"]["session_scale"],
-                "session_basis": a["settlement"]["session_basis"],
+                "p_close_above": a["p_close_above"], "p_touch": a["p_touch"],
+                "left_pct": a["left_pct"], "reported": reported,
+                "settles": a["settles"], "settles_average": a["settles_average"],
+                "cushion": a["cushion"],
                 "elapsed": elapsed,
                 "edge_per_share": a["edge_per_share"],
                 "edge_per_contract": a["edge_per_contract"],
@@ -657,8 +571,7 @@ def analyze(cand: dict, chain: dict, bars: list, cfg: dict | None = None,
         return None
     return {"symbol": sym, "spot": spot, "move_sigma": cand["move_sigma"],
             "change_pct": cand["change_pct"], "sigma_annual": cand["sigma_annual"],
-            "n_strikes": len(rows), "rows": rows,
-            "table_grade": (rows[0]["grade"] if rows else None)}
+            "n_strikes": len(rows), "rows": rows}
 
 
 def qualify(rows: list, cfg: dict | None = None) -> tuple[list, list]:
@@ -691,7 +604,6 @@ def _scan(sc) -> None:
     st = cfg["select"]
     n = _now()
     cands, universe = stage1(cfg)
-    profile = session_profile()
     today = n.date().isoformat()
     to_date = (n.date() + timedelta(days=int(st["max_dte"]))).isoformat()
     # Spelled out, because "2026-09-08" is a record key and not a date a
@@ -734,7 +646,7 @@ def _scan(sc) -> None:
         bars, bars_why = _bars_with_reason(sym)
         if bars is None:
             return sym, None, [{"symbol": sym, "why": [bars_why], "gate": "data"}]
-        res = analyze(c, chain, bars, cfg, n, profile)
+        res = analyze(c, chain, bars, cfg, n)
         if not res:
             return sym, None, [{"symbol": sym,
                                 "why": [f"options expire {window_words}, but no call "
@@ -828,11 +740,7 @@ def snapshot(top_n: int | None = None) -> dict:
                                               "sigma_annual", "last")} for c in cands],
             "refused": refused[:40],
             "elapsed": elapsed_fraction(),
-            "session_profile": ("MEASURED from %d sessions of minute bars"
-                                % _STATE.get("profile_days_used", 0)) if _STATE.get("profile")
-                               else "MODELED (clock)",
-            "prior": {"n_sessions": sev.universe_prior().get("n_sessions"),
-                      "n_names": sev.universe_prior().get("n_names")},
+            "measured": {k: sev.left_model().get(k) for k in ("n", "stocks", "from", "to")},
             "calendar": _calendar_note(),
             # One word for which part of the clock we are in, so the card can
             # be brief without re-deriving it from the prose. See market_phase.
