@@ -268,7 +268,8 @@ class ThePageTellsTheTruth(unittest.TestCase):
         self.shows(row, "invalid > $%.2f" % fall["levels"]["invalidation_px"])
         self.hides(row, "invalid <")
         page.click(f'.pd-head:has-text("{fall["sentence"][:60]}")')
-        body = page.text(".pd-row.open .pd-stats")
+        page.click('.pd-row.open summary:has-text("Every number behind it")')     # folded since v5.53
+        body = page.text(".pd-row.open details .pd-stats")
         self.shows(body, f"avg MFE {pat['mae_avg']}%", f"avg MAE {pat['mfe_avg']}%")
         self.assertFalse(page.errors, page.errors[:2])
 
