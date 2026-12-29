@@ -1063,9 +1063,7 @@
       ]
     },
     "scan": {
-      "cycle_seconds": 120,
-      "profile_days": 15,
-      "profile_symbol": "SPY"
+      "cycle_seconds": 120
     }
   },
   "hedge": {

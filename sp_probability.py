@@ -143,7 +143,8 @@ def horizon_bucket(h_td: float) -> str:
     return "42"
 
 
-def sigma_for_horizon(bars, h_td: float, cfg: dict | None = None) -> dict | None:
+def sigma_for_horizon(bars, h_td: float, cfg: dict | None = None, moves=None,
+                      report_ahead: bool = False) -> dict | None:
     """The volatility the contract's OWN horizon is judged against.
 
     Returns {sigma, basis, bucket, components, anchor, n_bars} or None when
@@ -151,8 +152,19 @@ def sigma_for_horizon(bars, h_td: float, cfg: dict | None = None) -> dict | None
     √T. Every bucket reproduces vol_forecast's ExpectedRV30 blend by default
     (same estimators, same anchor shrink) — see HORIZON_BLENDS_DEFAULT for
     the measured reason — so nothing already on screen changes.
+
+    `moves` (move_forecast.Moves, v5.53) replaces the blend when the report
+    dates are known; `report_ahead` then adds this stock's usual report move,
+    and `report_sized` says whether that was possible.
     """
     cfg = cfg or {}
+    v = moves.daily_var(h_td) if moves is not None else None
+    if v:
+        rep = moves.report_var() if report_ahead else None
+        return {"sigma": round(math.sqrt((v + (rep or 0.0) / h_td) * TD), 5), "bucket": horizon_bucket(h_td),
+                "basis": (f"forecast for a {int(round(h_td))}-session horizon (report days left out"
+                          + (", this stock's usual report move added)" if rep else ")")),
+                "components": {}, "anchor": None, "n_bars": len(bars), "report_sized": rep is not None}
     if not bars or len(bars) < int(cfg.get("min_history_bars", 120)):
         return None
     cands = vf.candidates(bars, cfg)

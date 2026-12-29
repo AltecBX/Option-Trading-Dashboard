@@ -21613,6 +21613,8 @@ function WeeklySellSetupCard({
     const tLo = typical && typical.low ? at(typical.low.price) : null;
     const tHi = typical && typical.high ? at(typical.high.price) : null;
     const nowAt = at(currentPrice);
+    const sized = !!plan.sample.sized;
+    const sizedWord = sized ? ", judged at how much it moves now" : "";
     const srcWord = s => s === "history" ? "this stock's own history" : "the option market's implied move";
     return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
       className: "wos-rl-h",
@@ -21657,14 +21659,14 @@ function WeeklySellSetupCard({
       className: "wos-ends"
     }, /*#__PURE__*/React.createElement("span", {
       className: "wos-end lo",
-      title: `Sell puts at or below this level. Over ${plan.sample.n} matched ${plan.sessions}-session windows, this stock closed below it about ${plan.band.target_itm_pct.toFixed(0)}% of the time. The line came from ${srcWord(lo.source)} — the engine keeps whichever of the two is more cautious.`
+      title: `Sell puts at or below this level. This stock should close below it about ${plan.band.target_itm_pct.toFixed(0)}% of the time${sizedWord}. The line came from ${srcWord(lo.source)} — the engine keeps whichever of the two is more cautious.`
     }, /*#__PURE__*/React.createElement("em", null, "SELL PUTS BELOW"), /*#__PURE__*/React.createElement("b", {
       className: "num"
     }, f$(lo.price)), /*#__PURE__*/React.createElement("span", {
       className: "num"
     }, fp(lo.pct), " \xB7 ", lo.source)), /*#__PURE__*/React.createElement("span", {
       className: "wos-end hi",
-      title: `Sell calls at or above this level. Over ${plan.sample.n} matched ${plan.sessions}-session windows, this stock closed above it about ${plan.band.target_itm_pct.toFixed(0)}% of the time. The line came from ${srcWord(hi.source)} — the engine keeps whichever of the two is more cautious.`
+      title: `Sell calls at or above this level. This stock should close above it about ${plan.band.target_itm_pct.toFixed(0)}% of the time${sizedWord}. The line came from ${srcWord(hi.source)} — the engine keeps whichever of the two is more cautious.`
     }, /*#__PURE__*/React.createElement("em", null, "SELL CALLS ABOVE"), /*#__PURE__*/React.createElement("b", {
       className: "num"
     }, f$(hi.price)), /*#__PURE__*/React.createElement("span", {
@@ -21677,12 +21679,10 @@ function WeeklySellSetupCard({
     }, fmt$(typical.low.price, 2)), /*#__PURE__*/React.createElement("span", null, "to ", fmt$(typical.high.price, 2))), /*#__PURE__*/React.createElement("div", {
       className: "wos-posline"
     }, /*#__PURE__*/React.createElement("span", {
-      title: `Overlapping windows from ${plan.sample.n + plan.sessions} sessions of daily history. Overlap is why the count is high — every observation the history holds is used, and the count is shown rather than dressed up as independent weeks.`
-    }, "measured on ", /*#__PURE__*/React.createElement("b", {
+      title: sized ? "Each past stretch of the same length is resized to how much this stock moves now, so a calm year does not make a wild week look safe. Earnings weeks are left out, and this stock's usual earnings move is added when a report lands before this expiry. On years and stocks it had never seen, the 15% level was passed 13 to 19% of the time, wild weeks and earnings weeks included. Counted the old way, up to 32%." : "Past stretches of the same length, counted as they fell. This stock's earnings dates or a long enough history were not available, so they could not be resized to how much it moves now. Be careful when it is moving more than usual."
+    }, plan.sample.n ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("b", {
       className: "num"
-    }, plan.sample.n), " matching ", plan.sessions, "-session windows", plan.sample.from ? /*#__PURE__*/React.createElement(React.Fragment, null, " since ", /*#__PURE__*/React.createElement("b", {
-      className: "num"
-    }, plan.sample.from)) : null), emPct != null && /*#__PURE__*/React.createElement("span", {
+    }, plan.sample.n), " past stretches of ", plan.sessions, " session", plan.sessions === 1 ? "" : "s", sized ? ", sized to how it moves now" : "") : "past weeks not used: too little is known about this stock's earnings moves"), emPct != null && /*#__PURE__*/React.createElement("span", {
       title: plan.em && plan.em.source === "straddle" ? "The at-the-money straddle mid on the live chain — what the option market is charging for the move to this expiry." : "Expected move to this expiry."
     }, "market\u2019s priced move ", /*#__PURE__*/React.createElement("b", {
       className: "num"

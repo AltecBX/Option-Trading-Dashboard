@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from unittest import mock
 
 import sell_scan as ss
 import sp_engine as E
@@ -292,6 +293,17 @@ class ACondorIsAsGoodAsItsWorseSide(unittest.TestCase):
     def test_the_board_row_shows_the_worse_side(self):
         r = ss._row(self.ev({"oi": 3, "volume": 0, "spread_pct": 70.0}))
         self.assertEqual((70.0, 3, 0), (r["spread_pct"], r["oi"], r["volume"]))
+
+
+class EvidenceUnits(unittest.TestCase):
+    def test_a_table_is_never_read_in_another_forecasts_units(self):
+        """v5.53. Report dates that load after the first pass change the unit."""
+        built = []
+        with mock.patch.object(ss, "_DATA_DIR", None), mock.patch.dict(ss._EVIDENCE_MEM, clear=True), \
+                mock.patch.object(ss.ev, "breach_table", side_effect=lambda b, moves=None: built.append(moves) or {"m": moves}):
+            for m in (None, None, "sized", "sized", None):
+                self.assertEqual(m, ss.evidence_table("X", [], {}, m)["m"])
+        self.assertEqual([None, "sized", None], built)
 
 
 if __name__ == "__main__":

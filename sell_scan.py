@@ -34,6 +34,8 @@ import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import edge_scan
+import move_forecast as mf
 import sp_engine as E
 import sp_evidence as ev
 
@@ -109,34 +111,36 @@ def _evidence_path(sym: str) -> Path | None:
     return None if _DATA_DIR is None else _DATA_DIR / "sell" / "evidence" / f"{sym}.json"
 
 
-def evidence_table(sym: str, bars: list, cfg: dict) -> dict:
+def evidence_table(sym: str, bars: list, cfg: dict, moves=None) -> dict:
     """The ticker's measured breach table, computed at most once per
     `scan.evidence_cache_hours` (memory first, then disk)."""
     hours = float((cfg.get("scan") or {}).get("evidence_cache_hours", 20))
     today = _today().isoformat()
+    # The table is in the units of the forecast it was built with (v5.53).
+    key = (today, bool(moves))
     hit = _EVIDENCE_MEM.get(sym)
-    if hit and hit[0] == today:
+    if hit and hit[0] == key:
         return hit[1]
     p = _evidence_path(sym)
     if p is not None and p.exists():
         try:
             disk = json.loads(p.read_text())
             age_h = (time.time() - float(disk.get("_ts") or 0)) / 3600.0
-            if age_h < hours and disk.get("n_bars") == len(bars):
+            if age_h < hours and disk.get("n_bars") == len(bars) and bool(disk.get("sized")) == bool(moves):
                 tab = disk["table"]
                 # JSON turns int/float keys into strings; restore the shape
                 tab["cells"] = {st: {int(h): {float(k): v for k, v in ks.items()}
                                      for h, ks in hs.items()} for st, hs in tab["cells"].items()}
-                _EVIDENCE_MEM[sym] = (today, tab)
+                _EVIDENCE_MEM[sym] = (key, tab)
                 return tab
         except Exception:  # noqa: BLE001
             pass
-    tab = ev.breach_table(bars)
-    _EVIDENCE_MEM[sym] = (today, tab)
+    tab = ev.breach_table(bars, moves=moves)
+    _EVIDENCE_MEM[sym] = (key, tab)
     if p is not None:
         try:
             tmp = p.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({"_ts": time.time(), "n_bars": len(bars), "table": tab},
+            tmp.write_text(json.dumps({"_ts": time.time(), "n_bars": len(bars), "sized": bool(moves), "table": tab},
                                       separators=(",", ":")))
             tmp.replace(p)
         except Exception:  # noqa: BLE001
@@ -232,12 +236,17 @@ def on_chain(sym: str, chain: dict, bars: list, context: dict) -> dict | None:
     now = context.get("now") or _today()
     if isinstance(now, str):
         now = date.fromisoformat(now[:10])
-    tab = evidence_table(sym, bars, cfg)
+    reports = edge_scan.reports_for(sym)
+    moves = mf.Moves(bars, reports) if reports is not None else None
+    if moves is not None and moves.daily_var(1) is None:
+        moves = None
+    tab = evidence_table(sym, bars, cfg, moves)
     state = ev.current_state(bars)
     ctx = _context_for(sym, chain, bars, context)
     clock = _now()
     cands = E.build_candidates(sym, chain, bars, now, cfg, evidence_table=tab,
-                               state=state["states"][-1],
+                               state=state["states"][-1], moves=moves,
+                               report_date=None if (ctx["earnings_in_days"] or 0) < 0 else ctx["earnings_date"],
                                # how much of today is left, when `now` is today
                                clock=clock if clock.date() == now else None)
     per_mode = {}

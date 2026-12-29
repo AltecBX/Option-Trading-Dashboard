@@ -46,7 +46,7 @@ function PDPathChart({ chart, claim }) {
 }
 
 const PD_LABEL_TIP = {
-  "reliable": "Survived every check: enough occurrences, out-of-sample held up, stable across time folds, and beat baseline after multiple-testing correction.",
+  "reliable": "Passed every check on the past: enough cases, steady over time, better than an ordinary day. That is not a promise. Followed for 3.5 years after they were found, patterns with this label kept about a fifth of their edge, which is what \"expect\" shows.",
   "unstable": "The edge exists in some periods but swings widely across time folds or drops sharply out-of-sample — position sizing should not trust the headline rate.",
   "weakening": "The long-run rate is solid but the most recent fold is performing well below it — the behavior may be fading.",
   "likely random": "Did not beat the baseline convincingly after correcting for the hundreds of candidates searched — treat as noise.",
@@ -93,7 +93,7 @@ function PDRow({ p, sym, onBacktest, onOptBacktest, onWatch, watching, apiFetch 
               title={`ACTIONABILITY ${act}/100 — ranks how tradeable this is, not just how often it hit: net expected value after estimated spread+slippage (${p.ev_net_pct != null ? p.ev_net_pct + "%" : "n/a"}/trade), out-of-sample performance, sample size, fold consistency, reward-vs-risk (MFE/MAE), speed, and liquidity. Statistical confidence is ${p.confidence}/100.`}>
           {act}
         </span>
-        <span className={`pd-label pd-l-${label.replace(/[^a-z]/g, "")}`} title={PD_LABEL_TIP[label] || label}>{label}</span>
+        <span className={`pd-label pd-l-${label.replace(/[^a-z]/g, "")}`} title={PD_LABEL_TIP[label] || label}>{label === "reliable" ? "held up so far" : label}</span>
         <span className="pd-kinds">
           {p.kind.map(k => <em key={k} className={`pd-kind pd-k-${k.replace(/[^a-z]/g, "")}`}>{k}</em>)}
           {p.triggered_now && <em className="pd-kind pd-k-now" title="This setup is TRUE on the latest bar — see the Current Setup section above.">active now</em>}
@@ -109,29 +109,35 @@ function PDRow({ p, sym, onBacktest, onOptBacktest, onWatch, watching, apiFetch 
       {open && (
         <div className="pd-body">
           <div className="pd-stats">
-            <div title="Independent occurrences across ~10 years (overlap-purged: outcome windows never stack, so the same episode isn't counted twice)."><span>occurrences</span><b>{p.n}</b></div>
-            <div title="How often the claimed move followed, across ALL occurrences."><span>hit rate</span><b>{p.hit_rate}%</b></div>
-            <div title="Hit rate on the first 70% of history — the data the claim was FITTED on."><span>in-sample</span><b>{p.hit_rate_is}%</b></div>
-            <div title="Hit rate on the last 30% — data the claim never saw."><span>out-of-sample</span><b>{p.hit_rate_oos == null ? "n/a" : p.hit_rate_oos + "%"}</b></div>
-            <div title="How often the SAME move happens after any random day — the bar to beat."><span>baseline</span><b>{p.baseline_rate}%</b></div>
-            <div title={`Binomial p-value vs baseline; q-value after Benjamini-Hochberg correction across ALL candidates searched. A pattern must survive q≤0.10 or it is labeled likely random.`}><span>p / q</span><b>{p.p_value}{p.q_value != null ? ` / ${p.q_value}` : ""}</b></div>
-            <div title="Bootstrap 5–95% confidence interval on the hit rate (400 resamples). Wide interval = small sample, don't trust the point estimate."><span>hit-rate CI</span><b>{p.boot_ci ? `${p.boot_ci[0]}–${p.boot_ci[1]}%` : "—"}</b></div>
-            <div title="Walk-forward: hit rate in each chronological quarter of the occurrences. Stable numbers = the edge persisted; wild swings = regime-dependent."><span>folds</span><b>{(p.folds || []).join(" · ") || "—"}</b></div>
-            <div title="Average / median move in the claimed direction."><span>avg / med</span><b>{M.avg}% / {M.median}%</b></div>
-            <div title="25th–75th percentile of the outcome distribution in the claimed direction."><span>p25 / p75</span><b>{M.p25}% / {M.p75}%</b></div>
-            <div title="Best and worst outcomes across occurrences."><span>max / min</span><b>{M.max}% / {M.min}%</b></div>
-            <div title="Net expected value per trade after estimated bid/ask spread and slippage on both sides — a 70% hit rate with negative net EV is untradeable."><span>EV (net)</span><b className={p.ev_net_pct >= 0 ? "up" : "down"}>{p.ev_net_pct}%</b></div>
-            <div title="Median trading days until the claimed move was reached."><span>days to move</span><b>{p.days_to_move_median == null ? "—" : p.days_to_move_median}</b></div>
-            {/* The server sends the average high (mfe_avg) and low (mae_avg).
-                For a pattern that expects a fall the low is the good one (v5.51). */}
-            <div title={`Average maximum favorable excursion inside the window (daily ${falls ? "lows" : "highs"}; intraday order approximate).`}><span>avg MFE</span><b className="up">{falls ? p.mae_avg : p.mfe_avg}%</b></div>
-            <div title={`Average maximum adverse excursion inside the window (daily ${falls ? "highs" : "lows"}; approximate).`}><span>avg MAE</span><b className="down">{falls ? p.mfe_avg : p.mae_avg}%</b></div>
+            <div title="How often to expect it from here: an ordinary day, plus the fifth of its edge that patterns kept once they had been found."><span>expect</span><b>{p.expect_rate == null ? "—" : p.expect_rate + "%"}</b></div>
+            <div title="How often the SAME move happens after any random day — the bar to beat."><span>any day</span><b>{p.baseline_rate}%</b></div>
+            <div title="How often the claimed move followed, across ALL occurrences."><span>in the past</span><b>{p.hit_rate}%</b></div>
+            <div title="Independent occurrences across ~10 years (overlap-purged: outcome windows never stack, so the same episode isn't counted twice)."><span>past cases</span><b>{p.n}</b></div>
+            <div title="What to expect on average from a trade in the stock, after estimated spread and slippage on both sides. It counts only the part of the edge that usually lasts."><span>a trade, after costs</span><b className={p.ev_net_pct >= 0 ? "up" : "down"}>{p.ev_net_pct}%</b></div>
           </div>
+          <details className="panel-method">
+            <summary>Every number behind it</summary>
+            <div className="pd-stats">
+              <div title="Hit rate on the first 70% of history — the data the claim was FITTED on."><span>in-sample</span><b>{p.hit_rate_is}%</b></div>
+              <div title="Hit rate on the last 30% — data the claim never saw."><span>out-of-sample</span><b>{p.hit_rate_oos == null ? "n/a" : p.hit_rate_oos + "%"}</b></div>
+              <div title={`Binomial p-value vs baseline; q-value after Benjamini-Hochberg correction across ALL candidates searched. A pattern must survive q≤0.10 or it is labeled likely random.`}><span>p / q</span><b>{p.p_value}{p.q_value != null ? ` / ${p.q_value}` : ""}</b></div>
+              <div title="Bootstrap 5–95% confidence interval on the hit rate (400 resamples). Wide interval = small sample, don't trust the point estimate."><span>hit-rate CI</span><b>{p.boot_ci ? `${p.boot_ci[0]}–${p.boot_ci[1]}%` : "—"}</b></div>
+              <div title="Walk-forward: hit rate in each chronological quarter of the occurrences. Stable numbers = the edge persisted; wild swings = regime-dependent."><span>folds</span><b>{(p.folds || []).join(" · ") || "—"}</b></div>
+              <div title="Average / median move in the claimed direction."><span>avg / med</span><b>{M.avg}% / {M.median}%</b></div>
+              <div title="25th–75th percentile of the outcome distribution in the claimed direction."><span>p25 / p75</span><b>{M.p25}% / {M.p75}%</b></div>
+              <div title="Best and worst outcomes across occurrences."><span>max / min</span><b>{M.max}% / {M.min}%</b></div>
+              <div title="Median trading days until the claimed move was reached."><span>days to move</span><b>{p.days_to_move_median == null ? "—" : p.days_to_move_median}</b></div>
+              {/* The server sends the average high (mfe_avg) and low (mae_avg).
+                  For a pattern that expects a fall the low is the good one (v5.51). */}
+              <div title={`Average maximum favorable excursion inside the window (daily ${falls ? "lows" : "highs"}; intraday order approximate).`}><span>avg MFE</span><b className="up">{falls ? p.mae_avg : p.mfe_avg}%</b></div>
+              <div title={`Average maximum adverse excursion inside the window (daily ${falls ? "highs" : "lows"}; approximate).`}><span>avg MAE</span><b className="down">{falls ? p.mfe_avg : p.mae_avg}%</b></div>
+            </div>
+          </details>
           {FT && (
             <div className="pd-ft" title={`FIRST-TOUCH race: which level got hit first after the signal — the ${FT.target_pct}% target or the ${FT.stop_pct}% stop. 'Ambiguous' = both inside the same daily bar (order unknowable from daily data) and is counted AGAINST the pattern. Median ${FT.median_days_to_target ?? "—"} days to target / ${FT.median_days_to_stop ?? "—"} days to stop.`}>
-              <b>First touch:</b> target ({FT.target_pct}%) first in <b className="up">{FT.p_target_first}%</b> ·
-              stop ({FT.stop_pct}%) first in <b className="down">{FT.p_stop_first}%</b> ·
-              neither {FT.p_neither}% · ambiguous {FT.p_ambiguous}%
+              <b>Expect:</b> the {FT.target_pct}% target first <b className="up">{Math.round(FT.expect_target ?? FT.p_target_first)}%</b> of the time,
+              the {FT.stop_pct}% stop first <b className="down">{Math.round(FT.expect_stop ?? FT.p_stop_first)}%</b>.
+              In the past: {FT.p_target_first}% and {FT.p_stop_first}%.
             </div>
           )}
           {p.context_note && <div className="pd-ctxnote" title="The largest works-vs-fails split across the context buckets below.">{p.context_note}</div>}
@@ -195,9 +201,9 @@ function PDCurrentSetup({ cs, lastClose, earnDays }) {
             <div className="pd-cs-grid">
               <span title="Actionability adjusted for today's context match."><em>score</em><b>{a.actionability_now}</b></span>
               <span title="How closely today's market/volatility context matches the conditions in which this pattern historically worked (context-bucket match)."><em>similarity</em><b>{a.similarity}%</b></span>
-              <span title="Most likely move (median of all historical occurrences), with the 25th–75th percentile band."><em>expected</em><b>{a.expected.median_pct > 0 ? "+" : ""}{a.expected.median_pct}% ({a.expected.p25_pct}…{a.expected.p75_pct}%)</b></span>
-              <span title={`Probability the target level is touched before the stop level (first-touch race, ambiguous bars counted against).`}><em>target {fmt$(a.levels.target_px)}</em><b className="up">{a.levels.target_prob}%</b></span>
-              <span title="Probability the stop level is touched first."><em>stop {fmt$(a.levels.stop_px)}</em><b className="down">{a.levels.stop_prob}%</b></span>
+              <span title="The middle move to expect from here, counting only the part of a pattern's edge that usually lasts. In brackets, the middle half of its past occurrences."><em>expected</em><b>{a.expected.median_pct > 0 ? "+" : ""}{a.expected.median_pct}% ({a.expected.p25_pct}…{a.expected.p75_pct}%)</b></span>
+              <span title="Chance to expect that the target is touched before the stop: an ordinary day's, plus the part of this pattern's edge that usually lasts."><em>target {fmt$(a.levels.target_px)}</em><b className="up">{a.levels.target_prob}%</b></span>
+              <span title="Chance to expect that the stop is touched first, on the same basis."><em>stop {fmt$(a.levels.stop_px)}</em><b className="down">{a.levels.stop_prob}%</b></span>
               <span title={`${a.expected.dir === "down" ? "Above" : "Below"} this price the move against the pattern is 1.25 times the average of its past occurrences: treat the pattern as invalid.`}><em>invalid {a.expected.dir === "down" ? ">" : "<"}</em><b>{fmt$(a.levels.invalidation_px)}</b></span>
               <span title="Median trading days the move historically needed."><em>typical</em><b>{a.typical_days == null ? "—" : a.typical_days + "d"}</b></span>
             </div>
@@ -296,7 +302,7 @@ function PDIntraday({ apiFetch, ticker }) {
       {res && (res.sequences || []).slice(0, 10).map((s, i) => (
         <div key={i} className={`pd-seq ${s.label === "reliable" ? "" : "pd-seq-weak"}`}
              title={`n=${s.n} sessions · hit ${s.hit_rate}% vs baseline ${s.baseline}% · p=${s.p_value} q=${s.q_value} · recent dates: ${(s.dates || []).join(", ")}`}>
-          <span className={`pd-label pd-l-${(s.label || "").replace(/[^a-z]/g, "")}`}>{s.label}</span>
+          <span className={`pd-label pd-l-${(s.label || "").replace(/[^a-z]/g, "")}`}>{s.label === "reliable" ? "held up so far" : s.label}</span>
           <span className="pd-seq-sent">{s.sentence}</span>
         </div>
       ))}

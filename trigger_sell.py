@@ -824,7 +824,7 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
            theta_history: Sequence[Any] = (), tapped: bool | None = None,
            ticker: str | None = None, regime_table: Any = None,
            now: datetime | None = None, iv_clock: str = "calendar",
-           r: float = 0.045) -> dict:
+           r: float = 0.045, windows_fn=None) -> dict:
     """Wait for the trigger, or sell now? Both priced, per share.
 
     THE CLOCK (v5.51). `iv_now` from an option chain is per calendar year and
@@ -835,6 +835,9 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
     counts only what is left of the day; a plain date means that morning.
     `now` is when the IV was read, when that is not today (a weekend, looking
     at Monday).
+
+    `windows_fn` (move_forecast.sized_windows, v5.53) gives the forward windows
+    at the size this stock moves now.
 
     EV(now)   a DELTA_NOW call priced today with `metrics._bs_price`, minus
               the mean shortfall over this stock's forward windows of the
@@ -973,6 +976,8 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
     # against it is too (v5.51).
     part = math.sqrt(left / s_now)
     windows_now = [{**w, "term": w["term"] * part} for w in windows_now]
+    if windows_fn:
+        windows_now = windows_fn(s_now, left) or windows_now
     k_now = delta_strike(spot, left, sigma, DELTA_NOW, r=r)
     c_now = call_price(spot, k_now, left, sigma, r=r)
     ev_now = ev_short_call(spot, k_now, c_now, windows_now)
@@ -1022,7 +1027,8 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
     # Friday, when "waiting" for a fallback is selling nothing (Codex, #424).
     s_fb = min(FALLBACK_SESSIONS, s_now - 1)
     if s_fb >= 1:
-        win_fb = ws.forward_windows(bars, s_fb, drop_last_dated=today_d)
+        win_fb = (windows_fn(s_fb) if windows_fn else None) or ws.forward_windows(
+            bars, s_fb, drop_last_dated=today_d)
         k_fb = delta_strike(spot, s_fb, sigma, DELTA_NOW, r=r)
         c_fb = call_price(spot, k_fb, s_fb, sigma, r=r)
         ev_fb = ev_short_call(spot, k_fb, c_fb, win_fb)

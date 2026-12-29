@@ -84,6 +84,13 @@ def _now_et() -> datetime:
 
 HIST_DAYS = 3650          # ~10 years of adjusted daily bars
 MIN_OCC = 15              # minimum occurrences for any claim
+# How much of a pattern's edge over an ordinary day is still there afterwards
+# (v5.53). Patterns found on data to June 2023 and followed on 139 stocks for
+# the 3.5 years after: "reliable" ones claimed 61% against 39% on any day, and
+# came true 44%. The other labels kept about the same share. Searching hundreds
+# of shapes finds luck, and no label told it apart. What is shown as expected,
+# and what ranks a pattern, is the ordinary day plus this share of the edge.
+EDGE_KEPT = 0.2
 FDR_Q = 0.10              # Benjamini-Hochberg false-discovery threshold
 
 _SECTOR_ETF = {
@@ -528,6 +535,11 @@ def _sector_of(symbol):
 
 # ── the core analyzer: one event spec → one validated pattern per window ────
 
+def _from_here(seen: float, usual: float) -> float:
+    """What to expect next, from what a pattern did and what any day does."""
+    return usual + EDGE_KEPT * (seen - usual)
+
+
 def _analyze_spec(symbol, bars, fam, params, F, ref, series_ctx, conds=None, bt_ctx=None):
     spec = _FAMILIES[fam]
     w_span = params.get("w", _SHAPE_W if fam == "shape" else 1)
@@ -574,6 +586,7 @@ def _analyze_spec(symbol, bars, fam, params, F, ref, series_ctx, conds=None, bt_
 
     # Baseline: same claim after ANY day (sampled for speed on 10y data).
     hits = n = 0
+    base_moves, base_days = [], []
     step = max(1, (n_bars - F) // 900)
     for i in range(1, n_bars - 1 - F, step):
         st = _fwd_stats(bars, i, F, ref)
@@ -581,6 +594,8 @@ def _analyze_spec(symbol, bars, fam, params, F, ref, series_ctx, conds=None, bt_
             continue
         n += 1
         v = st[0] if claim_dir == "up" else -st[0]
+        base_moves.append(v)
+        base_days.append(i)
         if v >= claim_x:
             hits += 1
     base_rate = hits / n if n else 0.0
@@ -624,6 +639,18 @@ def _analyze_spec(symbol, bars, fam, params, F, ref, series_ctx, conds=None, bt_
     ft_n = sum(ft.values()) or 1
     p_target_first = round(ft["up"] / ft_n * 100, 1)                    # conservative: ambiguous NOT counted
     p_stop_first = round((ft["down"] + ft["ambiguous"]) / ft_n * 100, 1)
+
+    base_t = base_s = 0
+    for i in base_days:
+        r = _first_touch(bars, i, F, ref, tgt if claim_dir == "up" else stp,
+                         stp if claim_dir == "up" else tgt)
+        if r is not None:
+            base_t += r[0] == claim_dir
+            base_s += r[0] not in (claim_dir, "none")
+    base_n = len(base_days) or 1
+    expect_target = round(_from_here(p_target_first, base_t / base_n * 100), 1)
+    expect_stop = round(_from_here(p_stop_first, base_s / base_n * 100), 1)
+    expect_rate = round(_from_here(overall_rate, base_rate * 100), 1)
 
     # Reliability label.
     flags = []
@@ -737,7 +764,8 @@ def _analyze_spec(symbol, bars, fam, params, F, ref, series_ctx, conds=None, bt_
     last_px = bars[-1]["close"]
     adv = sum((b.get("volume") or 0) * (b["close"] or 0) for b in bars[-20:]) / 20
     cost_pct = (_est_spread_pct(last_px) + 0.0005) * 2 * 100
-    ev_gross = sum(claim_side) / len(claim_side)
+    base_move = sum(base_moves) / len(base_moves) if base_moves else 0.0
+    ev_gross = _from_here(sum(claim_side) / len(claim_side), base_move)
     ev_net = round(ev_gross - cost_pct, 2)
 
     # Actionability: EV, OOS, n, consistency, reward/risk, speed, liquidity, recent.
@@ -756,15 +784,15 @@ def _analyze_spec(symbol, bars, fam, params, F, ref, series_ctx, conds=None, bt_
     act += (0.0 if recent_rate is None else min(1.0, recent_rate / 70)) * 10
     actionability = round(act)
 
+    # What to expect comes first; what the past did is the evidence (v5.53).
+    s_tgt, s_stp = ("+", "−") if claim_dir == "up" else ("−", "+")
     sentence = (
-        f"After {_describe_event(fam, params, symbol)}, it has "
-        f"{'risen' if claim_dir == 'up' else 'fallen'} at least {claim_x}% within the next "
-        f"{F} trading day{'s' if F != 1 else ''} "
-        f"{round(overall_rate)}% of the time ({all_hits} of {len(keys)} occurrences; baseline {round(base_rate * 100)}%). "
-        f"It reached the +{tgt}% target before the −{stp}% stop in {p_target_first}% of occurrences.")
-    if claim_dir == "down":
-        sentence = sentence.replace(f"+{tgt}% target before the −{stp}% stop",
-                                    f"−{tgt}% target before the +{stp}% stop")
+        f"After {_describe_event(fam, params, symbol)}, expect it to "
+        f"{'rise' if claim_dir == 'up' else 'fall'} at least {claim_x}% within the next "
+        f"{F} trading day{'s' if F != 1 else ''} about {round(expect_rate)}% of the time. "
+        f"Any day: {round(base_rate * 100)}%. It did so in {all_hits} of {len(keys)} past cases "
+        f"({round(overall_rate)}%). Expect the {s_tgt}{tgt}% target before the {s_stp}{stp}% stop "
+        f"about {round(expect_target)}% of the time.")
 
     ev_dir = _event_dir(fam, params)
     kind = ["bullish" if claim_dir == "up" else "bearish",
@@ -782,6 +810,7 @@ def _analyze_spec(symbol, bars, fam, params, F, ref, series_ctx, conds=None, bt_
         "hit_rate_is": round(is_rate * 100, 1),
         "hit_rate_oos": round(oos_rate * 100, 1) if oos_rate is not None else None,
         "baseline_rate": round(base_rate * 100, 1),
+        "expect_rate": expect_rate,
         "p_value": round(p_val, 4),
         "boot_ci": boot_ci,
         "folds": folds, "fold_spread": fold_spread,
@@ -792,12 +821,14 @@ def _analyze_spec(symbol, bars, fam, params, F, ref, series_ctx, conds=None, bt_
         "first_touch": {"target_pct": tgt, "stop_pct": stp,
                         "p_target_first": p_target_first,
                         "p_stop_first": p_stop_first,
+                        "expect_target": expect_target, "expect_stop": expect_stop,
                         "p_neither": round(ft["none"] / ft_n * 100, 1),
                         "p_ambiguous": round(ft["ambiguous"] / ft_n * 100, 1),
                         "median_days_to_target": _median(t_hit_days),
                         "median_days_to_stop": _median(t_fail_days)},
         "move": {"avg": round(sum(claim_side) / len(claim_side), 2),
                  "median": round(_median(claim_side), 2),
+                 "expect": round(_from_here(_median(claim_side), _median(base_moves) or 0.0), 2),
                  "max": round(max(claim_side), 2), "min": round(min(claim_side), 2),
                  "p25": round(_quantile(claim_side, 0.25), 2),
                  "p75": round(_quantile(claim_side, 0.75), 2)},
@@ -820,7 +851,7 @@ def _options_idea(symbol, claim_dir, claim_x, F, days_med):
     right = "call" if claim_dir == "up" else "put"
     return {
         "right": right, "dte": dte, "strike": "ATM",
-        "note": (f"Expected {'+' if claim_dir == 'up' else '−'}{claim_x}% in ~{days_med or F} trading days → "
+        "note": (f"Looking for {'+' if claim_dir == 'up' else '−'}{claim_x}% in ~{days_med or F} trading days → "
                  f"long {right.upper()}s ~{dte} DTE at the money give the move room without paying for excess time. "
                  f"Premiums in the backtester are MODELED (no historical option quotes) — treat as an estimate."),
     }
@@ -983,14 +1014,14 @@ def discover(symbol: str) -> dict:
             "similarity": round(sim * 100),
             "actionability_now": round(p["actionability"] * (0.5 + 0.5 * sim)),
             "expected": {"dir": dirn,
-                         "median_pct": p["move"]["median"] if dirn == "up" else -p["move"]["median"],
+                         "median_pct": p["move"]["expect"] if dirn == "up" else -p["move"]["expect"],
                          "p25_pct": p["move"]["p25"] if dirn == "up" else -p["move"]["p25"],
                          "p75_pct": p["move"]["p75"] if dirn == "up" else -p["move"]["p75"]},
             "levels": {
                 "target_px": round(last_close * (1 + way * ft["target_pct"] / 100.0), 2),
-                "target_prob": ft["p_target_first"],
+                "target_prob": ft["expect_target"],
                 "stop_px": round(last_close * (1 - way * ft["stop_pct"] / 100.0), 2),
-                "stop_prob": ft["p_stop_first"],
+                "stop_prob": ft["expect_stop"],
                 "invalidation_px": round(invalidation, 2),
             },
             "typical_days": p["days_to_move_median"],
@@ -1102,7 +1133,7 @@ def ask(text: str, default_symbol: str = "") -> dict:
     best["triggered_now"] = False
     return {"symbol": sym, "conditions": conds, "warnings": warnings,
             "unparsed": parsed["unparsed"], "pattern": best,
-            "answer": best["sentence"] + f" Reliability: {best['label']}."}
+            "answer": best["sentence"] + (" Held up so far." if best["label"] == "reliable" else f" Reliability: {best['label']}.")}
 
 
 # ── intraday sequence mining (background job, exact minute ordering) ────────

@@ -8873,11 +8873,14 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
   .mtable tr { display: block; }
   /* Each data row becomes a card. */
   .mtable tbody tr.scan-row {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px;
+    /* Tracks that may not outgrow the screen: long labels used to push the
+       right-hand numbers off its edge (v5.53). */
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 12px;
     border: 1px solid var(--line); border-radius: 11px;
     background: var(--bg-2); padding: 10px 12px; margin-bottom: 8px;
   }
   .mtable td {
+    min-width: 0;
     display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
     border: none !important; padding: 2px 0 !important; text-align: right !important;
     white-space: normal !important; font-size: 13.5px;
@@ -8885,7 +8888,7 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
   .mtable td::before {
     content: attr(data-label); color: var(--fg-3); font-weight: 600;
     font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em;
-    text-align: left; white-space: nowrap;
+    text-align: left; white-space: normal;
   }
   .mtable td[data-label]:first-child { grid-column: 1 / -1; font-weight: 700; font-size: 14.5px; }
   .mtable td[data-label]:first-child::before { content: ""; }
@@ -10641,6 +10644,15 @@ tr.oc-has-leg .oc-strike { background: color-mix(in srgb, var(--accent) 20%, tra
 .pd-k-bearish { color: var(--down); border-color: color-mix(in oklch, var(--down) 40%, transparent); }
 .pd-sentence { flex: 1; font-size: 12.5px; line-height: 1.45; color: var(--fg-2); }
 .pd-arrow { color: var(--fg-3); }
+@media (max-width: 620px) {
+  /* v5.53: the score and tags on one line, the sentence under them. Beside
+     them it was one letter wide and thousands of pixels tall. */
+  .pd-head { flex-wrap: wrap; }
+  .pd-kinds { flex-wrap: wrap; flex-shrink: 1; min-width: 0; }
+  .pd-sentence { flex: 1 1 85%; min-width: 0; }
+  .pd-flags { padding-left: 12px; }
+  .pd-actions { flex-wrap: wrap; }
+}
 .pd-flags { display: flex; gap: 12px; flex-wrap: wrap; padding: 0 12px 8px 56px;
   font-size: 11px; color: #eab308; }
 .pd-body { display: flex; flex-direction: column; gap: 10px; padding: 2px 12px 12px; }

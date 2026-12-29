@@ -636,8 +636,13 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
                earnings_date: Any = None, max_itm: float = MAX_ITM,
                target_touch: float = TARGET_TOUCH,
                user_put: dict | None = None, user_call: dict | None = None,
-               em_band: dict | None = None) -> dict:
-    """The Weekly Option Selling Setup's whole answer for one expiry."""
+               em_band: dict | None = None, windows_fn=None) -> dict:
+    """The Weekly Option Selling Setup's whole answer for one expiry.
+
+    `windows_fn` (move_forecast.sized_windows, v5.53) gives the past windows at
+    the size this stock moves now, with reports handled. Counted as they fell,
+    a call strike said to finish in the money 15% of the time did so 32% of the
+    time when the stock was wild and 30% with a report inside."""
     now_dt = now if isinstance(now, datetime) else _now_et()
     today = now_dt.date()
     out: dict[str, Any] = {"schema": SCHEMA, "ok": False, "note": None,
@@ -662,7 +667,8 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
 
     # ── step 2: this stock's own k-session outcomes
     over = left == market_calendar.sessions_left(today, exp_d)      # today's bar is complete
-    windows = forward_windows(bars or [], k, drop_last_dated=None if over else today)
+    windows = (windows_fn(k, left) if windows_fn else
+               forward_windows(bars or [], k, drop_last_dated=None if over else today))
     n = len(windows)
     enough = n >= MIN_SAMPLE
     blank = {"low": None, "high": None}
@@ -670,7 +676,7 @@ def build_plan(*, spot: float, bars: Sequence[dict], calls: Sequence[dict],
     term_rx = terminal_band(windows, RELAXED_ITM) if enough else blank
     typical = terminal_band(windows, TYPICAL_P) if enough else blank
     out["sample"] = {
-        "n": n, "sessions": k, "enough": enough,
+        "n": n, "sessions": k, "enough": enough, "sized": bool(windows_fn),
         "from": windows[0]["date"].isoformat() if n and windows[0]["date"] else None,
         "to": windows[-1]["date"].isoformat() if n and windows[-1]["date"] else None,
     }

@@ -49,12 +49,14 @@ unusual, there is no reason to think the market's delta is wrong.
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 import time
 from datetime import date, datetime, timedelta
 
 import market_calendar
+import move_forecast as mf
 import setup_engine as SE
 
 SETUP_SCAN_VERSION = "setup-scan-1.0.0"
@@ -206,7 +208,8 @@ def independent_windows(idx, horizon: int) -> int:
     return n
 
 
-def touch_curve(closes, mx, mn, idx, distances, up: bool, horizon: int = 1) -> dict:
+def touch_curve(closes, mx, mn, idx, distances, up: bool, horizon: int = 1,
+                scale: dict | None = None) -> dict:
     """Share of the given bars from which price travelled each distance
     within the horizon, measured from the bar's CLOSE.
 
@@ -217,6 +220,10 @@ def touch_curve(closes, mx, mn, idx, distances, up: bool, horizon: int = 1) -> d
 
     Each distance carries `n` (windows measured) and `n_eff` (how many of
     them do not overlap — see independent_windows). `horizon` is in bars.
+
+    `scale` ({bar: factor}, move_forecast.Moves.scales, v5.53) replays each
+    window at the size this stock moves now and leaves out bars it lacks: a
+    calm year's rates understate a wild month.
     """
     out = {}
     for d in distances:
@@ -229,8 +236,10 @@ def touch_curve(closes, mx, mn, idx, distances, up: bool, horizon: int = 1) -> d
             if ext is None:
                 continue
             c0 = closes[i]
-            if not c0 or c0 <= 0:
+            if not c0 or c0 <= 0 or (scale is not None and i not in scale):
                 continue
+            if scale is not None:
+                ext = c0 * (ext / c0) ** scale[i]
             tries += 1
             used.append(i)
             level = c0 * (1.0 + d / 100.0) if up else c0 * (1.0 - d / 100.0)
@@ -303,6 +312,25 @@ def conditioning(closes, streak_block: dict | None,
 # ══════════════════════════════════════════════════════════════════════════
 # WEEKLY RANGE LOCATION
 # ══════════════════════════════════════════════════════════════════════════
+
+def _sized(symbol, bars, dates, now, expiry, horizon, next_report, erv):
+    """({index in `dates`: factor} at today's size, the forecast with a report
+    inside the option's life counted). (None, erv) when report dates are not
+    known: the plain rates stand."""
+    reports = _edge.reports_for(symbol)
+    if reports is None:
+        return None, erv
+    m = mf.Moves([b for b in bars if str(b.get("date"))[:10] < now.isoformat()], reports)
+    ahead = mf.report_inside(reports, datetime(now.year, now.month, now.day), expiry, next_report)
+    sc = m.scales(horizon, report_ahead=ahead, back=10 ** 6)
+    if not sc:
+        return None, erv
+    at = {d: i for i, d in enumerate(dates)}
+    rep = m.report_var() if ahead else None
+    if rep and erv:
+        erv = math.sqrt(erv * erv + rep * mf.TD / horizon)
+    return {at[str(m.bars[i]["date"])]: f for i, f in sc.items() if str(m.bars[i]["date"]) in at}, erv
+
 
 def _today_bar(sc, symbol: str, clock: datetime, spot: float):
     """(high, low, price) of today's session so far, or None when the stock
@@ -802,12 +830,13 @@ def analyze(symbol: str, now: date | None = None) -> dict:
     # bound was conservative for the wrong reason (v4.77).
     horizon = horizon_bars(dte)
     mx, mn = forward_extremes(Hh, Ll, horizon)
+    scale, erv = _sized(symbol, bars, D, now, date.fromisoformat(exp[:10]), horizon, earn_next, erv)
     all_idx = [i for i in range(len(Cc)) if mx[i] is not None]
     measured_by_side = {}
     for side, up in (("call", True), ("put", False)):
-        c_curve = (touch_curve(Cc, mx, mn, cond["idx"], DISTANCES, up, horizon)
+        c_curve = (touch_curve(Cc, mx, mn, cond["idx"], DISTANCES, up, horizon, scale)
                    if cond["idx"] else {})
-        b_curve = touch_curve(Cc, mx, mn, all_idx, DISTANCES, up, horizon)
+        b_curve = touch_curve(Cc, mx, mn, all_idx, DISTANCES, up, horizon, scale)
         measured_by_side[side] = SE.measured_touch(c_curve, b_curve)
 
     gex_block = None
@@ -855,18 +884,14 @@ def analyze(symbol: str, now: date | None = None) -> dict:
             symbol, spot, side, exp, dte, ladder, bias, ceiling,
             gex_block=gex_block, iv_block=iv_block, earnings_in_days=earn_days)
 
-    # Prefer the side the layers lean toward; when nothing leans, take the
-    # better-scoring of the two and let confidence carry the uncertainty.
+    # The better-scoring side. The lean breaks a near tie and no more (v5.53):
+    # graded on 134 stocks over ten years it was worth about two points of odds
+    # over a month and nothing over a week, and it used to overrule any score.
     lean_side = ("call" if bias.get("lean") == "fade_up"
                  else "put" if bias.get("lean") == "fade_down" else None)
     ranked = [s for s in ("call", "put") if out_sides[s].get("ok")]
-    if lean_side and out_sides[lean_side].get("ok"):
-        chosen = lean_side
-    elif ranked:
-        chosen = max(ranked,
-                     key=lambda s: (out_sides[s].get("scoring") or {}).get("score", -1e9))
-    else:
-        chosen = None
+    chosen = SE.pick_side({s: (out_sides[s].get("scoring") or {}).get("score", -1e9)
+                           for s in ranked}, lean_side)
 
     return {
         "ok": chosen is not None,

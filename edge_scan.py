@@ -81,9 +81,10 @@ _BT_JOBS: dict = {}            # job_id -> {"status", "result", ...}
 def configure(schwab_getter, board_getter, earnings_fn=None, earn_moves_fn=None,
               macro_fn=None, vix_fn=None, iv_append_fn=None,
               market_open_fn=None, data_dir=None, et_tz=None,
-              watchlist_fn=None) -> None:
+              watchlist_fn=None, reports_fn=None) -> None:
     global _SCHWAB, _BOARD_FN, _EARNINGS_FN, _EARN_MOVES_FN, _MACRO_FN
-    global _VIX_FN, _IV_APPEND_FN, _MARKET_OPEN_FN, _DATA_DIR, _ET_TZ, _WATCHLIST_FN
+    global _VIX_FN, _IV_APPEND_FN, _MARKET_OPEN_FN, _DATA_DIR, _ET_TZ, _WATCHLIST_FN, _REPORTS_FN
+    _REPORTS_FN = reports_fn
     _SCHWAB, _BOARD_FN = schwab_getter, board_getter
     _EARNINGS_FN, _EARN_MOVES_FN = earnings_fn, earn_moves_fn
     _MACRO_FN, _VIX_FN, _IV_APPEND_FN = macro_fn, vix_fn, iv_append_fn
@@ -145,6 +146,17 @@ def _save_fcast(sym: str, data: dict) -> None:
         print(f"edge_scan: fcast write failed for {sym}: {exc}")
 
 
+_REPORTS_FN = None
+
+
+def reports_for(sym: str) -> list | None:
+    """Past and coming report times, or None when they are not known."""
+    try:
+        return _REPORTS_FN(sym) if _REPORTS_FN else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def forecast_for(sym: str, bars: list, cfg: dict, today: str,
                  earnings_within: bool = False, earn_avg: float | None = None,
                  earn_n: int = 0) -> dict | None:
@@ -152,6 +164,7 @@ def forecast_for(sym: str, bars: list, cfg: dict, today: str,
     (expensive) walk-forward choice is cached 7 days; the forecast value is
     recomputed on every call from current bars."""
     fc = cfg.get("forecast", {})
+    reports = reports_for(sym)
     cache = _load_fcast(sym)
     choice = cache.get("choice")
     if not choice or (cache.get("choice_date", "") < (date.fromisoformat(today)
@@ -165,7 +178,7 @@ def forecast_for(sym: str, bars: list, cfg: dict, today: str,
     return vf.expected_rv30(bars, fc, choice=choice,
                             earnings_within_horizon=earnings_within,
                             earnings_hist_avg_abs_pct=earn_avg,
-                            earnings_hist_n=earn_n)
+                            earnings_hist_n=earn_n, reports=reports)
 
 
 def _observations(sym: str) -> list:

@@ -4562,6 +4562,42 @@ class TheFrameStaysOnScreen(unittest.TestCase):
         page.wait_for_selector(".wx-card", timeout=15000)
         return ans, page, handles
 
+    def test_spike_and_patterns_fit_a_phone(self):
+        """v5.53. Spike's right-hand numbers ran off the screen, and a
+        pattern's sentence was one letter wide and thousands of pixels tall."""
+        row = {"rank": 1, "symbol": "RUN", "expiration": "2026-12-29", "strike": 119.18, "spot": 118.0,
+               "move_pct": 18.0, "strike_pct": 19.2, "move_sigma": 5.77, "beyond_sigma": 0.35,
+               "sigma_annual": 0.46, "credit": 2.17, "settles": 0.76, "settles_average": 0.51,
+               "cushion": 1.5, "reported": True, "left_pct": 2.4, "elapsed": 0.69,
+               "edge_per_contract": 141.0, "p_close_above": 0.31, "p_touch": 0.63}
+        board = {"ok": True, "rows": [row], "no_trade": False, "market_open": True, "refused": [],
+                 "candidates": [], "measured": {"n": 74835, "stocks": 139}, "version": "x"}
+        words = "After NVDA closes down 4 days in a row, expect it to rise at least 2.5% about 52% of the time. " * 2
+        found = {"symbol": "DELL", "patterns": [{
+            "id": "p", "family": "f", "sentence": words, "label": "reliable", "confidence": 70, "actionability": 66,
+            "kind": ["bullish", "mean-reverting", "multi-day"], "flags": [], "claim": {"dir": "up"}}],
+            "current_setup": {"active": [], "top3": []}, "notes": []}
+        for tab, sel in (("trade", ".sk-table .sk-row"), ("patterns", ".pd-head")):
+            pay = sell_payload()
+            _, errors, handles = self._measure(390, 900, tab=tab, ticker_payload=pay,
+                                               quotes={"DELL": pay["current"]["current"]})
+            page = handles[1].contexts[0].pages[0]
+            for frag, body in (("**/api/spike*", board), ("**/api/patterns?*", found)):
+                page.route(frag, lambda r, _q=None, b=body: r.fulfill(
+                    status=200, content_type="application/json", body=json.dumps(b)))
+            if tab == "trade":
+                page.locator(".sk-card", has_text="Sold into strength").get_by_role(
+                    "button", name="Refresh").click()
+            else:
+                page.get_by_role("button", name="analyze").first.click()
+            page.wait_for_selector(sel, timeout=15000)
+            box = page.eval_on_selector(sel, """e => { const r = e.getBoundingClientRect();
+                return {h: r.height, over: Math.max(...[...e.children].map(c => c.getBoundingClientRect().right)) - r.right}; }""")
+            self.assertEqual(errors, [])
+            self.assertLessEqual(box["over"], 0.5, (tab, box))
+            self.assertLess(box["h"], 330, (tab, box))
+            self._close(handles)
+
     def test_this_weeks_high_and_low(self):
         """v5.52: the card, the NOW bar and the day chances are one answer."""
         now = datetime(2026, 12, 16, 11, 30)

@@ -48,12 +48,11 @@ def _n(x):
     return 0.5 * (1 + math.erf(x / math.sqrt(2)))
 
 
-def _chain(spot, expiry=None, rich=1.0, bid_ok=True, oi=800):
+def _chain(spot, expiry=None, rich=1.0, bid_ok=True, oi=800, iv=1.4):
     """A same-day call ladder. `rich` scales the credit so a test can make a
     strike worth selling or not."""
     exp = (expiry or TODAY).isoformat()
     t = 3.0 / 6.5 / 252
-    iv = 1.4
     calls = []
     step = max(0.5, round(spot * 0.01, 2))
     k = math.floor(spot / step) * step
@@ -73,11 +72,10 @@ def _board(rows):
     return {"rows": rows}
 
 
-def _wire(rows, now_hour=14, catalyst=None, bars_fn=None):
+def _wire(rows, now_hour=14, catalyst=None, bars_fn=None, reports=lambda s: []):
     # configure() ASSIGNS every global, so calling it twice to change one knob
     # silently wipes the others (the board getter included, which leaves
     # stage1 with nothing to scan). Everything a test needs goes in one call.
-    sk._TABLES.clear()
     sk._SIGMAS.clear()
     sk.configure(
         board_getter=lambda: _board(rows),
@@ -85,7 +83,7 @@ def _wire(rows, now_hour=14, catalyst=None, bars_fn=None):
         # "use the default fixture".
         bars_fn=(None if bars_fn is False else
                  bars_fn if bars_fn is not None else (lambda s: BARS.get(s))),
-        market_open_fn=lambda: True, catalyst_fn=catalyst,
+        market_open_fn=lambda: True, catalyst_fn=catalyst, reports_fn=reports,
         now_fn=lambda: datetime(TODAY.year, TODAY.month, TODAY.day, now_hour, 0).astimezone())
 
 
@@ -160,7 +158,7 @@ class Budget(unittest.TestCase):
         import tempfile
         self.tmp = tempfile.mkdtemp(prefix="spikebudget_")
         self.fetches = {"n": 0}
-        sk._SIGMAS.clear(); sk._TABLES.clear()
+        sk._SIGMAS.clear()
 
         def bars_fn(sym):
             self.fetches["n"] += 1
@@ -279,11 +277,35 @@ class Pricing(unittest.TestCase):
     def test_every_row_carries_its_evidence_and_its_provenance(self):
         res = sk.analyze(self.cand, _chain(118.0), BARS["RUN"], self.cfg)
         for r in res["rows"]:
-            for f in ("p_close_above", "p_touch", "p_finishes_at_high", "grade",
-                      "n_own", "weight_own", "session_basis", "move_sigma",
-                      "beyond_sigma", "sigma_annual", "settles_full_session"):
+            for f in ("p_close_above", "p_touch", "left_pct", "reported", "move_sigma",
+                      "beyond_sigma", "sigma_annual", "settles", "settles_average", "cushion"):
                 self.assertIn(f, r)
             self.assertGreaterEqual(r["p_touch"], r["p_close_above"] - 1e-9)
+
+
+class ReportDay(unittest.TestCase):
+    """v5.53. A stock that has just reported was priced like any other."""
+    def _row(self, reports):
+        _wire([{"symbol": "RUN", "last": 118.0, "change": 18.0, "avg_volume": 5e6}], reports=reports)
+        cfg = sk.config()
+        return sk.analyze(sk.stage1(cfg)[0][0], _chain(118.0), BARS["RUN"], cfg)["rows"][0]
+
+    def test_its_own_report_makes_the_call_cost_more(self):
+        this_morning = datetime(TODAY.year, TODAY.month, TODAY.day, 7, 0)
+        plain, told = self._row(lambda s: []), self._row(lambda s: [this_morning])
+        self.assertEqual((False, True), (plain["reported"], told["reported"]))
+        self.assertGreater(told["settles"], plain["settles"])
+        self.assertGreater(told["p_close_above"], plain["p_close_above"])
+
+    def test_tonights_report_is_not_todays_move(self):
+        tonight = datetime(TODAY.year, TODAY.month, TODAY.day, 16, 5)
+        self.assertIs(self._row(lambda s: [tonight])["reported"], False)
+
+    def test_unknown_dates_are_priced_with_care(self):
+        for fn in (None, lambda s: None, lambda s: 1 / 0):
+            row = self._row(fn)
+            self.assertIsNone(row["reported"])
+            self.assertEqual(1.5, row["cushion"])
 
 
 class Refusals(unittest.TestCase):
@@ -306,7 +328,7 @@ class Refusals(unittest.TestCase):
         self.assertTrue(any("open interest" in " ".join(r["why"]) for r in refused))
 
     def test_a_fairly_priced_chain_leaves_no_edge_and_says_so(self):
-        res = sk.analyze(self.cand, _chain(118.0, rich=0.25), BARS["RUN"], self.cfg)
+        res = sk.analyze(self.cand, _chain(118.0, iv=0.41), BARS["RUN"], self.cfg)
         keep, refused = sk.qualify(res["rows"], self.cfg)
         self.assertEqual(keep, [])
         self.assertTrue(any("settlement" in " ".join(r["why"]) for r in refused))
@@ -411,7 +433,7 @@ class WhyItCouldNotLook(unittest.TestCase):
 
     def test_an_expiry_exists_but_no_call_clears_reads_differently(self):
         # Not a data problem at all: the chain is there and was priced.
-        ref = self._run(_chain(118.0, rich=0.25))
+        ref = self._run(_chain(118.0, rich=0.1))
         self.assertFalse([r for r in ref if r.get("gate") == "data"],
                          "a priced chain was reported as missing data")
 
@@ -487,53 +509,14 @@ class Board(unittest.TestCase):
                      market_open_fn=lambda: False)
         out = sk.snapshot()
         for f in ("version", "evidence_version", "rows", "candidates", "refused",
-                  "elapsed", "session_profile", "prior", "universe", "scanned"):
+                  "elapsed", "measured", "universe", "scanned"):
             self.assertIn(f, out)
-        self.assertGreater(out["prior"]["n_sessions"], 100000)
+        self.assertGreater(out["measured"]["n"], 50000)
 
     def test_detail_for_a_name_not_on_the_board_is_an_error_not_a_crash(self):
         d = sk.detail("NOPE")
         self.assertFalse(d["ok"])
         self.assertIn("error", d)
-
-    def test_the_session_profile_falls_back_rather_than_inventing_one(self):
-        sk.configure(board_getter=lambda: _board([]), bars_fn=lambda s: BARS.get(s),
-                     market_open_fn=lambda: False, minute_day_fn=None)
-        with sk._LOCK:
-            sk._STATE["profile"] = None
-            sk._STATE["profile_day"] = None
-        self.assertIsNone(sk.session_profile())
-        self.assertIn("MODELED", sk.snapshot()["session_profile"])
-
-
-class TheProfileReadsTheExchangeClock(unittest.TestCase):
-    """v5.51. The minute bars were placed by the server's own clock, which is
-    UTC: only the first ninety minutes of each session counted, filed under
-    the afternoon, so at 2 PM the card believed the whole day was ahead."""
-
-    def setUp(self):
-        self.tz = os.environ.get("TZ")
-        os.environ["TZ"] = "UTC"
-        time.tzset()
-
-    def tearDown(self):
-        os.environ.pop("TZ", None) if self.tz is None else os.environ.__setitem__("TZ", self.tz)
-        time.tzset()
-        with sk._LOCK:
-            sk._STATE["profile"] = sk._STATE["profile_day"] = None
-
-    def test_an_even_day_is_half_spent_at_lunch(self):
-        et = ZoneInfo("America/New_York")
-
-        def minute_day(_sym, iso):
-            t0 = datetime.fromisoformat(iso).replace(hour=9, minute=30, tzinfo=et).timestamp()
-            return [{"ts": (t0 + 60 * i) * 1000, "close": 100.0 + (i % 2) * 0.1} for i in range(390)]
-        for day in (date(2026, 12, 21), date(2026, 8, 14)):          # winter and summer time
-            sk.configure(minute_day_fn=minute_day,
-                         now_fn=lambda: datetime(day.year, day.month, day.day, 14, 0, tzinfo=et))
-            prof = dict((round(f, 3), v) for f, v in sk.session_profile(refresh=True))
-            self.assertAlmostEqual(0.5, prof[0.5], 2, day)
-            self.assertAlmostEqual(0.25, (prof[round(19 / 26, 3)] + prof[round(20 / 26, 3)]) / 2, 2, day)
 
 
 class TheCalendar(unittest.TestCase):
@@ -623,26 +606,6 @@ class TheCalendar(unittest.TestCase):
         self.assertTrue(note["is_session"])
         self.assertTrue(note["early_close"])
         self.assertEqual(note["closes_at"], "1:00 PM Eastern")
-
-    def test_the_variance_profile_refuses_holidays_and_half_days(self):
-        """Building the shape of a normal session out of a 3.5-hour day would
-        claim the afternoon is dead; asking the broker for bars on a holiday
-        just wastes a call."""
-        asked = []
-
-        def minute_day(sym, d):
-            asked.append(d)
-            return None
-
-        sk.configure(now_fn=lambda: datetime(2026, 12, 1, 11, 0).astimezone(),
-                     minute_day_fn=minute_day, market_open_fn=lambda: True)
-        with sk._LOCK:
-            sk._STATE["profile"] = None
-            sk._STATE["profile_day"] = None
-        sk.session_profile(refresh=True)
-        self.assertNotIn("2026-11-26", asked, "Thanksgiving is not a session")
-        self.assertNotIn("2026-11-27", asked, "the day after is a half day")
-        self.assertIn("2026-11-30", asked, "the Monday after is a full session")
 
 
 class Config(unittest.TestCase):

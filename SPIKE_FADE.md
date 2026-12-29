@@ -1,105 +1,62 @@
-# Sold into strength — today's runs, priced (v4.82)
+# Sold into strength — today's runs, priced (v4.82, measured again in v5.53)
 
 A stock has run hard today. Its same-day calls are briefly rich. Is a strike
-above the level it has already reached worth selling?
+above where it is now worth selling?
 
-`spike_evidence.py` · `spike_scan.py` · `tab-spike.jsx` · `GET /api/spike*` ·
-top of the Trade tab · `fixtures/spike_universe.json`
+`spike_evidence.py` · `spike_scan.py` · `spike_left_fit.py` ·
+`data/spike_left.json` · `tab-spike.jsx` · `GET /api/spike*` · top of the Trade tab
 
 ---
 
-## 1. What was measured before anything was built
+## 1. What decides the trade
 
-830,059 sessions across 371 names, 2015–2026, from daily prints. Two facts
-came out of it, and the trade lives between them.
+**Credit minus what such a call has cost its seller at the bell.** Not a
+probability, which cannot price a sale; not a score, which cannot be checked
+against a fill. The credit is the **bid**, the only price a resting sell order
+is promised.
 
-**A stock that runs hard almost never finishes at its high.**
+## 2. How the cost is measured
 
-| Reached | Finishes within a whisker of its high | Typical giveback |
+74,835 readings from 139 stocks, 2024 to 2026, on hourly bars: every time a
+stock stood at least one normal day's move up, seen at the open and at each
+hour, what it did **from that price** to the bell. Three things matter:
+
+- **How much of the session is left.** At noon a stock up 2 sigma still moves
+  about 0.6 sigma. With half an hour left, about 0.25.
+- **How big the run is.** A stock up 5 sigma has roughly 1.3 times as far to go
+  as one up 2.
+- **Whether it reported.** A report day has about a third more still to come.
+
+The unit is the stock's own 20-day daily sigma, so one table serves a quiet
+stock and a wild one.
+
+## 3. What was wrong before
+
+The old tables came from daily bars and began at a level the session had only
+*touched*. Read at noon they said 26% for a strike half a sigma above the
+price. It was 15%. By late afternoon, 26% against 7%. The cost was three to
+four times too high, so good sales were being refused. And a stock trading on
+its own report was priced like any other.
+
+## 4. Scores, on data the fit had not seen
+
+How often the stock closed above the strike, claimed / real:
+
+| Strike above the price | 2026 | Stocks left out |
 |---|---|---|
-| 1.0 sigma | 13.1% | 0.47 sigma |
-| 2.5 sigma | 10.6% | 0.62 sigma |
-| 4.0 sigma | 6.8% | 1.01 sigma |
-| 5.0 sigma | 5.1% | 1.25 sigma |
+| 0.25 sigma, ordinary run | 25% / 24% | 24% / 25% |
+| 0.5 sigma, ordinary run | 13% / 11% | 11% / 12% |
+| 0.5 sigma, report day | 24% / 24% | 23% / 25% |
+| 0.5 sigma, run of 5+ | 27% / 23% | 26% / 32% |
 
-The bigger the run, the less often it holds. Gap-ups are cleaner still: after
-a two-sigma gap up, 5.0% finish at the high and **54% close below the open**.
+**The weak spot is the biggest runs.** On the stocks left out, they cost about
+twice the average expected. Those are the few that squeeze. So for a run of 3
+sigma or more, and on a report day, the cost charged is half as much again as
+the average. That covers most of the gap, not all.
 
-**But the level on the screen is often not the high yet.** After a four-sigma
-run, a strike a quarter-sigma above is *touched* 83% of the time and *closed
-above* 44.6%.
-
-So the seller is not paid for the stock falling back — most of them do. The
-seller is paid for **the high already being in**, which is a function of how
-much session is left.
-
-## 2. Sigma, not percent
-
-A 3.6% day on a name running at 81% annualised volatility is an ordinary
-session (0.69 sigma). A 16.4% day on a 51%-vol name is a 4.7-sigma event.
-Ranked on percentage distance those two come out backwards, and the strike
-that *looks* further away is the closer one in the only units that matter.
-
-The normalisation was tested before it was trusted. Across volatility
-quartiles (under 21% to over 49% annualised) and price bands (under $20 to
-over $100), the probability of closing a sigma beyond a three-sigma move sits
-between **20.6% and 22.1%**. One table serves every name, so a ticker with a
-handful of its own runs can safely borrow the universe's — and the payload
-says what share it borrowed.
-
-## 3. What decides the trade
-
-**Credit minus measured settlement.** Not a probability, which cannot price a
-sale; not a score, which cannot be checked against a fill.
-
-The settlement is what the call has historically been worth at the bell after
-a comparable run, in the stock's own sigma, converted to dollars. No
-volatility model appears in the verdict. The credit is the **bid** — the only
-price a resting sell order is promised.
-
-## 4. The session is the trade
-
-The same strike is a different trade at different times of day. Your IOT
-example, at the real $1.15 bid on the 45.50 call:
-
-| Sold at | Settles for | Edge per contract |
-|---|---|---|
-| 10:00 | $1.27 | −$12 |
-| 12:00 | $1.03 | +$12 |
-| 14:00 | $0.73 | **+$42** |
-| 15:15 | $0.45 | **+$70** |
-
-The measured tables credit the stock with the *whole* remaining session, so
-they are an upper bound on the risk. `remaining_session` scales that down:
-**MEASURED** when an intraday variance profile is available (risk clusters at
-the open and the close, not evenly), **MODELED** when it falls back to the
-clock. That fallback is the largest approximation in the feature and the card
-says so on screen.
-
-### 4a. Which clock
-
-"How much of the session is gone" is only meaningful if the bell is in the
-right place, so `elapsed_fraction()` takes the close from `market_calendar`
-rather than from a constant. About nine days a year the market shuts at 1:00
-PM — the Friday after Thanksgiving, Christmas Eve, the eve of July 4th when
-the Fourth is a weekday — and on those days the session is 3.5 hours, not
-6.5.
-
-The difference is not cosmetic. At 12:30 on a half day:
-
-| Bell assumed | Session gone | Risk still ahead |
-|---|---|---|
-| 4:00 PM (wrong) | 46% | 54% |
-| 1:00 PM (real) | 86% | 14% |
-
-Settlement scales with the risk still ahead, so the wrong bell inflates the
-expected payback nearly fourfold and hides exactly the sales that a short
-session makes attractive. About ten more days a year the market does not open
-at all; on those the board says which holiday it is and when the next session
-falls, so a closed market never reads as a broken scanner.
-
-The variance profile is built only from full sessions — pouring a 3.5-hour
-day into a 6.5-hour mould would claim the afternoon carries no risk.
+The clock takes the bell from `market_calendar`, so a 1:00 PM close is a
+shorter day and not a normal one half over. When report dates do not load the
+stock is priced as if it had reported.
 
 ## 5. The funnel
 
@@ -148,19 +105,12 @@ Every refusal keeps its reason and is shown on the card.
 
 ## 7. Limitations, stated plainly
 
-- **Time of day is estimated, not known**, unless the intraday profile is
-  available. It is the single biggest factor in the verdict.
-- **The measured record is drawn from names that still exist**, which omits
-  the spikes that were acquired and never came back. That is precisely the
-  tail that hurts a call seller, and it is why takeover headlines are refused
-  outright rather than priced.
-- **The pooled tail is not transferable to a specific name** — a 60-sigma
-  outcome somewhere in the universe is not a dollar figure for your stock, so
-  the card does not quote one.
-- Daily bars cannot see whether the stock re-tested its high before fading;
-  only where it closed, which is what the option settles on.
-- Nothing here is calibrated against your actual fills yet. The forward-test
-  grader that does that for the Best Sales board is the natural next step.
+- **The record is drawn from names that still exist**, which omits the spikes
+  that were acquired and never came back. That is the tail that hurts a call
+  seller, and why takeover headlines are refused outright.
+- Two and a half years of hourly bars, one kind of market. The biggest runs are
+  the fewest on record.
+- It is not checked against past option prices or your own fills.
 
 ## 8. Endpoints
 
@@ -169,11 +119,7 @@ Every refusal keeps its reason and is shown on the card.
 
 ## 9. Tests
 
-`test_spike_evidence.py` (36) · `test_spike_scan.py` (36) ·
-`test_market_calendar.py` (27) · `test_spike_ui.js` (73 source guards) ·
-HTTP smoke (+5 routes). The calendar guards compare against the NYSE's own
-published 2024-2027 closures, not against the module's output. Invariants:
-sigma is point-in-time, a further strike is never more likely nor more
-expensive, touch is never rarer than close, pooled names are graded pooled,
-the clock only ever reduces the settlement, and off the measured grid it
-clamps rather than extrapolating.
+`test_spike_evidence.py` · `test_spike_scan.py` · `test_market_calendar.py` ·
+`test_spike_ui.js` · HTTP smoke. A further strike is never more likely nor more
+expensive, touch is never rarer than close, less time is never more risk, and
+the shipped scores on unseen data are held to 6 points.

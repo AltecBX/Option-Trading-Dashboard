@@ -606,6 +606,20 @@ def apply_gex_to_ceiling(ceiling: dict, gex: dict) -> dict:
 # SCORING AND THE RECOMMENDATION
 # ══════════════════════════════════════════════════════════════════════════
 
+LEAN_TIE_POINTS = 3.0      # score points a lean may make up: see pick_side
+
+
+def pick_side(scores: dict, lean_side: str | None) -> str | None:
+    """The side to sell: the better score, with the side the layers lean to
+    preferred when the two are within LEAN_TIE_POINTS."""
+    if not scores:
+        return None
+    best = max(scores, key=lambda s: scores[s])
+    if lean_side in scores and scores[best] - scores[lean_side] <= LEAN_TIE_POINTS:
+        return lean_side
+    return best
+
+
 def score_contract(c: dict, gex: dict, cfg=None) -> dict:
     """Rank one candidate short contract.
 
@@ -660,10 +674,10 @@ def _confidence(bias: dict, ceiling: dict, gex: dict, contract: dict) -> dict:
     reasons = []
     level = 100.0
     if bias.get("conflict"):
-        level -= 25.0
+        level -= 5.0                # a lean is worth little either way (v5.53)
         reasons.append("The layers do not all point the same way.")
     if bias.get("lean") is None:
-        level -= 15.0
+        level -= 5.0
         reasons.append("No layer reports the stock as stretched in either direction.")
     n = ceiling.get("n")
     if not ceiling.get("raised"):
