@@ -313,15 +313,17 @@ def conditioning(closes, streak_block: dict | None,
 # WEEKLY RANGE LOCATION
 # ══════════════════════════════════════════════════════════════════════════
 
-def _sized(symbol, bars, dates, now, expiry, horizon, next_report, erv):
+def _sized(symbol, bars, dates, clock, expiry, horizon, next_report, erv):
     """({index in `dates`: factor} at today's size, the forecast with a report
     inside the option's life counted). (None, erv) when report dates are not
-    known: the plain rates stand."""
+    known: the plain rates stand. `clock` is New York's: once the opening bell
+    has rung, a report from before it is behind."""
+    clock = clock.replace(tzinfo=None)
     reports = _edge.reports_for(symbol)
     if reports is None:
         return None, erv
-    m = mf.Moves([b for b in bars if str(b.get("date"))[:10] < now.isoformat()], reports)
-    ahead = mf.report_inside(reports, datetime(now.year, now.month, now.day), expiry, next_report)
+    m = mf.Moves([b for b in bars if str(b.get("date"))[:10] < clock.date().isoformat()], reports)
+    ahead = mf.report_inside(reports, clock, expiry, next_report)
     sc = m.scales(horizon, report_ahead=ahead, back=10 ** 6)
     if not sc:
         return None, erv
@@ -830,7 +832,7 @@ def analyze(symbol: str, now: date | None = None) -> dict:
     # bound was conservative for the wrong reason (v4.77).
     horizon = horizon_bars(dte)
     mx, mn = forward_extremes(Hh, Ll, horizon)
-    scale, erv = _sized(symbol, bars, D, now, date.fromisoformat(exp[:10]), horizon, earn_next, erv)
+    scale, erv = _sized(symbol, bars, D, clock if now == clock.date() else datetime(now.year, now.month, now.day), date.fromisoformat(exp[:10]), horizon, earn_next, erv)
     all_idx = [i for i in range(len(Cc)) if mx[i] is not None]
     measured_by_side = {}
     for side, up in (("call", True), ("put", False)):

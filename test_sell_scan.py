@@ -11,7 +11,7 @@ import os
 import random
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -296,6 +296,21 @@ class ACondorIsAsGoodAsItsWorseSide(unittest.TestCase):
 
 
 class EvidenceUnits(unittest.TestCase):
+    def test_a_report_the_bell_has_passed_is_not_ahead(self):
+        """v5.53. Reported at 7 AM: at noon its move is behind. Reports
+        tonight: still ahead at noon."""
+        seen = []
+        at = lambda h, m=0: datetime(TODAY.year, TODAY.month, TODAY.day, h, m)
+        for reported, clock in ((at(7), at(8)), (at(7), at(12)), (at(16, 5), at(12))):
+            with mock.patch.object(ss, "_NOW_FN", lambda c=clock: c), \
+                    mock.patch.object(ss.edge_scan, "reports_for", lambda s, r=reported: [r]), \
+                    mock.patch.object(ss, "_DATA_DIR", None), \
+                    mock.patch.object(ss.E, "build_candidates",
+                                      side_effect=lambda *a, **k: seen.append(k["report_date"]) or []):
+                ss.on_chain("REP", _chain(SPOT, TODAY), BARS, _ctx(earnings_date=TODAY.isoformat()))
+        ss._STATE["symbols"].pop("REP", None)
+        self.assertEqual([TODAY.isoformat(), None, TODAY.isoformat()], seen)
+
     def test_a_table_is_never_read_in_another_forecasts_units(self):
         """v5.53. Report dates that load after the first pass change the unit."""
         built = []

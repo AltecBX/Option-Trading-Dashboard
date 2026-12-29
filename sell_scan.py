@@ -244,9 +244,15 @@ def on_chain(sym: str, chain: dict, bars: list, context: dict) -> dict | None:
     state = ev.current_state(bars)
     ctx = _context_for(sym, chain, bars, context)
     clock = _now()
+    earn = None if (ctx["earnings_in_days"] or 0) < 0 else ctx["earnings_date"]
+    # A report from before today's opening bell has had its move (v5.53).
+    if (earn and reports is not None and clock.date() == now and str(earn)[:10] == now.isoformat()
+            and not mf.report_inside(reports, clock.replace(tzinfo=None), date.max)
+            and any(isinstance(r, datetime) and mf.reaction_date(r) == now for r in reports)):
+        earn = None
     cands = E.build_candidates(sym, chain, bars, now, cfg, evidence_table=tab,
                                state=state["states"][-1], moves=moves,
-                               report_date=None if (ctx["earnings_in_days"] or 0) < 0 else ctx["earnings_date"],
+                               report_date=earn,
                                # how much of today is left, when `now` is today
                                clock=clock if clock.date() == now else None)
     per_mode = {}

@@ -4,6 +4,7 @@ import math
 import random
 import unittest
 from datetime import date, datetime, timedelta
+from unittest import mock
 
 import market_calendar as mc
 import move_forecast as mf
@@ -208,6 +209,20 @@ class Weights(unittest.TestCase):
         for w in mf.model()["weights"]:
             self.assertGreaterEqual(min(w[1:1 + mf.MEMORIES]), 0.0)
             self.assertLess(sum(w[1 + mf.MEMORIES:]), 0.0)          # a fall raises it
+
+
+class BestSetupClock(unittest.TestCase):
+    def test_this_mornings_report_is_behind_once_the_bell_has_rung(self):
+        """It was asked at midnight, so the report stayed ahead all day."""
+        reports = REPORTS + [datetime(2026, 6, 29, 7, 0)]
+        b = bars(reports=REPORTS)
+        dates = [x["date"] for x in b]
+        ask = lambda h: setup_scan._sized("X", b, dates, datetime(2026, 6, 29, h), date(2026, 7, 2), 4, None, 0.2)
+        with mock.patch.object(setup_scan, "_edge", mock.Mock(reports_for=lambda s: reports)):
+            (before, wide), (after, usual) = ask(8), ask(12)
+        self.assertEqual(usual, 0.2)
+        self.assertGreater(wide, 0.3)
+        self.assertGreater(max(before.values()), max(after.values()))
 
 
 class BestSetupSide(unittest.TestCase):
