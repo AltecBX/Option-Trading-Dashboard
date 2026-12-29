@@ -264,8 +264,9 @@ def friday_weeks(bars: Sequence[dict]) -> list[dict]:
                 "hit_idx": g[hit]["date"].weekday(),
                 "sessions_left_after_hit": len(g) - 1 - hit,
                 "days": [{"idx": r["date"].weekday(),
+                          "after": (g[j - 1] if j else groups[i - 1][-1])["date"],
                           "high_pct": r["high"] / anchor - 1.0,
-                          "close_pct": r["close"] / anchor - 1.0} for r in g],
+                          "close_pct": r["close"] / anchor - 1.0} for j, r in enumerate(g)],
                 "prior_median": median(recent) if len(recent) >= MIN_PRIOR_CLOSES else None,
                 "prior_week_pct": (_week_move_pct(groups[i - 2][-1], groups[i - 1][-1])
                                    if i >= 2 else None),
@@ -837,7 +838,7 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
     at Monday).
 
     `windows_fn` (move_forecast.sized_windows, v5.53) gives the forward windows
-    at the size this stock moves now.
+    at the size this stock moves now, and the size the trigger weeks take.
 
     EV(now)   a DELTA_NOW call priced today with `metrics._bs_price`, minus
               the mean shortfall over this stock's forward windows of the
@@ -1017,7 +1018,16 @@ def decide(spot: float, bars: Sequence[dict], today: Any, friday_expiry: Any,
     c_w = call_price(sale_price, k_w, t_hit, sigma, r=r)
     pool = crossed_later or [w for w in base if _first_cross(w, tp) is not None]
     if pool:
-        short = [max(0.0, sale_price * ((1.0 + w["term_pct"]) / (1.0 + tp)) - k_w) for w in pool]
+        # What each of those weeks did from the tap to Friday, at the size the
+        # stock moves now, as the sale today is measured (v5.53). A week with a
+        # report in it drops out there, and here.
+        after = [((1.0 + w["term_pct"]) / (1.0 + tp), w["days"][_first_cross(w, tp)]["after"]) for w in pool]
+        size = {w["date"]: w["size"] for w in (windows_fn(math.ceil(t_hit), t_hit) if windows_fn else ())}
+        moved = [g ** size[d] for g, d in after if d in size]
+        if len(moved) < min(MIN_REGIME_WEEKS, len(pool)):      # too few left: all of them, at the usual size
+            usual = median(size.values()) if size else 1.0
+            moved = [g ** size.get(d, usual) for g, d in after]
+        short = [max(0.0, sale_price * g - k_w) for g in moved]
         ev_hit = c_w - sum(short) / len(short)
     else:
         ev_hit = None

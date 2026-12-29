@@ -186,13 +186,13 @@ class Moves:
         return out
 
     def windows(self, k: int, **kw) -> list[dict]:
-        """Those windows replayed at today's size: {date, low, high, term} as
-        fractions of the start, the shape weekly_sell.forward_windows uses."""
+        """Those windows replayed at today's size: {date, size, low, high, term},
+        `size` the multiple and the rest fractions of the start, the shape weekly_sell.forward_windows uses."""
         out = []
         for i, f in self.scales(k, **kw).items():
             c = self.bars[i]["close"]
             seg = self.bars[i + 1:i + k + 1]
-            out.append({"date": self.bars[i]["date"],
+            out.append({"date": self.bars[i]["date"], "size": f,
                         "low": (min(b["low"] for b in seg) / c) ** f - 1.0,
                         "high": (max(b["high"] for b in seg) / c) ** f - 1.0,
                         "term": (seg[-1]["close"] / c) ** f - 1.0})

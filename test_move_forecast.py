@@ -12,6 +12,7 @@ import setup_scan
 import sp_engine
 import sp_evidence
 import sp_probability as sp
+import trigger_sell as ts
 import vol_forecast as vf
 import weekly_sell as ws
 
@@ -202,6 +203,32 @@ class Engines(unittest.TestCase):
         self.assertFalse(old["sample"]["sized"])
         self.assertTrue(new["sample"]["sized"])
         self.assertGreater(new["band"]["zone"]["high"]["pct"], 1.4 * old["band"]["zone"]["high"]["pct"])
+
+
+class TriggerSale(unittest.TestCase):
+    def test_waiting_and_selling_now_are_charged_todays_movement(self):
+        """Only the sale today was sized, so in a wild stock waiting looked
+        better than it is."""
+        b = bars(vol=lambda i: 0.02)
+        now, fri = datetime(2026, 6, 29, 8, 0), date(2026, 7, 2)
+
+        def at(size):
+            fn = lambda k, sessions=None: [
+                {"date": b[i]["date"] if isinstance(b[i]["date"], date) else date.fromisoformat(b[i]["date"]),
+                 "size": size, **{x: w[x] for x in ("low", "high", "term")}}
+                for i, w in zip(range(len(b) - k), ws.forward_windows(b, k))]
+            return ts.decide(b[-1]["close"], b, now, fri, 0.32, windows_fn=fn)["wait"]["ev_at_tap"]
+        plain = ts.decide(b[-1]["close"], b, now, fri, 0.32)["wait"]["ev_at_tap"]
+        self.assertAlmostEqual(at(1.0), plain, places=9)
+        self.assertLess(at(2.0), plain - 0.1)
+
+    def test_a_trigger_week_with_a_report_in_it_is_left_out(self):
+        b = bars(reports=REPORTS)
+        fn = mf.sized_windows(b, REPORTS, datetime(2026, 6, 29, 8, 0), date(2026, 7, 2))
+        sizes = {w["date"] for w in fn(3, 3)}
+        weeks = ts.weekly_high_moves(b)
+        self.assertGreater(len(sizes & {d["after"] for w in weeks for d in w["days"]}), 100)
+        self.assertNotIn(mf.reaction_date(REPORTS[-1]) - timedelta(days=1), sizes)
 
 
 class Weights(unittest.TestCase):

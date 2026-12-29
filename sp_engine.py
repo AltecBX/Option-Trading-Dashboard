@@ -158,7 +158,7 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
                      evidence_table: dict | None = None, state: str | None = None,
                      strategies=STRATEGIES, iv_entry_by_row: bool = True,
                      with_paths: bool = False, clock=None, moves=None,
-                     report_date: str | None = None) -> list[dict]:
+                     report_inside=None) -> list[dict]:
     """Every short-premium structure the chain supports inside the seller
     window, each carrying its economics, its separated probabilities at the
     CONTRACT's horizon, and its measured evidence. No gates yet — that is
@@ -170,8 +170,9 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
 
     `clock` is the moment of the quotes, for how much of today is left; with
     only the date, the trade is measured from that day's close. `moves` is the
-    stock's move_forecast.Moves; an option alive at `report_date` is priced
-    with its usual report move inside (v5.53)."""
+    stock's move_forecast.Moves, and `report_inside` says whether a report's
+    reaction is still ahead by an expiry; if so the usual report move is
+    priced in (v5.53)."""
     spot = _num((chain.get("underlying") or {}).get("last")) or 0.0
     if spot <= 0 or not bars:
         return []
@@ -184,7 +185,7 @@ def build_candidates(sym: str, chain: dict, bars: list, now: date, cfg: dict,
         # 252/365 of the calendar days: Monday to Friday is 4, not 2.8 (v5.51).
         h_td = max(0.25, market_calendar.sessions_left(clock or now, date.fromisoformat(exp[:10])))
         f_years = h_td / sp.TD
-        through = bool(report_date and str(report_date)[:10] <= exp[:10])
+        through = bool(report_inside and report_inside(date.fromisoformat(exp[:10])))
         sig = sp.sigma_for_horizon(bars, h_td, cfg.get("forecast") or {}, moves=moves, report_ahead=through)
         if not sig:
             continue
