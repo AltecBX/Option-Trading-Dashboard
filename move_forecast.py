@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_left, bisect_right
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
@@ -227,5 +227,16 @@ def sized_windows(bars: Sequence[dict], reports: Optional[Iterable], now: dateti
     m = Moves(past, reports)
     if m.daily_var(1) is None:
         return None
-    ahead = report_inside(reports, now, expiry, next_report)
-    return lambda k, sessions=None: m.windows(k, sessions=sessions, report_ahead=ahead)
+
+    def windows(k, sessions=None):
+        """With fewer sessions than are left, the sale comes later: it is
+        judged from its own day, when an earlier report is behind."""
+        sold = now
+        if k < math.ceil(mc.sessions_left(now, expiry)):
+            day, n = expiry, int(mc.is_session(expiry))
+            while n < k:
+                day -= timedelta(days=1)
+                n += mc.is_session(day)
+            sold = datetime(day.year, day.month, day.day, 12)
+        return m.windows(k, sessions=sessions, report_ahead=report_inside(reports, sold, expiry, next_report))
+    return windows

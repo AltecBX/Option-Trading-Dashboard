@@ -222,6 +222,16 @@ class TriggerSale(unittest.TestCase):
         self.assertAlmostEqual(at(1.0), plain, places=9)
         self.assertLess(at(2.0), plain - 0.1)
 
+    def test_a_later_sale_is_not_charged_a_report_it_comes_after(self):
+        """Reports before Tuesday's bell: ahead for a sale on Monday, behind
+        for the Thursday fallback. One on Thursday night is ahead for both."""
+        now, fri = datetime(2026, 6, 22, 10, 0), date(2026, 6, 26)
+        b = bars(reports=REPORTS, end=date(2026, 6, 19))
+        width = lambda soon, k: max(w["high"] for w in mf.sized_windows(b, REPORTS + soon, now, fri)(k))
+        for when, monday, thursday in ((datetime(2026, 6, 23, 7), True, False), (datetime(2026, 6, 25, 16, 5), True, True)):
+            for k, ahead in ((5, monday), (2, thursday)):
+                (self.assertGreater if ahead else self.assertEqual)(width([when], k), width([], k), (when, k))
+
     def test_a_trigger_week_with_a_report_in_it_is_left_out(self):
         b = bars(reports=REPORTS)
         fn = mf.sized_windows(b, REPORTS, datetime(2026, 6, 29, 8, 0), date(2026, 7, 2))
