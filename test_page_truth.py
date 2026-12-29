@@ -932,10 +932,18 @@ class ThePageTellsTheTruth(unittest.TestCase):
 
     # ── 13. the legend's colours are the lines' ───────────────────────────
     def test_the_legend_names_the_line_it_colours(self):
+        self.legend_matches_lines(1798300800000, live=False)      # Saturday December 26
+
+    def test_the_legend_names_them_while_the_market_is_open(self):
+        """Today's price is then the last bar in every average. The clock used
+        to be the machine's, so this failed from 9:30 to 4:00 in New York."""
+        self.legend_matches_lines(1798473600000, live=True)       # Monday December 28, 11:00
+
+    def legend_matches_lines(self, now, live):
         """Blue was "EMA 21" in the legend and the 200-day on the chart, and
         the green the legend gave the MA 200 was no line at all."""
-        page = self.open(ls={SETTINGS: {"ticker": "AAPL", "weeks": 32, "baseline": "friday",
-                                        "showEMA21": True, "showMA50": True, "showMA200": True}})
+        page = self.open(now=now, ls={SETTINGS: {"ticker": "AAPL", "weeks": 32, "baseline": "friday",
+                                                 "showEMA21": True, "showMA50": True, "showMA200": True}})
         # Watch the chart library, then draw the daily chart again.
         page.p.evaluate("""() => { window.__lines = []; const real = window.LightweightCharts;
             window.LightweightCharts = { ...real, createChart: (...a) => { const c = real.createChart(...a);
@@ -952,6 +960,8 @@ class ThePageTellsTheTruth(unittest.TestCase):
         buttons = dict(page.p.evaluate("""() => [...document.querySelectorAll('.ma-toggles button.active')]
             .map(e => [e.innerText, getComputedStyle(e).color])"""))
         closes = [b["close"] for b in self.payload()["body"]["daily"]]
+        if live:
+            closes.append(tfr.DEFAULT_SPOT)
         for name, button, value in (("MA 50", "MA50", sum(closes[-50:]) / 50), ("MA 200", "MA200", sum(closes[-200:]) / 200)):
             with self.subTest(name):
                 line = drawn.get(round(value, 2))
